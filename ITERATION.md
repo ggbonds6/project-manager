@@ -96,7 +96,7 @@
 | code-1.15 | 2026-11-03 | **双击入口 `pm.cmd` / `deploy.cmd`（修"双击 .ps1 闪退"）** | `.cmd` 包装器：自动找 `pwsh`、`chcp 65001`、**无参数时 `pause`**（双击不闪退）、带参数时不暂停（可脚本化）；没装 PowerShell 7 时直接给 `winget` 安装命令；`.cmd` 保持 **ASCII**（cmd 按 OEM 码页解析批处理，非 ASCII 会乱码/截断），中文界面全部留在 ps1；工具包 `win/` 一并携带 | `00729d3` |
 | code-1.16 | 2026-11-03 | **自检升级为真连通性检查（SSH / SCP / 远端 docker）+ 未配置服务器不再报错** | 菜单 9 / `-Action doctor`：未配服务器时只做本机检查并打印"配 SSH 四步"（不再抛 `缺少服务器地址`）；配了则实测 SSH（BatchMode）→ **上传探针文件验证 SCP 可写** → 检查远端 `docker compose` / `pm.sh` / 部署根可写；失败按 OpenSSH 报错给出下一步（公钥未装 / 指纹变更 / 端口不通 / 网络不可达）。同时 `make-release` 遇到"旧目录删不掉"改为警告 + 覆盖写入，不再中断打包 | `a078488` |
 | code-1.17 | 2026-11-03 | **多台服务器 + SSH 522 端口 + `pm.sh` 执行权限自愈** | 起因：`10.254.208.86` 的 SSH 是 **522**（连默认 22 → `Connection refused`）、服务端 `./pm.sh` 报 `Permission denied`（`-rw-rw-rw-` 缺 `x` 位）、且 `dist/pm-tools/win/lib` 两个 lib 未随仓库刷新。① 服务端 `pm.sh` 升 **1.1.0**：`version` 打印路径/权限/执行位自检、`help`/`menu` 给出 `chmod 755` 修法（一条命令自证"是不是旧版"）；② `New-PmTarget` 支持每台 `user@host:端口` 覆盖全局，`Split-PmServers` 多台逗号分隔，`pm.ps1` 改 `Get-CurrentTargets` 让上传/升级/日志/状态/doctor/一键**逐台串行**（回滚先选目标，不一次动两台），`deploy.ps1` 同步；三个入口默认端口改 **522**；③ `Invoke-PmUpload` 上传后自动 `chmod 755 $RemoteRoot/pm.sh`，doctor 增执行位检查；④ SSH hints / 四步提示改 cmd 版 `%USERPROFILE%` + `-p 522`，明确"`scp -P 522`、两台装同一把公钥、不用重新生成密钥"；⑤ `部署说明.txt`、部署手册 §0/§2.4/§4.2/§6、`scripts/README.md` 同步；重新 `-Project tools` 打包并逐文件哈希核对 | `33e70e8` |
-| code-1.18 | 2026-11-03 | **发布菜单：版本自动检测 + 工具包内"构建"友好降级** | 起因：在 `dist/pm-tools/win` 点菜单 1 直接 FAIL"工具包不含源码"、菜单头部 `main/ai=（未设置）` 要手填版本。① 新增 `ConvertTo-PmVersionKey`（语义比较，`v3.7.10 > v3.7.9`）/ `Get-PmVersionList` / `Get-LatestPmVersion`：扫 `dist/pm-release-*` 与 `pm-ai-release-*` 取最新；② `pm.ps1` 默认 `VersionAuto/AiVersionAuto=true`，启动即自动填最新（头部显示"自动/手动"），菜单 8 输入具体版本锁定、输入 `auto` 恢复；`Get-VersionMap` 与 `deploy.ps1` 同样兜底自动取，找不到才提示"先出包"；③ 工具包内菜单 1 改为说明"需回仓库执行"并给命令（不再抛红字），菜单项文案同步标注；④ 顺手修 `-Action rollback` 仍调用已改名 `Get-CurrentTarget` 的残留 bug；⑤ 重打 `pm-tools` 与 `v3.7.5`/`v1.2.5` 应用包（`SKIP_BUILD=1` 复用镜像，不重建） | `—` |
+| code-1.18 | 2026-11-03 | **发布菜单：版本自动检测 + 工具包内"构建"友好降级** | 起因：在 `dist/pm-tools/win` 点菜单 1 直接 FAIL"工具包不含源码"、菜单头部 `main/ai=（未设置）` 要手填版本。① 新增 `ConvertTo-PmVersionKey`（语义比较，`v3.7.10 > v3.7.9`）/ `Get-PmVersionList` / `Get-LatestPmVersion`：扫 `dist/pm-release-*` 与 `pm-ai-release-*` 取最新；② `pm.ps1` 默认 `VersionAuto/AiVersionAuto=true`，启动即自动填最新（头部显示"自动/手动"），菜单 8 输入具体版本锁定、输入 `auto` 恢复；`Get-VersionMap` 与 `deploy.ps1` 同样兜底自动取，找不到才提示"先出包"；③ 工具包内菜单 1 改为说明"需回仓库执行"并给命令（不再抛红字），菜单项文案同步标注；④ 顺手修 `-Action rollback` 仍调用已改名 `Get-CurrentTarget` 的残留 bug；⑤ 重打 `pm-tools` 与 `v3.7.5`/`v1.2.5` 应用包（`SKIP_BUILD=1` 复用镜像，不重建） | `61e5a91` |
 
 > 各迭代的完整交付说明见下方「各迭代明细」。
 
@@ -1909,7 +1909,7 @@
   `ConvertTo-PmVersionKey` 断言 `v3.7.10 > v3.7.9`；**在工具包目录下**验证 `DistDir=<repo>\dist`、
   `RepoRoot` 为空、版本检测仍正确；工具包 5 个文件与仓库哈希一致；镜像包 158.7 MB / 131.0 MB 已刷新。
 - **未做（如实）**：未在真实 86/87 上跑完整发布；菜单交互由用户自行刷新验证。
-- **提交**：`—`
+- **提交**：`61e5a91`（代码与文档；另有单独一笔哈希回填提交）
 
 ## 功能完成度
 
