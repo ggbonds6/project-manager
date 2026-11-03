@@ -365,6 +365,8 @@ if ($isToolsPack) {
    win/lib/*.ps1    公共层与原子动作（不要单独执行）
    要求 PowerShell 7（pwsh）。常用（内网端口 522）：
      win\pm.cmd                                            # 菜单（双击也行），菜单 8 里端口填 522
+     ★ 版本不用手填：自动取 <dist> 下最新的 pm-release-* / pm-ai-release-*（菜单头部标"自动"）；
+       要锁定某版就在菜单 8 输入具体版本，输入 auto 恢复自动
      pwsh -NoProfile -File .\win\pm.ps1 -Action doctor -Port 522 -Server "lhim@10.254.208.86, lhim@10.254.208.87"
      win\deploy.cmd v3.7.5 -AiVersion v1.2.5 -Port 522 -Server "lhim@10.254.208.86, lhim@10.254.208.87"
    ★ 多台用逗号分隔；每台端口不同就写 lhim@10.254.208.86:522, lhim@10.254.208.87:22

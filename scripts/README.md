@@ -131,7 +131,7 @@
 | `make-release.ps1` | **一键发版**（主系统 / AI 能力服务两套发布物）：构建镜像 → `docker save` → 产出发布目录（镜像包 + compose + `.env.example` + 部署步骤） | 主系统：`.\scripts\make-release.ps1 v3.5.0`；只重建改动的一端：`.\scripts\make-release.ps1 v3.6.2 -Only backend`；镜像已存在只重打包：`$env:SKIP_BUILD='1'; .\scripts\make-release.ps1 v3.5.0`；AI 服务：`.\scripts\make-release.ps1 v1.0.0 -Project ai` |
 | `dev-reload.ps1` | **开发机一键重建**：重建镜像 + 重启 + 轮询健康检查（不产发布包） | 主系统：`.\scripts\dev-reload.ps1 all\|backend\|frontend`；AI 服务：`.\scripts\dev-reload.ps1 -Project ai` |
 | `deploy.ps1` | **一键发布上服务器**（`pm.ps1` 的快捷封装）：scp 发布包 → 远端 `pm.sh upgrade`（自动合并 `.env`、load、切 tag、健康检查）→ 打印状态 → 拉回启动日志（`-Follow` 持续跟踪） | `.\scripts\deploy.ps1 v3.7.5 -AiVersion v1.2.5 -Port 522 -Server "lhim@10.254.208.86, lhim@10.254.208.87"`；单台：`-Server lhim@10.254.208.87`；AI：`-Project ai`；跳过上传：`-SkipUpload`；端口/私钥：`-Port` / `-IdentityFile` |
-| `pm.ps1` | **统一发布入口（菜单 + 单步）**：构建 / 上传 / 升级 / 日志 / 回滚 / 一键；要求 PowerShell 7 | `pwsh -NoProfile -File .\scripts\pm.ps1`；脚本化：`-Action all -Version v3.7.5 -AiVersion v1.2.5 -Server ...` |
+| `pm.ps1` | **统一发布入口（菜单 + 单步）**：构建 / 上传 / 升级 / 日志 / 回滚 / 一键；要求 PowerShell 7。**版本默认自动检测** `dist` 下最新的 `pm-release-*` / `pm-ai-release-*`，不用手填 | `pwsh -NoProfile -File .\scripts\pm.ps1`；脚本化：`-Action all -Server ...`（版本自动）；锁定版本：`-Version v3.7.5 -AiVersion v1.2.5`；工具包内选"构建"会提示回仓库执行 |
 | `pm.cmd` / `deploy.cmd` | **双击入口**（推荐给不常用终端的人）：自动找 PowerShell 7 运行对应 `.ps1`，结束时 `pause`（窗口不闪退）；没装 pwsh 时给出安装命令 | 双击即可；也可 `pm.cmd -Action deploy ...`（带参数时不暂停） |
 | `lib/Pm.Tools.ps1`、`lib/Pm.Actions.ps1` | 上面两个脚本的**公共层与原子动作**（ssh/scp 安全参数、脱敏、配置、构建/上传/升级/日志/回滚）。新增动作放这里，不要在入口脚本里写第二套 | 被 `pm.ps1` / `deploy.ps1` 点源加载，不单独执行 |
 

@@ -227,6 +227,40 @@ function Get-PmToolsDir { return (Join-Path (Get-PmDistDir) 'pm-tools') }
 
 function Get-PmToolsScript { return (Join-Path (Get-PmToolsDir) 'pm.sh') }
 
+# 版本号语义比较键：v3.7.10 > v3.7.9（直接字符串排序会反过来）。
+# 每段补零到 6 位、最多 4 段；缺段补 0，便于 Sort-Object 直接按字符串排。
+function ConvertTo-PmVersionKey([string]$Version) {
+    $v = ([string]$Version).Trim()
+    if ($v.StartsWith('v') -or $v.StartsWith('V')) { $v = $v.Substring(1) }
+    $parts = $v.Split('.')
+    $nums = @(0..3 | ForEach-Object {
+            if ($_ -lt $parts.Count -and $parts[$_] -match '^\d+$') { [int]$parts[$_] } else { 0 }
+        })
+    return (($nums | ForEach-Object { $_.ToString('D6') }) -join '.')
+}
+
+# 自动检测 dist 下最新的发布包版本（main=pm-release-*，ai=pm-ai-release-*）。
+# 找不到返回 $null（调用方给出"先出包"的提示），不抛异常。
+function Get-LatestPmVersion {
+    param([ValidateSet('main', 'ai')][string]$Project)
+    $list = @(Get-PmVersionList -Project $Project)
+    if ($list.Count -eq 0) { return $null }
+    return $list[0]
+}
+
+# dist 下某个工程的全部版本（新 → 旧），供菜单显示与"自动/手动"切换使用
+function Get-PmVersionList {
+    param([ValidateSet('main', 'ai')][string]$Project)
+    $root = Get-PmDistDir
+    if (-not (Test-Path -LiteralPath $root -PathType Container)) { return @() }
+    $prefix = if ($Project -eq 'main') { 'pm-release-' } else { 'pm-ai-release-' }
+    return @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) } |
+        ForEach-Object { $_.Name.Substring($prefix.Length) } |
+        Where-Object { $_ -match '^[vV]?\d+(\.\d+)*$' } |
+        Sort-Object { ConvertTo-PmVersionKey $_ } -Descending)
+}
+
 function Resolve-PmPackage {
     param(
         [string]$Version,

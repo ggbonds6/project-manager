@@ -13,6 +13,7 @@
 #   .\scripts\deploy.ps1 v3.7.5 -Server ... -Follow         # 发完持续跟日志
 #
 # 前置：已出包（.\scripts\make-release.ps1 <版本>），且已配置 ssh 密钥免密。
+# 版本：不给 -Version / -AiVersion 时，自动取 dist 下最新的 pm-release-* / pm-ai-release-*（不用手填）。
 # 退出码：0 成功 ｜ 1 前置条件/上传/升级失败
 # ============================================================
 param(
@@ -54,14 +55,16 @@ try {
         New-PmTarget -Server $_ -RemoteRoot $RemoteRoot -Port $Port -IdentityFile $IdentityFile -Arch $Arch
     })
 
-    # 主系统与 AI 是两条版本线：-Project all 时必须两个版本都给（否则会去找不存在的包）
+    # 主系统与 AI 是两条版本线；没给版本时自动取 dist 下最新发布包（出完包直接发，不用手填）
     $map = @{}
     if ($Project -eq 'all' -or $Project -eq 'main') {
-        if ([string]::IsNullOrWhiteSpace($Version)) { throw '缺少主系统版本号（例：.\scripts\deploy.ps1 v3.7.5 -Server lhim@10.254.208.87）' }
+        if ([string]::IsNullOrWhiteSpace($Version)) { $Version = Get-LatestPmVersion -Project main }
+        if ([string]::IsNullOrWhiteSpace($Version)) { throw '找不到主系统发布包：dist 下没有 pm-release-v*（先出包），或用 -Version 指定' }
         $map['main'] = $Version
     }
     if ($Project -eq 'all' -or $Project -eq 'ai') {
-        if ([string]::IsNullOrWhiteSpace($AiVersion)) { throw '发 AI 需要 -AiVersion（例：-Project ai -AiVersion v1.2.5）；它的版本线与主系统不同' }
+        if ([string]::IsNullOrWhiteSpace($AiVersion)) { $AiVersion = Get-LatestPmVersion -Project ai }
+        if ([string]::IsNullOrWhiteSpace($AiVersion)) { throw '找不到 AI 发布包：dist 下没有 pm-ai-release-v*（先出包），或用 -AiVersion 指定' }
         $map['ai'] = $AiVersion
     }
 

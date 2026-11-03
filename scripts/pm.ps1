@@ -66,8 +66,6 @@ function Read-Saved([object]$Saved, [string]$Name, [string]$Fallback) {
 
 if (-not $PSBoundParameters.ContainsKey('Server')) { $Server = Read-Saved $saved 'Server' $Server }
 if (-not $PSBoundParameters.ContainsKey('RemoteRoot')) { $RemoteRoot = Read-Saved $saved 'RemoteRoot' $RemoteRoot }
-if (-not $PSBoundParameters.ContainsKey('Version')) { $Version = Read-Saved $saved 'Version' $Version }
-if (-not $PSBoundParameters.ContainsKey('AiVersion')) { $AiVersion = Read-Saved $saved 'AiVersion' $AiVersion }
 if (-not $PSBoundParameters.ContainsKey('Project')) { $Project = Read-Saved $saved 'Project' $Project }
 if (-not $PSBoundParameters.ContainsKey('Arch')) { $Arch = Read-Saved $saved 'Arch' $Arch }
 if (-not $PSBoundParameters.ContainsKey('IdentityFile')) { $IdentityFile = Read-Saved $saved 'IdentityFile' $IdentityFile }
@@ -76,33 +74,67 @@ if (-not $PSBoundParameters.ContainsKey('Port')) {
     if ($savedPort -match '^\d+$') { $Port = [int]$savedPort }
 }
 # 发布包目录：命令行 > 环境变量 > 上次记住的 > 自动推断
+# ★ 必须先定好发布包目录，后面"自动检测最新版本"才扫得到正确的 dist
 if ([string]::IsNullOrWhiteSpace($env:PM_DIST_DIR)) {
     $savedDist = Read-Saved $saved 'DistDir' ''
     if (-not [string]::IsNullOrWhiteSpace($savedDist)) { $env:PM_DIST_DIR = $savedDist }
 }
 
+# ── 版本：命令行 > 自动检测 dist 最新 > 上次保存 ──
+# 默认"自动跟随最新发布包"：出完包直接上传/升级，不用手填版本号；
+# 菜单 8 输入具体版本即锁定，输入 auto 恢复自动。
+function Read-SavedBool([object]$Saved, [string]$Name, [bool]$Fallback) {
+    if ($null -eq $Saved) { return $Fallback }
+    if ($Saved.PSObject.Properties.Name -contains $Name) { return [bool]$Saved.$Name }
+    return $Fallback
+}
+$versionAuto = Read-SavedBool $saved 'VersionAuto' $true
+$aiVersionAuto = Read-SavedBool $saved 'AiVersionAuto' $true
+
+if (-not $PSBoundParameters.ContainsKey('Version')) {
+    $Version = if ($versionAuto) { Get-LatestPmVersion -Project main } else { $null }
+    if ([string]::IsNullOrWhiteSpace($Version)) {
+        $Version = Read-Saved $saved 'Version' ''
+        $versionAuto = $false
+    }
+}
+else { $versionAuto = $false }
+
+if (-not $PSBoundParameters.ContainsKey('AiVersion')) {
+    $AiVersion = if ($aiVersionAuto) { Get-LatestPmVersion -Project ai } else { $null }
+    if ([string]::IsNullOrWhiteSpace($AiVersion)) {
+        $AiVersion = Read-Saved $saved 'AiVersion' ''
+        $aiVersionAuto = $false
+    }
+}
+else { $aiVersionAuto = $false }
+
 $script:Cfg = [pscustomobject]@{
-    Server       = $Server
-    RemoteRoot   = $RemoteRoot
-    Port         = $Port
-    IdentityFile = $IdentityFile
-    Arch         = $Arch
-    Version      = $Version
-    AiVersion    = $AiVersion
-    Project      = $Project
+    Server        = $Server
+    RemoteRoot    = $RemoteRoot
+    Port          = $Port
+    IdentityFile  = $IdentityFile
+    Arch          = $Arch
+    Version       = $Version
+    AiVersion     = $AiVersion
+    VersionAuto   = $versionAuto
+    AiVersionAuto = $aiVersionAuto
+    Project       = $Project
 }
 
 function Save-CurrentConfig {
     Save-PmConfig ([pscustomobject]@{
-            Server       = $script:Cfg.Server
-            RemoteRoot   = $script:Cfg.RemoteRoot
-            Port         = $script:Cfg.Port
-            IdentityFile = $script:Cfg.IdentityFile
-            Arch         = $script:Cfg.Arch
-            Version      = $script:Cfg.Version
-            AiVersion    = $script:Cfg.AiVersion
-            Project      = $script:Cfg.Project
-            DistDir      = (Get-PmDistDir)
+            Server        = $script:Cfg.Server
+            RemoteRoot    = $script:Cfg.RemoteRoot
+            Port          = $script:Cfg.Port
+            IdentityFile  = $script:Cfg.IdentityFile
+            Arch          = $script:Cfg.Arch
+            Version       = $script:Cfg.Version
+            AiVersion     = $script:Cfg.AiVersion
+            VersionAuto   = $script:Cfg.VersionAuto
+            AiVersionAuto = $script:Cfg.AiVersionAuto
+            Project       = $script:Cfg.Project
+            DistDir       = (Get-PmDistDir)
         })
 }
 
@@ -123,12 +155,20 @@ function Get-VersionMap {
     $map = @{}
     foreach ($p in (Get-PmProjectList $script:Cfg.Project)) {
         if ($p -eq 'main') {
-            if ([string]::IsNullOrWhiteSpace($script:Cfg.Version)) { throw '缺少主系统版本号（-Version，例：v3.7.5）' }
-            $map['main'] = $script:Cfg.Version
+            $v = $script:Cfg.Version
+            if ([string]::IsNullOrWhiteSpace($v)) { $v = Get-LatestPmVersion -Project main }
+            if ([string]::IsNullOrWhiteSpace($v)) {
+                throw '找不到主系统版本：dist 下没有 pm-release-v* 发布包（先出包），或用 -Version 指定'
+            }
+            $map['main'] = $v
         }
         else {
-            if ([string]::IsNullOrWhiteSpace($script:Cfg.AiVersion)) { throw '缺少 AI 服务版本号（-AiVersion，例：v1.2.5）' }
-            $map['ai'] = $script:Cfg.AiVersion
+            $v = $script:Cfg.AiVersion
+            if ([string]::IsNullOrWhiteSpace($v)) { $v = Get-LatestPmVersion -Project ai }
+            if ([string]::IsNullOrWhiteSpace($v)) {
+                throw '找不到 AI 版本：dist 下没有 pm-ai-release-v* 发布包（先出包），或用 -AiVersion 指定'
+            }
+            $map['ai'] = $v
         }
     }
     return $map
@@ -136,8 +176,17 @@ function Get-VersionMap {
 
 # ── 菜单动作 ────────────────────────────────────────────────
 function Do-Build {
-    # 部署工具包没有镜像、秒级完成：顺手刷新，避免"应用更新了但服务器上的 pm.sh 还是旧的"
-    $repo = Get-PmRepoRootOrThrow
+    # 工具包（dist/pm-tools/win）里没有源码与 make-release.ps1：不抛红字，直接给"回仓库"的下一步
+    $repo = Get-PmRepoRoot
+    if (-not $repo) {
+        Write-PmWarn '当前运行的是【部署工具包】（dist/pm-tools/win）：这里没有源码与 make-release.ps1，不能构建/出包。'
+        Write-PmInfo '构建请在仓库里执行（任选其一）：'
+        Write-PmInfo '  pwsh -NoProfile -File <仓库>\scripts\pm.ps1                 # 菜单'
+        Write-PmInfo '  pwsh -NoProfile -File <仓库>\scripts\make-release.ps1 <版本>  # 直接出包（AI 加 -Project ai）'
+        Write-PmInfo '工具包能做的：2 上传 / 3 升级 / 4-5 日志 / 6 回滚 / 9 自检（发布包已就绪即可）。'
+        return
+    }
+    # 顺手刷新工具包，避免"应用更新了但服务器上的 pm.sh 还是旧的"
     $make = Join-Path $repo 'scripts\make-release.ps1'
     Write-PmInfo '刷新部署工具包（dist/pm-tools）'
     & pwsh -NoProfile -File $make -Project tools
@@ -245,13 +294,29 @@ function Do-All {
 }
 
 function Edit-Config {
-    Write-PmTitle '修改目标 / 版本（直接回车 = 保留当前值）'
+    Write-PmTitle '修改目标 / 版本（直接回车 = 保留当前值；版本输入 auto = 恢复自动检测最新）'
 
-    $v = Read-Host ('主系统版本号 [' + $script:Cfg.Version + ']')
-    if (-not [string]::IsNullOrWhiteSpace($v)) { $script:Cfg.Version = $v.Trim() }
+    $mainMode = if ($script:Cfg.VersionAuto) { '自动' } else { '手动' }
+    $v = Read-Host ('主系统版本号 [' + $script:Cfg.Version + '，' + $mainMode + ']（回车保留 / auto 恢复自动）')
+    if (-not [string]::IsNullOrWhiteSpace($v)) {
+        $t = $v.Trim()
+        if ($t -ieq 'auto') {
+            $script:Cfg.VersionAuto = $true
+            $script:Cfg.Version = Get-LatestPmVersion -Project main
+        }
+        else { $script:Cfg.Version = $t; $script:Cfg.VersionAuto = $false }
+    }
 
-    $av = Read-Host ('AI 服务版本号 [' + $script:Cfg.AiVersion + ']')
-    if (-not [string]::IsNullOrWhiteSpace($av)) { $script:Cfg.AiVersion = $av.Trim() }
+    $aiMode = if ($script:Cfg.AiVersionAuto) { '自动' } else { '手动' }
+    $av = Read-Host ('AI 服务版本号 [' + $script:Cfg.AiVersion + '，' + $aiMode + ']（回车保留 / auto 恢复自动）')
+    if (-not [string]::IsNullOrWhiteSpace($av)) {
+        $t = $av.Trim()
+        if ($t -ieq 'auto') {
+            $script:Cfg.AiVersionAuto = $true
+            $script:Cfg.AiVersion = Get-LatestPmVersion -Project ai
+        }
+        else { $script:Cfg.AiVersion = $t; $script:Cfg.AiVersionAuto = $false }
+    }
 
     $s = Read-Host ('服务器 user@host（多台逗号分隔，可带 :端口，如 lhim@10.254.208.86:522）[' + $script:Cfg.Server + ']')
     if (-not [string]::IsNullOrWhiteSpace($s)) { $script:Cfg.Server = $s.Trim() }
@@ -289,8 +354,10 @@ function Show-Menu {
             $svrs = @(Split-PmServers $script:Cfg.Server)
             $tgt = ($svrs -join ', ') + '  [' + $svrs.Count + ' 台]  端口 ' + $script:Cfg.Port + '  → ' + $script:Cfg.RemoteRoot
         }
-        $verMain = if ([string]::IsNullOrWhiteSpace($script:Cfg.Version)) { '（未设置）' } else { $script:Cfg.Version }
-        $verAi = if ([string]::IsNullOrWhiteSpace($script:Cfg.AiVersion)) { '（未设置）' } else { $script:Cfg.AiVersion }
+        $mainMode = if ($script:Cfg.VersionAuto) { '自动' } else { '手动' }
+        $aiMode = if ($script:Cfg.AiVersionAuto) { '自动' } else { '手动' }
+        $verMain = if ([string]::IsNullOrWhiteSpace($script:Cfg.Version)) { '（未找到发布包）' } else { $script:Cfg.Version + '（' + $mainMode + '）' }
+        $verAi = if ([string]::IsNullOrWhiteSpace($script:Cfg.AiVersion)) { '（未找到发布包）' } else { $script:Cfg.AiVersion + '（' + $aiMode + '）' }
         Write-Host ('  目标：' + $tgt)
         Write-Host ('  版本：main=' + $verMain + '   ai=' + $verAi + '   工程：' + $script:Cfg.Project)
         Write-Host ('  发布包：' + (Get-PmDistDir))
@@ -298,7 +365,12 @@ function Show-Menu {
             Write-Host '  [!] 还没有配置服务器：先按 8 填 user@host；按 9 可看 SSH 免密配置步骤' -ForegroundColor Yellow
         }
         Write-Host ''
-        Write-Host '   1) 构建镜像并出包'
+        if ($null -eq (Get-PmRepoRoot)) {
+            Write-Host '   1) 构建镜像并出包（工具包内不可用：需回仓库执行 scripts\pm.ps1）'
+        }
+        else {
+            Write-Host '   1) 构建镜像并出包'
+        }
         Write-Host '   2) 上传发布包（scp）'
         Write-Host '   3) 远端升级（合并 .env + 重载 + 健康检查）'
         Write-Host ('   4) 查看日志（最近 ' + $Tail + ' 行）')
@@ -320,7 +392,8 @@ function Show-Menu {
                 '5' { Do-Logs -FollowNow }
                 '6' { Do-Rollback }
                 '7' {
-                    if (-not (Confirm-Pm ('一键全流程：构建 → 上传 → 升级 → 日志，版本 ' + $script:Cfg.Version + '，继续？'))) {
+                    $verText = if ([string]::IsNullOrWhiteSpace($script:Cfg.Version)) { '（构建时确定）' } else { $script:Cfg.Version }
+                    if (-not (Confirm-Pm ('一键全流程：构建 → 上传 → 升级 → 日志，版本 ' + $verText + '，继续？'))) {
                         Write-PmInfo '已取消'
                     }
                     else { Do-All }
@@ -344,7 +417,11 @@ try {
         'upload' { Do-Upload }
         'deploy' { Do-Deploy }
         'logs' { Do-Logs -FollowNow:$Follow }
-        'rollback' { Invoke-PmRollback -Target (Get-CurrentTarget) -Project $(if ($script:Cfg.Project -eq 'all') { 'main' } else { $script:Cfg.Project }) -To $To | Out-Null }
+        'rollback' {
+            $rbTarget = @(Get-CurrentTargets)[0]
+            $rbProject = if ($script:Cfg.Project -eq 'all') { 'main' } else { $script:Cfg.Project }
+            Invoke-PmRollback -Target $rbTarget -Project $rbProject -To $To | Out-Null
+        }
         'all' { Do-All }
         'doctor' { if (-not (Do-Doctor)) { exit 1 } }
     }
