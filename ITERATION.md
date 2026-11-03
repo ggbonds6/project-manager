@@ -95,7 +95,7 @@
 | code-1.14 | 2026-11-03 | **部署工具包补齐 Windows 端（`win/`）+ 脱离仓库可运行** | `-Project tools` 产物增加 `win/{pm.ps1, deploy.ps1, lib/*.ps1}`；`Pm.Tools` 不再假定"脚本一定在仓库里"：发布包目录按 `-DistDir` / `PM_DIST_DIR` / 上次配置 / 工具包位置推断，配置与日志目录在仓库外走用户级/包目录；工具包内"构建"明确拒绝（没有源码与 make-release）；doctor 打印发布包目录 | `087d067` |
 | code-1.15 | 2026-11-03 | **双击入口 `pm.cmd` / `deploy.cmd`（修"双击 .ps1 闪退"）** | `.cmd` 包装器：自动找 `pwsh`、`chcp 65001`、**无参数时 `pause`**（双击不闪退）、带参数时不暂停（可脚本化）；没装 PowerShell 7 时直接给 `winget` 安装命令；`.cmd` 保持 **ASCII**（cmd 按 OEM 码页解析批处理，非 ASCII 会乱码/截断），中文界面全部留在 ps1；工具包 `win/` 一并携带 | `00729d3` |
 | code-1.16 | 2026-11-03 | **自检升级为真连通性检查（SSH / SCP / 远端 docker）+ 未配置服务器不再报错** | 菜单 9 / `-Action doctor`：未配服务器时只做本机检查并打印"配 SSH 四步"（不再抛 `缺少服务器地址`）；配了则实测 SSH（BatchMode）→ **上传探针文件验证 SCP 可写** → 检查远端 `docker compose` / `pm.sh` / 部署根可写；失败按 OpenSSH 报错给出下一步（公钥未装 / 指纹变更 / 端口不通 / 网络不可达）。同时 `make-release` 遇到"旧目录删不掉"改为警告 + 覆盖写入，不再中断打包 | `a078488` |
-| code-1.17 | 2026-11-03 | **多台服务器 + SSH 522 端口 + `pm.sh` 执行权限自愈** | 起因：`10.254.208.86` 的 SSH 是 **522**（连默认 22 → `Connection refused`）、服务端 `./pm.sh` 报 `Permission denied`（`-rw-rw-rw-` 缺 `x` 位）、且 `dist/pm-tools/win/lib` 两个 lib 未随仓库刷新。① 服务端 `pm.sh` 升 **1.1.0**：`version` 打印路径/权限/执行位自检、`help`/`menu` 给出 `chmod 755` 修法（一条命令自证"是不是旧版"）；② `New-PmTarget` 支持每台 `user@host:端口` 覆盖全局，`Split-PmServers` 多台逗号分隔，`pm.ps1` 改 `Get-CurrentTargets` 让上传/升级/日志/状态/doctor/一键**逐台串行**（回滚先选目标，不一次动两台），`deploy.ps1` 同步；三个入口默认端口改 **522**；③ `Invoke-PmUpload` 上传后自动 `chmod 755 $RemoteRoot/pm.sh`，doctor 增执行位检查；④ SSH hints / 四步提示改 cmd 版 `%USERPROFILE%` + `-p 522`，明确"`scp -P 522`、两台装同一把公钥、不用重新生成密钥"；⑤ `部署说明.txt`、部署手册 §0/§2.4/§4.2/§6、`scripts/README.md` 同步；重新 `-Project tools` 打包并逐文件哈希核对 | `—` |
+| code-1.17 | 2026-11-03 | **多台服务器 + SSH 522 端口 + `pm.sh` 执行权限自愈** | 起因：`10.254.208.86` 的 SSH 是 **522**（连默认 22 → `Connection refused`）、服务端 `./pm.sh` 报 `Permission denied`（`-rw-rw-rw-` 缺 `x` 位）、且 `dist/pm-tools/win/lib` 两个 lib 未随仓库刷新。① 服务端 `pm.sh` 升 **1.1.0**：`version` 打印路径/权限/执行位自检、`help`/`menu` 给出 `chmod 755` 修法（一条命令自证"是不是旧版"）；② `New-PmTarget` 支持每台 `user@host:端口` 覆盖全局，`Split-PmServers` 多台逗号分隔，`pm.ps1` 改 `Get-CurrentTargets` 让上传/升级/日志/状态/doctor/一键**逐台串行**（回滚先选目标，不一次动两台），`deploy.ps1` 同步；三个入口默认端口改 **522**；③ `Invoke-PmUpload` 上传后自动 `chmod 755 $RemoteRoot/pm.sh`，doctor 增执行位检查；④ SSH hints / 四步提示改 cmd 版 `%USERPROFILE%` + `-p 522`，明确"`scp -P 522`、两台装同一把公钥、不用重新生成密钥"；⑤ `部署说明.txt`、部署手册 §0/§2.4/§4.2/§6、`scripts/README.md` 同步；重新 `-Project tools` 打包并逐文件哈希核对 | `33e70e8` |
 
 > 各迭代的完整交付说明见下方「各迭代明细」。
 
@@ -1886,7 +1886,7 @@
   `node scripts/check-docs.mjs` 0 问题（总表与明细一一对应）。
 - **未做（如实）**：未在真实 86/87 上执行完整发布（用户自行部署测试）；87 的 SSH 端口未实测，
   工具支持每台独立端口；`~/.ssh/config` Host alias 方案未落地（保留为可选）。
-- **提交**：`—`
+- **提交**：`33e70e8`（代码与文档；另有单独一笔哈希回填提交）
 
 ## 功能完成度
 
