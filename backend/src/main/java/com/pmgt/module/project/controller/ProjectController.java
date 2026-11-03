@@ -10,6 +10,7 @@ import com.pmgt.module.project.dto.ProjectDetailVO;
 import com.pmgt.module.project.dto.ProjectQuery;
 import com.pmgt.module.project.dto.ProjectSaveRequest;
 import com.pmgt.module.project.dto.ProjectVO;
+import com.pmgt.module.project.service.ProjectScopeService;
 import com.pmgt.module.project.service.ProjectService;
 import com.pmgt.module.log.entity.OperateLog;
 import com.pmgt.module.log.service.OperationLogService;
@@ -31,10 +32,13 @@ public class ProjectController {
 
     private final ProjectService projectService;
     private final OperationLogService operationLogService;
+    private final ProjectScopeService projectScopeService;
 
-    public ProjectController(ProjectService projectService, OperationLogService operationLogService) {
+    public ProjectController(ProjectService projectService, OperationLogService operationLogService,
+                             ProjectScopeService projectScopeService) {
         this.projectService = projectService;
         this.operationLogService = operationLogService;
+        this.projectScopeService = projectScopeService;
     }
 
     @GetMapping
@@ -73,12 +77,16 @@ public class ProjectController {
         return R.ok();
     }
 
-    /** 推进/更新单个阶段（经办人操作） */
-    @RequireRole({Role.ADMIN, Role.MANAGER})
+    /**
+     * 推进/更新单个阶段：甲方经办人 + 厂商 + 监理都可操作（多方协同推进项目）；
+     * 数据范围由 ProjectScopeService 校验（未分配项目 403）。
+     */
+    @RequireRole({Role.ADMIN, Role.MANAGER, Role.VENDOR, Role.SUPERVISOR})
     @PutMapping("/{id}/phases/{phaseId}")
     public R<Void> updatePhase(@PathVariable Long id,
                                @PathVariable Long phaseId,
                                @RequestBody PhaseUpdateRequest req) {
+        projectScopeService.assertCanRead(id);
         projectService.updatePhase(id, phaseId, req);
         return R.ok();
     }

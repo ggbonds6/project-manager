@@ -14,6 +14,7 @@ import {
   Table,
   Tabs,
   Tag,
+  Tooltip,
   Tree,
   message,
 } from 'antd';
@@ -39,7 +40,17 @@ const ROLE_OPTIONS = [
   { value: 'ADMIN', label: '管理员' },
   { value: 'MANAGER', label: '项目经办人' },
   { value: 'VIEWER', label: '领导(只读)' },
+  { value: 'VENDOR', label: '厂商' },
+  { value: 'SUPERVISOR', label: '监理' },
 ];
+
+const ROLE_HINT: Record<string, string> = {
+  ADMIN: '全量数据 + 用户管理/字典/模板/合同/付款',
+  MANAGER: '分配范围内全部可写；未分配则看不到任何项目',
+  VIEWER: '只读；未分配项目时可见全量，分配后只见分配范围',
+  VENDOR: '分配范围内推进阶段/上传交付物/触发解析；未分配则不可见',
+  SUPERVISOR: '分配范围内确认阶段/上传监理报告/触发解析；未分配则不可见',
+};
 
 export default function SystemPage() {
   const { user } = useAuth();
@@ -167,9 +178,11 @@ function UsersTab() {
       dataIndex: 'role',
       width: 140,
       render: (v: string) => (
-        <Tag color={v === 'ADMIN' ? 'red' : v === 'MANAGER' ? 'blue' : 'default'}>
-          {ROLE_OPTIONS.find((o) => o.value === v)?.label || v}
-        </Tag>
+        <Tooltip title={ROLE_HINT[v]}>
+          <Tag color={v === 'ADMIN' ? 'red' : v === 'MANAGER' ? 'blue' : v === 'VENDOR' ? 'orange' : v === 'SUPERVISOR' ? 'purple' : 'default'}>
+            {ROLE_OPTIONS.find((o) => o.value === v)?.label || v}
+          </Tag>
+        </Tooltip>
       ),
     },
     {

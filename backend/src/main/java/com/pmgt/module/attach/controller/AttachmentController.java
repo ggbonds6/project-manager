@@ -28,6 +28,7 @@ import com.pmgt.module.project.mapper.PaymentMapper;
 import com.pmgt.module.project.mapper.ProjectMapper;
 import com.pmgt.module.project.mapper.ProjectPhaseMapper;
 import com.pmgt.module.project.service.ContractLinkService;
+import com.pmgt.module.project.service.ProjectScopeService;
 import com.pmgt.module.system.entity.SysUser;
 import com.pmgt.module.system.mapper.SysUserMapper;
 import org.springframework.http.HttpHeaders;
@@ -86,6 +87,7 @@ public class AttachmentController {
     private final AttachmentUploadService uploadService;
     private final AttachmentUploadTaskMapper taskMapper;
     private final AttachmentAvailabilityService availabilityService;
+    private final ProjectScopeService attachmentScope;
 
     public AttachmentController(AttachmentMapper attachmentMapper,
                                 ProjectMapper projectMapper,
@@ -98,7 +100,8 @@ public class AttachmentController {
                                 AttachmentStorage attachmentStorage,
                                 AttachmentUploadService uploadService,
                                 AttachmentUploadTaskMapper taskMapper,
-                                AttachmentAvailabilityService availabilityService) {
+                                AttachmentAvailabilityService availabilityService,
+                                ProjectScopeService attachmentScope) {
         this.attachmentMapper = attachmentMapper;
         this.projectMapper = projectMapper;
         this.phaseMapper = phaseMapper;
@@ -111,6 +114,7 @@ public class AttachmentController {
         this.uploadService = uploadService;
         this.taskMapper = taskMapper;
         this.availabilityService = availabilityService;
+        this.attachmentScope = attachmentScope;
     }
 
     /**
@@ -142,13 +146,15 @@ public class AttachmentController {
      * {@code GET /api/attachments/upload-tasks/{id}} 获取进度与结果，
      * 因此大文件不会再因 Write 超时（nginx / 对象存储客户端 60s）而失败。
      */
-    @RequireRole({Role.ADMIN, Role.MANAGER})
+    @RequireRole({Role.ADMIN, Role.MANAGER, Role.VENDOR, Role.SUPERVISOR})
     @PostMapping("/attachments/upload")
     public R<AttachmentUploadTaskVO> upload(@RequestParam("file") MultipartFile file,
                                   @RequestParam Long projectId,
                                   @RequestParam String bizType,
                                   @RequestParam Long bizId,
                                   @RequestParam(required = false) String attachType) {
+        // 项目级数据权限：厂商/监理只能往被分配的项目传交付物/报告（先于业务校验）
+        attachmentScope.assertCanRead(projectId);
         if (file.isEmpty()) {
             throw new BizException(400, "上传文件为空");
         }

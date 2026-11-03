@@ -113,8 +113,8 @@ public class AiController {
         return R.ok(taskService.get(taskId));
     }
 
-    // ── #6 重试任务（ADMIN/MANAGER） ─────────────────────────────────
-    @RequireRole({Role.ADMIN, Role.MANAGER})
+    // ── #6 重试任务（ADMIN/MANAGER/VENDOR/SUPERVISOR：厂商与监理可重试自己项目的解析） ──
+    @RequireRole({Role.ADMIN, Role.MANAGER, Role.VENDOR, Role.SUPERVISOR})
     @PostMapping("/tasks/{taskId}/retry")
     public R<Map<String, Object>> retryTask(@PathVariable Long taskId) {
         AttachmentAiTask task = taskService.retry(taskId);
@@ -123,8 +123,8 @@ public class AiController {
         return R.ok(data);
     }
 
-    // ── #7 触发附件解析（ADMIN/MANAGER） ─────────────────────────────
-    @RequireRole({Role.ADMIN, Role.MANAGER})
+    // ── #7 触发附件解析（ADMIN/MANAGER/VENDOR/SUPERVISOR：交付物/监理报告都需要解析） ──
+    @RequireRole({Role.ADMIN, Role.MANAGER, Role.VENDOR, Role.SUPERVISOR})
     @PostMapping("/attachments/{attachmentId}/parse")
     public R<Map<String, Object>> parseAttachment(@PathVariable Long attachmentId) {
         AttachmentAiTask task = taskService.parse(attachmentId);

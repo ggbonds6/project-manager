@@ -49,9 +49,30 @@ public class ProjectScopeService {
         this.projectMapper = projectMapper;
     }
 
-    /** 当前用户是否不受数据范围限制（ADMIN，或无登录态的服务间/内部调用）。 */
+    /**
+     * 当前用户是否不受数据范围限制：
+     * <ul>
+     *   <li>ADMIN：全量（系统管理需要全局视野）；</li>
+     *   <li>VIEWER 且<b>没有任何分配</b>：全量（领导只读，未分配时默认看全局；
+     *       一旦被分配过项目就只看分配范围）；</li>
+     *   <li>无登录态（服务间/内部调用）：放行。</li>
+     * </ul>
+     * MANAGER / VENDOR / SUPERVISOR 永远受限——无分配 = 什么都看不到。
+     */
     public boolean unrestricted() {
-        return AuthContext.get() == null || AuthContext.get().role() == Role.ADMIN;
+        AuthContext.Current current = AuthContext.get();
+        if (current == null) {
+            return true;
+        }
+        if (current.role() == Role.ADMIN) {
+            return true;
+        }
+        if (current.role() == Role.VIEWER) {
+            Long userId = current.userId();
+            return userId != null && userProjectMapper.selectCount(
+                    new LambdaQueryWrapper<UserProject>().eq(UserProject::getUserId, userId)) == 0;
+        }
+        return false;
     }
 
     /**

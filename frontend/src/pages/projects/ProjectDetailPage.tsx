@@ -68,6 +68,7 @@ import { useAuth } from '@/store/auth';
 import { useUploadTasks } from '@/store/uploadTask';
 import { useDict } from '@/hooks/useOptions';
 import { fmtDate, fmtDateTime, fmtFileSize, fmtMoney } from '@/utils/format';
+import { canManageContent, canContribute } from '@/utils/perm';
 import {
   contractAttachGroupOf,
   contractAttachGroupTitle,
@@ -398,7 +399,10 @@ export default function ProjectDetailPage() {
   /** 报销/付款所需附件清单（字典可配置，界面据此做缺件提醒） */
   const { options: payRequiredAtts } = useDict('PAY_REQUIRED_ATTACH');
 
-  const canEdit = user?.role === 'ADMIN' || user?.role === 'MANAGER';
+  // 甲方管理动作：编辑项目信息/概览、付款凭证、合同附件、删除等（厂商/监理不可见）
+  const canEdit = canManageContent(user?.role);
+  // 协同动作：推进阶段、上传附件（附件中心/分组）、触发 AI 解析 —— 厂商/监理也可用
+  const canUpload = canContribute(user?.role);
   // 付款金额按合同由管理员录入
   const canManagePay = user?.role === 'ADMIN';
   // 总项目容器（有子项目）：无自身阶段流程，仅汇总/公用附件
@@ -864,7 +868,7 @@ export default function ProjectDetailPage() {
                     {st ? <Tag color={st.color}>{st.text}</Tag> : null}
                     {payName ? <Tag color="gold">{payName}</Tag> : null}
                   </div>
-                  {canEdit && (
+                  {canUpload && (
                     <Space size={6} style={{ flexShrink: 0 }}>
                       <Button size="small" icon={<EditOutlined />} onClick={() => setPhaseModal({ open: true, phase: ph })}>
                         记录/推进
@@ -2119,7 +2123,7 @@ export default function ProjectDetailPage() {
     return (
       <Card size="small">
         <Space wrap style={{ marginBottom: 12 }}>
-          {canEdit && (
+          {canUpload && (
             <Button
               type="primary"
               icon={<UploadOutlined />}
@@ -2136,7 +2140,7 @@ export default function ProjectDetailPage() {
             批量补解析：只处理"未解析/解析失败"的附件——这两种才是真的没被 AI 读到；
             不加"全部重解析"，避免一次点击把整个项目的附件重新排队（成本高且没必要）。
           */}
-          {canEdit && aiPendingIds.length > 0 ? (
+          {canUpload && aiPendingIds.length > 0 ? (
             <Tooltip title="对尚未入库或上次解析失败的附件逐个触发解析；解析在后台进行">
               <Button
                 icon={<RobotOutlined />}
@@ -2187,7 +2191,7 @@ export default function ProjectDetailPage() {
                 <Space size={8}>
                   <b style={{ fontSize: 14 }}>{g.title}</b>
                   <span style={{ color: '#8c8c8c', fontSize: 12 }}>{g.items.length} 个文件</span>
-                  {canEdit && g.kind !== 'PAYMENT' && g.kind !== 'PARENT' ? (
+                  {canUpload && g.kind !== 'PAYMENT' && g.kind !== 'PARENT' ? (
                     <Button
                       size="small"
                       type="primary"
@@ -2280,7 +2284,7 @@ export default function ProjectDetailPage() {
                           status={aiStatus.map[a.id]}
                           fallbackIndexStatus={a.aiIndexStatus}
                           fallbackError={a.aiError}
-                          canManage={canEdit}
+                          canManage={canUpload}
                           parsing={aiStatus.parsingIds.includes(a.id)}
                           onReparse={() => void aiStatus.reparse(a.id)}
                           compact

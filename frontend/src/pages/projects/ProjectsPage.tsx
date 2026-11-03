@@ -28,6 +28,7 @@ import {
 import { useNavigate } from 'react-router-dom';
 import { projectApi } from '@/api/project';
 import { useAuth } from '@/store/auth';
+import { canManageContent } from '@/utils/perm';
 import { fmtDateTime, fmtMoney } from '@/utils/format';
 import ProjectFormModal, { ParentOption } from '@/components/ProjectFormModal';
 import {
@@ -76,7 +77,7 @@ export default function ProjectsPage() {
   const [presetParent, setPresetParent] = useState<number | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const canEdit = user?.role === 'ADMIN' || user?.role === 'MANAGER';
+  const canEdit = canManageContent(user?.role);
   const canDelete = user?.role === 'ADMIN';
 
   const load = useCallback(async () => {

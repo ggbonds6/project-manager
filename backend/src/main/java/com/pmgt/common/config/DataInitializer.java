@@ -36,7 +36,9 @@ public class DataInitializer implements ApplicationRunner {
         List<UserSeed> seeds = List.of(
                 new UserSeed("admin", "系统管理员", Role.ADMIN),
                 new UserSeed("jingban01", "王经办", Role.MANAGER),
-                new UserSeed("lingdao01", "李领导", Role.VIEWER)
+                new UserSeed("lingdao01", "李领导", Role.VIEWER),
+                new UserSeed("vendor01", "张工(厂商)", Role.VENDOR),
+                new UserSeed("supervisor01", "李监理", Role.SUPERVISOR)
         );
         for (UserSeed s : seeds) {
             SysUser u = new SysUser();

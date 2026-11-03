@@ -99,6 +99,7 @@
 | code-1.18 | 2026-11-03 | **发布菜单：版本自动检测 + 工具包内"构建"友好降级** | 起因：在 `dist/pm-tools/win` 点菜单 1 直接 FAIL"工具包不含源码"、菜单头部 `main/ai=（未设置）` 要手填版本。① 新增 `ConvertTo-PmVersionKey`（语义比较，`v3.7.10 > v3.7.9`）/ `Get-PmVersionList` / `Get-LatestPmVersion`：扫 `dist/pm-release-*` 与 `pm-ai-release-*` 取最新；② `pm.ps1` 默认 `VersionAuto/AiVersionAuto=true`，启动即自动填最新（头部显示"自动/手动"），菜单 8 输入具体版本锁定、输入 `auto` 恢复；`Get-VersionMap` 与 `deploy.ps1` 同样兜底自动取，找不到才提示"先出包"；③ 工具包内菜单 1 改为说明"需回仓库执行"并给命令（不再抛红字），菜单项文案同步标注；④ 顺手修 `-Action rollback` 仍调用已改名 `Get-CurrentTarget` 的残留 bug；⑤ 重打 `pm-tools` 与 `v3.7.5`/`v1.2.5` 应用包（`SKIP_BUILD=1` 复用镜像，不重建） | `61e5a91` |
 | code-1.19 | 2026-11-03 | **工具包内也能构建（上溯三级定位仓库）+ 空服务器自检崩溃修复** | 用户指出 `dist` 与代码目录是固定相对位置，工具包内不该拒绝构建。① `Get-PmRepoRoot` 增第②分支：`<repo>/dist/pm-tools/win` **上溯三级**即仓库根，判据是根下确有 `scripts/make-release.ps1`（工具包被拷到仓库外仍正确返回空，不误判）；② 新增 `Test-PmInsideToolsPack`，`Do-Build` 在工具包内**跳过工具包自刷新**（`-Project tools` 会删 `dist/pm-tools`，而进程正在其中）只出应用包，仓库内行为不变；③ 修 `Get-CurrentTargets` / `Do-Doctor` 未用 `@()` 包 `Split-PmServers`（空数组被展开成 `$null`）导致未配服务器时 `[FAIL] 找不到属性 Count`；④ `Import-PmConfig` 增用户级回落，工具包放进仓库后不会丢早期保存的服务器；⑤ `部署说明.txt` / `scripts/README.md` / 部署手册同步，并补齐模板里两处缺 `-P 522` 的 `scp` | `6d9a25d` |
 | code-1.20 | 2026-11-03 | **空库 dashboard 修复（空 IN () 崖山兜底）+ 用户-项目数据权限（V16）** | 86 现场三问题：① `/api/dashboard` 报"系统繁忙"（HTTP 200）——清空工作空间后项目表为空，`StatsService.dashboard` 我的待办生成 `project_id IN ()`，崖山报 `YAS-04213`；② 新增用户-项目分配（MANAGER/VIEWER 只能在被分配项目+子孙范围内读写）；③ AI 解析排查——链路本身通（当天 14:29 曾成功写入 OS 8 条），"没解析成功"是清库只清了主系统、未重新触发解析所致。明细见下 | `14df4ce` |
+| code-1.21 | 2026-11-03 | **五角色体系：开放厂商/监理（多方协同）+ 领导全量只读** | 政府项目管理系统要开放给厂商开发/管理人员与监理。角色从三档扩为五档（ADMIN/MANAGER/VIEWER/VENDOR/SUPERVISOR，纯枚举扩展零迁移）；权限矩阵：厂商/监理=分配范围内推进阶段+上传交付物/报告+触发解析（不可碰合同/付款/分工/项目信息/删除）；领导 VIEWER 未分配项目时可见全量（只读）；管理员账户管理模块沿用（用户增删改/重置密码/分配角色/分配项目）。明细见下 | 见下方明细 |
 
 > 各迭代的完整交付说明见下方「各迭代明细」。
 
@@ -1974,6 +1975,41 @@
 - **验证**：后端 `mvn compile` 通过；前端 `tsc --noEmit` 通过；运行时表现以重新出包部署后为准
   （dashboard 空库应返回正常空数据；重新上传附件后 `pm-ai-chunks` 应出现新记录）。
 - **提交**：`14df4ce`
+
+### code-1.21 — 五角色体系：开放厂商/监理（2026-11-03）
+
+- **场景**：系统面向政府项目管理，需开放给**厂商的开发/管理人员**与**监理**——他们只能操作被分配的项目，
+  且只做「协同贡献」动作（推进阶段、上传交付物/监理报告、触发附件解析），不能碰合同金额、付款、分工与项目档案。
+- **权限矩阵（后端 @RequireRole + ProjectScopeService 双层收口）**：
+
+  | 能力 | ADMIN | MANAGER | VIEWER | VENDOR | SUPERVISOR |
+  | --- | --- | --- | --- | --- | --- |
+  | 数据范围 | 全量 | 分配+子孙，无分配=空 | **未分配=全量**；分配后=分配+子孙（只读） | 分配+子孙，无分配=空 | 分配+子孙，无分配=空 |
+  | 用户/字典/模板/日志 | ✅ | — | — | — | — |
+  | 项目建/删/编辑、概览、分工 | ✅ | ✅ | — | — | — |
+  | 合同/付款（金额敏感） | ✅ | 只读+凭证编辑 | 只读(范围) | 只读(范围) | 只读(范围) |
+  | **阶段推进** | ✅ | ✅ | — | ✅ | ✅ |
+  | **附件上传/触发解析** | ✅ | ✅ | — | ✅ | ✅ |
+  | 附件/文档删除、AI 文档删除 | ✅ | ✅ | — | — | — |
+
+- **后端改动**：`Role` 枚举 +`VENDOR`/`SUPERVISOR`（纯枚举，库中角色列为字符串，**零迁移**）；
+  `ProjectScopeService.unrestricted()`：VIEWER 无分配 → 全量（领导只读看全局，一旦分配过就只看分配范围）；
+  `ProjectController.updatePhase`、`AiController` 重试/触发解析、`AttachmentController.upload`
+  放开到 `{ADMIN,MANAGER,VENDOR,SUPERVISOR}`；上传接口顺手加 `assertCanRead(projectId)`
+  （厂商只能往被分配的项目传）；`DataInitializer` 种子补 `vendor01`/`supervisor01`（密码 123456，仅空库时种）。
+- **前端改动**：新增 `utils/perm.ts`（`isAdmin/canManageContent/canContribute` 三个判定，与后端矩阵一一对应）；
+  `ProjectDetailPage` 拆分 `canEdit`（甲方管理）与 `canUpload`（协同贡献）——阶段推进、附件中心上传、
+  分组上传、批量解析、附件卡重解析用 `canUpload`；付款凭证、合同附件、删除、基本信息编辑保持 `canEdit`；
+  `ProjectsPage` 新建项目 = `canManageContent`；用户管理角色选项加「厂商/监理」+ 角色 Tag 悬浮显示权限说明；
+  **AI 问答/知识库入口本轮维持 ADMIN/MANAGER**——开放给厂商/监理前必须先把 user_project 接入
+  AI 作用域解析（scope_token 是服务间调用无用户态），否则会越权问答，记为后续迭代。
+- **管理员账号**：`DataInitializer` 空库时预置 `admin/123456`（存量环境已有）；上线后请立即改密——
+  用户管理模块已支持：新增人员（账号/姓名/角色/初始密码）、启停、重置密码、**分配项目**（code-1.20）。
+- **问题 2（[ai-pipeline] 非法阶段迁移 DONE→FAILED）**：按用户要求**本次仅记录**，待重新上传复现后再查；
+  该 400 是主系统状态机正确拒绝了 AI 的乱序终态上报，未污染数据。
+- **验证**：`mvn compile` ✅；`tsc --noEmit` ✅；权限行为以出包部署后为准（用 vendor01 未分配项目登录应看不到任何项目）。
+- **提交**：见下方哈希回填
+
 
 ## 功能完成度
 
