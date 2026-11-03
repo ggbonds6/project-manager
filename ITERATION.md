@@ -14,7 +14,7 @@
 | 附件存储 | 抽象 `AttachmentStorage`：默认本地盘，可切**华为 OBS**（`app.storage.type`）；归属分四类 `PROJECT` / `PROJECT_PHASE` / `CONTRACT` / `PAYMENT` |
 | 需求基线 | `docs/政府信息化项目管理系统-设计方案.md`（设计与实现同步稿，Q1–Q15 处置状态见 §11） |
 | 脚本清单 | `scripts/README.md`（发版打包 / 演示数据 / 开发机数据库工具） |
-| 当前版本 | **v3.7.5**（2026-11-03：`code-1.11~1.17` 部署自动化——`.env` 三态合并、原子入口/菜单/回滚、工具包与应用包解耦、多台服务器 / SSH 522 端口 / `pm.sh` 执行权限自愈；同批 `code-1.9/1.10` 修 H1 跨线程并打通解析流水线上报） |
+| 当前版本 | **v3.7.5**（2026-11-03：`code-1.11~1.19` 部署自动化——`.env` 三态合并、原子入口/菜单/回滚、工具包与应用包解耦、多台服务器 / SSH 522 端口 / `pm.sh` 执行权限自愈、版本自动检测、**工具包内可直接构建**；同批 `code-1.9/1.10` 修 H1 跨线程并打通解析流水线上报） |
 | ai-backend | **`ai-1.2.5`**（2026-11-03）：Java 版 AI 能力服务（Spring Boot 3.3.5 / Java 17，**与主系统同栈**），**独立构建与部署**（默认 8100、独立镜像与发版，不动主系统）；附件解析 + 平台 OCR + 文档库/问答 + **检索链路（Embedding 召回 + Reranker 精排，向量后端可切 `local`/`opensearch`）** + **结构化引用 `citations`**（答案按 `[n]` 标注、可跳附件第 N 页）；接口 `/analyze`、`/documents`、`/upload-tasks`、`/chat`、`/admin/reindex`（全量重建索引，可中断续跑）；**发版链路与主系统对齐**（`make-release.ps1 -Project ai`，见 v3.6.2）；`code-1.6` 起切片改进默认关（`AI_CHUNK_IMPROVED=false`）；见 `ai-backend/README.md`。原 Python 版 `ai-service/` **已删除**（知识资产迁入 `ai-backend/docs/`） |
 | 仓库 | GitHub `ggbonds6/project-manager`（main 分支，全程 git 管理） |
 
@@ -97,6 +97,7 @@
 | code-1.16 | 2026-11-03 | **自检升级为真连通性检查（SSH / SCP / 远端 docker）+ 未配置服务器不再报错** | 菜单 9 / `-Action doctor`：未配服务器时只做本机检查并打印"配 SSH 四步"（不再抛 `缺少服务器地址`）；配了则实测 SSH（BatchMode）→ **上传探针文件验证 SCP 可写** → 检查远端 `docker compose` / `pm.sh` / 部署根可写；失败按 OpenSSH 报错给出下一步（公钥未装 / 指纹变更 / 端口不通 / 网络不可达）。同时 `make-release` 遇到"旧目录删不掉"改为警告 + 覆盖写入，不再中断打包 | `a078488` |
 | code-1.17 | 2026-11-03 | **多台服务器 + SSH 522 端口 + `pm.sh` 执行权限自愈** | 起因：`10.254.208.86` 的 SSH 是 **522**（连默认 22 → `Connection refused`）、服务端 `./pm.sh` 报 `Permission denied`（`-rw-rw-rw-` 缺 `x` 位）、且 `dist/pm-tools/win/lib` 两个 lib 未随仓库刷新。① 服务端 `pm.sh` 升 **1.1.0**：`version` 打印路径/权限/执行位自检、`help`/`menu` 给出 `chmod 755` 修法（一条命令自证"是不是旧版"）；② `New-PmTarget` 支持每台 `user@host:端口` 覆盖全局，`Split-PmServers` 多台逗号分隔，`pm.ps1` 改 `Get-CurrentTargets` 让上传/升级/日志/状态/doctor/一键**逐台串行**（回滚先选目标，不一次动两台），`deploy.ps1` 同步；三个入口默认端口改 **522**；③ `Invoke-PmUpload` 上传后自动 `chmod 755 $RemoteRoot/pm.sh`，doctor 增执行位检查；④ SSH hints / 四步提示改 cmd 版 `%USERPROFILE%` + `-p 522`，明确"`scp -P 522`、两台装同一把公钥、不用重新生成密钥"；⑤ `部署说明.txt`、部署手册 §0/§2.4/§4.2/§6、`scripts/README.md` 同步；重新 `-Project tools` 打包并逐文件哈希核对 | `33e70e8` |
 | code-1.18 | 2026-11-03 | **发布菜单：版本自动检测 + 工具包内"构建"友好降级** | 起因：在 `dist/pm-tools/win` 点菜单 1 直接 FAIL"工具包不含源码"、菜单头部 `main/ai=（未设置）` 要手填版本。① 新增 `ConvertTo-PmVersionKey`（语义比较，`v3.7.10 > v3.7.9`）/ `Get-PmVersionList` / `Get-LatestPmVersion`：扫 `dist/pm-release-*` 与 `pm-ai-release-*` 取最新；② `pm.ps1` 默认 `VersionAuto/AiVersionAuto=true`，启动即自动填最新（头部显示"自动/手动"），菜单 8 输入具体版本锁定、输入 `auto` 恢复；`Get-VersionMap` 与 `deploy.ps1` 同样兜底自动取，找不到才提示"先出包"；③ 工具包内菜单 1 改为说明"需回仓库执行"并给命令（不再抛红字），菜单项文案同步标注；④ 顺手修 `-Action rollback` 仍调用已改名 `Get-CurrentTarget` 的残留 bug；⑤ 重打 `pm-tools` 与 `v3.7.5`/`v1.2.5` 应用包（`SKIP_BUILD=1` 复用镜像，不重建） | `61e5a91` |
+| code-1.19 | 2026-11-03 | **工具包内也能构建（上溯三级定位仓库）+ 空服务器自检崩溃修复** | 用户指出 `dist` 与代码目录是固定相对位置，工具包内不该拒绝构建。① `Get-PmRepoRoot` 增第②分支：`<repo>/dist/pm-tools/win` **上溯三级**即仓库根，判据是根下确有 `scripts/make-release.ps1`（工具包被拷到仓库外仍正确返回空，不误判）；② 新增 `Test-PmInsideToolsPack`，`Do-Build` 在工具包内**跳过工具包自刷新**（`-Project tools` 会删 `dist/pm-tools`，而进程正在其中）只出应用包，仓库内行为不变；③ 修 `Get-CurrentTargets` / `Do-Doctor` 未用 `@()` 包 `Split-PmServers`（空数组被展开成 `$null`）导致未配服务器时 `[FAIL] 找不到属性 Count`；④ `Import-PmConfig` 增用户级回落，工具包放进仓库后不会丢早期保存的服务器；⑤ `部署说明.txt` / `scripts/README.md` / 部署手册同步，并补齐模板里两处缺 `-P 522` 的 `scp` | 见下方明细 |
 
 > 各迭代的完整交付说明见下方「各迭代明细」。
 
@@ -1910,6 +1911,32 @@
   `RepoRoot` 为空、版本检测仍正确；工具包 5 个文件与仓库哈希一致；镜像包 158.7 MB / 131.0 MB 已刷新。
 - **未做（如实）**：未在真实 86/87 上跑完整发布；菜单交互由用户自行刷新验证。
 - **提交**：`61e5a91`（代码与文档；另有单独一笔哈希回填提交）
+
+### code-1.19 — 工具包内也能构建（上溯三级定位仓库）+ 空服务器自检崩溃修复（2026-11-03）
+
+- **起因（用户纠正）**：上一版把"工具包内不能构建"当成硬约束。用户指出 `dist/` 与代码目录是**固定相对位置**
+  （`<仓库>/dist/pm-tools/win` 上溯三级就是仓库根），工具包内完全可以构建，这个必须支持。
+- **仓库定位**：`Get-PmRepoRoot` 保留原分支（仓库内 `<repo>/scripts`，同目录有 `make-release.ps1`），新增第二分支：
+  从 `$PmHome`（`.../pm-tools/win`）上溯三级取候选根，**且必须存在 `scripts/make-release.ps1` 才采纳**——
+  工具包被拷到仓库外时上溯到的目录不会有这个文件，仍返回空（不会把 `D:\` 之类误判成仓库）。
+- **不删自己**：`make-release.ps1 -Project tools` 会 `Remove-Item dist/pm-tools`，而进程正运行在这个目录里。
+  新增 `Test-PmInsideToolsPack`（按 `PmHome` 是否位于 `pm-tools` 下判断），`Do-Build` 在工具包内**跳过工具包自刷新**、
+  只构建应用包并打印原因；在仓库里仍先刷工具包（保持原来"工具改了顺手带上"的行为）。
+- **顺手修的真 bug（空服务器自检崩溃）**：`Split-PmServers` 空输入 `return @()` 会被 PowerShell 展开成 `$null`，
+  `Get-CurrentTargets` 与 `Do-Doctor` 没有用 `@()` 包裹，于是在"没配服务器"这条最常见路径上
+  `$servers.Count` 在 `StrictMode 3.0` 下抛 `[FAIL] 在此对象上找不到属性"Count"`（本该打印配 SSH 的四步）。
+  两处改为 `@(Split-PmServers ...)`，并在函数注释里写明"调用方必须用 `@()` 包住"。
+- **配置不丢**：工具包进了仓库后 `Get-PmConfigPath` 走 `<repo>/.workbuddy`，早期从工具包运行写在
+  `%LOCALAPPDATA%\pm-deploy` 的那份会读不到；`Import-PmConfig` 增回落——仓库配置缺失时读用户级那份（不复制、只读）。
+- **文档同步**：`部署说明.txt`（`win/pm.ps1` 那段改为"放在 `<仓库>\dist\pm-tools\win` 时构建直接可用"）、
+  `scripts/README.md` 的 `pm.ps1` 行、部署手册 §4.2 两段；另补齐模板里两处缺端口的 `scp`（`-P 522`）。
+- **验证**：5 个 `.ps1` Parser OK；在工具包目录下断言 `Get-PmRepoRoot=<repo>`、`Test-PmInsideToolsPack=True`、
+  `DistDir=<repo>\dist`、最新版本 `v3.7.5` / `v1.2.5`；把工具包副本放到仓库外再断言 `Get-PmRepoRoot` 为空（降级正确）；
+  在 `dist/pm-tools/win` 里实跑 `pm.ps1 -Action doctor`（`-Server ''`）→ 本机检查通过、版本自动识别、打印配 SSH 四步、`exit 1`（不再报 Count）；
+  工具包 5 个文件与仓库哈希逐一 `SAME`。
+- **未做（如实）**：没有在工具包内真跑一次 `-Action build`（会触发 docker 构建，按约定不主动重建镜像）；
+  真实 86/87 的完整发布仍未跑。
+- **提交**：见下方哈希回填
 
 ## 功能完成度
 

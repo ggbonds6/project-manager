@@ -360,7 +360,9 @@ if ($isToolsPack) {
 5) Windows 端（win/，可选；只在开发机/跳板机上用）
    win/pm.cmd       ★双击这个：自动用 PowerShell 7 运行 pm.ps1，结束后窗口不会闪退
    win/deploy.cmd   快捷键版（上传 + 升级 + 日志）
-   win/pm.ps1       菜单 + 单步（上传/升级/日志/回滚；构建需要仓库，工具包内不可用）
+   win/pm.ps1       菜单 + 单步（构建/上传/升级/日志/回滚）
+                    ★构建：工具包放在 <仓库>\dist\pm-tools\win 时直接可用（脚本上溯三级找到仓库，
+                      并自动跳过"刷新工具包"避免删掉正在运行的目录）；工具包被拷到仓库外才会提示回仓库执行
    win/deploy.ps1   "上传 + 升级 + 日志"的快捷封装
    win/lib/*.ps1    公共层与原子动作（不要单独执行）
    要求 PowerShell 7（pwsh）。常用（内网端口 522）：
@@ -566,7 +568,7 @@ AI 能力服务 $Version 服务器部署步骤（$arch，离线：只 load 不 b
 服务器上【不需要源码】，也不在服务器上构建。
 
 0) 前置：服务器上要有 pm.sh（一次性；应用包不再携带）
-   scp -r dist/pm-tools/pm.sh lhim@<AI服务器>:/home/lhim/pm/
+   scp -P 522 -r dist/pm-tools/pm.sh lhim@<AI服务器>:/home/lhim/pm/
    已有就跳过；确认： cd /home/lhim/pm && bash pm.sh version
 
 1) 上传（开发机执行）
@@ -768,7 +770,7 @@ PM $Version 服务器部署步骤（$arch，离线：只 load 不 build）
      └─ ai/                              ← AI 能力服务运行目录（由 dist/pm-ai-release-<版本>/ 上传；没部署 AI 就没有这个目录）
 
 0) 前置：服务器上要有 pm.sh（一次性；应用包不再携带）
-   scp -r dist/pm-tools/pm.sh lhim@<服务器>:/home/lhim/pm/
+   scp -P 522 -r dist/pm-tools/pm.sh lhim@<服务器>:/home/lhim/pm/
    已有就跳过；确认： cd /home/lhim/pm && bash pm.sh version
 
 1) 上传（开发机执行；两台服务器各一份）

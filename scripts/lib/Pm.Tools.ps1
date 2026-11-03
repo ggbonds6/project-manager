@@ -16,14 +16,28 @@ Set-StrictMode -Version 3.0
 
 # 脚本位置：
 #   仓库内      → <repo>/scripts（同目录有 make-release.ps1）
-#   部署工具包  → <dist>/pm-tools/win（没有 make-release.ps1，不能构建）
+#   部署工具包  → <repo>/dist/pm-tools/win（上溯三级即仓库根，构建照常可用）
+#                被拷到仓库外时上溯不到仓库，构建会拒绝，上传/升级/回滚/日志仍可用
 $script:PmHome = Split-Path -Parent $PSScriptRoot
 
 function Get-PmRepoRoot {
+    # ① 仓库内：<repo>/scripts（同目录有 make-release.ps1）
     if (Test-Path -LiteralPath (Join-Path $script:PmHome 'make-release.ps1') -PathType Leaf) {
         return (Split-Path -Parent $script:PmHome)
     }
+    # ② 部署工具包：<repo>/dist/pm-tools/win → 上溯三级就是仓库根（dist 的上一级）。
+    #    判据是"仓库根下确实有 scripts/make-release.ps1"，所以工具包被拷到仓库外时不会误判。
+    $candidate = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $script:PmHome))
+    if (-not [string]::IsNullOrWhiteSpace($candidate) -and
+        (Test-Path -LiteralPath (Join-Path $candidate 'scripts\make-release.ps1') -PathType Leaf)) {
+        return $candidate
+    }
     return $null
+}
+
+# 当前是否运行在 <repo>/dist/pm-tools 下（用于"不要自己删自己"的判断）
+function Test-PmInsideToolsPack {
+    return ($script:PmHome -match '[\\/]pm-tools([\\/]|$)')
 }
 
 function Get-PmDistDir {
@@ -47,7 +61,7 @@ function Get-PmWorkDir {
 function Get-PmRepoRootOrThrow {
     $repo = Get-PmRepoRoot
     if (-not $repo) {
-        throw '当前是部署工具包（不含源码与构建脚本）：构建/出包请在仓库里执行；工具包只做上传、升级、回滚、日志'
+        throw '找不到代码目录（工具包被拷到仓库外，上溯三级没有 scripts/make-release.ps1）：构建/出包请在仓库里执行；工具包仍可做上传、升级、回滚、日志'
     }
     return $repo
 }
@@ -94,6 +108,8 @@ function Pause-Pm {
 }
 
 # 多台服务器：菜单/参数里用逗号或分号分隔（如 "lhim@10.254.208.86, lhim@10.254.208.87"）
+# 拆分多台服务器（逗号/分号/空白都算分隔）。★调用方务必用 @() 包住：
+# 空输入时本函数返回 @()，但 PowerShell 会把空数组展开成 $null，$x.Count 在 StrictMode 下会报错。
 function Split-PmServers([string]$Text) {
     if ([string]::IsNullOrWhiteSpace($Text)) { return @() }
     return @($Text -split '[,;\s]+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
@@ -305,19 +321,29 @@ function Get-PmConfigPath {
         $dir = Join-Path $repo '.workbuddy'
     }
     else {
-        $base = $env:LOCALAPPDATA
-        if ([string]::IsNullOrWhiteSpace($base)) { $base = [System.IO.Path]::GetTempPath() }
-        $dir = Join-Path $base 'pm-deploy'
+        $dir = Split-Path -Parent (Get-PmUserConfigPath)
     }
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     return (Join-Path $dir 'deploy-config.json')
 }
 
+# 用户级配置：工具包被拷到仓库外时用。
+# 注：早期版本从工具包内运行会写到这里；现在工具包在仓库里时优先用仓库配置，
+#     所以 Import-PmConfig 仍会在仓库配置缺失时回落到这份（升级后"上次的服务器"不会丢）。
+function Get-PmUserConfigPath {
+    $base = $env:LOCALAPPDATA
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = [System.IO.Path]::GetTempPath() }
+    return (Join-Path (Join-Path $base 'pm-deploy') 'deploy-config.json')
+}
+
 function Import-PmConfig {
     $p = Get-PmConfigPath
-    if (-not (Test-Path -LiteralPath $p)) { return $null }
-    try { return Get-Content -LiteralPath $p -Raw -Encoding utf8 | ConvertFrom-Json }
-    catch { return $null }
+    foreach ($candidate in @($p, (Get-PmUserConfigPath))) {
+        if ([string]::IsNullOrWhiteSpace($candidate) -or -not (Test-Path -LiteralPath $candidate)) { continue }
+        try { return (Get-Content -LiteralPath $candidate -Raw -Encoding utf8 | ConvertFrom-Json) }
+        catch { continue }
+    }
+    return $null
 }
 
 function Save-PmConfig([pscustomobject]$Config) {

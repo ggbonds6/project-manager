@@ -140,7 +140,9 @@ function Save-CurrentConfig {
 
 # 目标可以是一台，也可以是多台（菜单 8 / -Server 用逗号分隔；每台可带 :端口 覆盖全局 -Port）
 function Get-CurrentTargets {
-    $servers = Split-PmServers $script:Cfg.Server
+    # ★ 必须用 @() 包住：Split-PmServers 空输入返回 @()，函数返回值会被展开成 $null，
+    #   下面 $servers.Count 在 StrictMode 3.0 下会报"找不到属性 Count"。
+    $servers = @(Split-PmServers $script:Cfg.Server)
     if ($servers.Count -eq 0) {
         throw '还没有设置目标服务器（菜单 8 或参数 -Server；多台用逗号分隔）'
     }
@@ -176,21 +178,28 @@ function Get-VersionMap {
 
 # ── 菜单动作 ────────────────────────────────────────────────
 function Do-Build {
-    # 工具包（dist/pm-tools/win）里没有源码与 make-release.ps1：不抛红字，直接给"回仓库"的下一步
+    # 工具包在 <repo>\dist\pm-tools\win 时，上溯三级就是代码目录（dist 的上一级），可以直接构建。
     $repo = Get-PmRepoRoot
     if (-not $repo) {
-        Write-PmWarn '当前运行的是【部署工具包】（dist/pm-tools/win）：这里没有源码与 make-release.ps1，不能构建/出包。'
-        Write-PmInfo '构建请在仓库里执行（任选其一）：'
+        Write-PmWarn '找不到代码目录：只有把工具包放在 <仓库>\dist\pm-tools\win（或仓库根就在上三级）时才能构建。'
+        Write-PmInfo '工具包被拷到仓库外时，请在仓库里执行（任选其一）：'
         Write-PmInfo '  pwsh -NoProfile -File <仓库>\scripts\pm.ps1                 # 菜单'
         Write-PmInfo '  pwsh -NoProfile -File <仓库>\scripts\make-release.ps1 <版本>  # 直接出包（AI 加 -Project ai）'
-        Write-PmInfo '工具包能做的：2 上传 / 3 升级 / 4-5 日志 / 6 回滚 / 9 自检（发布包已就绪即可）。'
+        Write-PmInfo '在仓库外时工具包仍能做：2 上传 / 3 升级 / 4-5 日志 / 6 回滚 / 9 自检。'
         return
     }
-    # 顺手刷新工具包，避免"应用更新了但服务器上的 pm.sh 还是旧的"
     $make = Join-Path $repo 'scripts\make-release.ps1'
-    Write-PmInfo '刷新部署工具包（dist/pm-tools）'
-    & pwsh -NoProfile -File $make -Project tools
-    if ($LASTEXITCODE -ne 0) { throw '构建部署工具包失败' }
+    # 从工具包内运行时不要刷新工具包：make-release -Project tools 会删掉 dist/pm-tools，
+    # 而当前进程正运行在这个目录里（Windows 下删不掉，还可能把自己替换掉）。
+    if (Test-PmInsideToolsPack) {
+        Write-PmInfo '当前在 dist\pm-tools 内运行：跳过工具包自刷新（避免删掉正在使用的目录），只构建应用包'
+        Write-PmInfo 'pm.sh 或 win/ 里有改动时，回仓库执行：pwsh -NoProfile -File .\scripts\make-release.ps1 -Project tools'
+    }
+    else {
+        Write-PmInfo '刷新部署工具包（dist/pm-tools）'
+        & pwsh -NoProfile -File $make -Project tools
+        if ($LASTEXITCODE -ne 0) { throw '构建部署工具包失败' }
+    }
     Invoke-PmBuild -Versions (Get-VersionMap) -Project $script:Cfg.Project -Fast:$Fast
 }
 
@@ -220,7 +229,7 @@ function Do-Status {
 
 function Do-Doctor {
     # 没配服务器也要能跑：只做本机检查，再给出配 SSH 的四步（不抛异常）
-    $servers = Split-PmServers $script:Cfg.Server
+    $servers = @(Split-PmServers $script:Cfg.Server)
     $map = @{}
     if (-not [string]::IsNullOrWhiteSpace($script:Cfg.Version)) { $map['main'] = $script:Cfg.Version }
     if (-not [string]::IsNullOrWhiteSpace($script:Cfg.AiVersion)) { $map['ai'] = $script:Cfg.AiVersion }
@@ -366,7 +375,7 @@ function Show-Menu {
         }
         Write-Host ''
         if ($null -eq (Get-PmRepoRoot)) {
-            Write-Host '   1) 构建镜像并出包（工具包内不可用：需回仓库执行 scripts\pm.ps1）'
+            Write-Host '   1) 构建镜像并出包（工具包在仓库外：需回仓库执行 scripts\pm.ps1）'
         }
         else {
             Write-Host '   1) 构建镜像并出包'
