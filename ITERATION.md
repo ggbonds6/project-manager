@@ -14,8 +14,8 @@
 | 附件存储 | 抽象 `AttachmentStorage`：默认本地盘，可切**华为 OBS**（`app.storage.type`）；归属分四类 `PROJECT` / `PROJECT_PHASE` / `CONTRACT` / `PAYMENT` |
 | 需求基线 | `docs/政府信息化项目管理系统-设计方案.md`（设计与实现同步稿，Q1–Q15 处置状态见 §11） |
 | 脚本清单 | `scripts/README.md`（发版打包 / 演示数据 / 开发机数据库工具） |
-| 当前版本 | **v3.7.4**（2026-11-03：`code-1.10` 解析流水线上报打通——主系统透传 `run_id`/`project_id`，AI 按 `run-<taskId>` 回写五阶段/产物/终态；上一轮 `code-1.8` 出包 v3.7.3） |
-| ai-backend | **`ai-1.2.4`**（2026-11-03）：Java 版 AI 能力服务（Spring Boot 3.3.5 / Java 17，**与主系统同栈**），**独立构建与部署**（默认 8100、独立镜像与发版，不动主系统）；附件解析 + 平台 OCR + 文档库/问答 + **检索链路（Embedding 召回 + Reranker 精排，向量后端可切 `local`/`opensearch`）** + **结构化引用 `citations`**（答案按 `[n]` 标注、可跳附件第 N 页）；接口 `/analyze`、`/documents`、`/upload-tasks`、`/chat`、`/admin/reindex`（全量重建索引，可中断续跑）；**发版链路与主系统对齐**（`make-release.ps1 -Project ai`，见 v3.6.2）；`code-1.6` 起切片改进默认关（`AI_CHUNK_IMPROVED=false`）；见 `ai-backend/README.md`。原 Python 版 `ai-service/` **已删除**（知识资产迁入 `ai-backend/docs/`） |
+| 当前版本 | **v3.7.5**（2026-11-03：`code-1.11` 部署自动化——`.env` 三态合并 + 开发机一键发布；同批 `code-1.9/1.10` 修 H1 跨线程并打通解析流水线上报） |
+| ai-backend | **`ai-1.2.5`**（2026-11-03）：Java 版 AI 能力服务（Spring Boot 3.3.5 / Java 17，**与主系统同栈**），**独立构建与部署**（默认 8100、独立镜像与发版，不动主系统）；附件解析 + 平台 OCR + 文档库/问答 + **检索链路（Embedding 召回 + Reranker 精排，向量后端可切 `local`/`opensearch`）** + **结构化引用 `citations`**（答案按 `[n]` 标注、可跳附件第 N 页）；接口 `/analyze`、`/documents`、`/upload-tasks`、`/chat`、`/admin/reindex`（全量重建索引，可中断续跑）；**发版链路与主系统对齐**（`make-release.ps1 -Project ai`，见 v3.6.2）；`code-1.6` 起切片改进默认关（`AI_CHUNK_IMPROVED=false`）；见 `ai-backend/README.md`。原 Python 版 `ai-service/` **已删除**（知识资产迁入 `ai-backend/docs/`） |
 | 仓库 | GitHub `ggbonds6/project-manager`（main 分支，全程 git 管理） |
 
 ---
@@ -89,6 +89,7 @@
 | code-1.8 | 2026-10-26 | **两个真机缺陷：AI 文档库列表遇"孤儿文档"必 500（不可变 Map `.get(null)` NPE）+ AI 镜像部署时自带运行期 `work/`** | **① Bug1（阻塞级）**：`GET /api/ai/documents?page=1&size=10` 返回 HTTP 200 但 `{"code":500,"message":"系统繁忙"}`，堆栈落在 `AiDocumentService.list()` 的 `projectNames.get(pid)`。根因：**孤儿 AI 文档**（AI 侧有、`attachment.ai_doc_id` 无匹配）时 `pid=null`，而 `scopeResolver.projectNames()` 在"一个项目都没查到"时返回 `Map.of()`（不可变 Map），`MapN.get(null)` 抛 NPE——这也解释了它为何逃过既有单测：只要还有一个附件能算出项目，返回的就是可变 `LinkedHashMap`，`get(null)` 只是返回 null。修法：`pid == null ? null : projectNames.get(pid)`；`toVO` 的 `projectName` 不再伪造 `"未知项目"`，算不出就输出 null（前端显示空态）。**同类审计**全仓 24 处 `Map.of()`/`Map.copyOf()`/`Collectors.toMap` 产出点：另修 2 处同类风险（`AiQueryService.payments` 的 `Payment.projectId` 经 contractId OR 分支匹配时可为 null；`AttachmentController` 单条上传任务 `bizId` 为 null 时 `phaseNameOf` 返回 `Map.of()`），其余 21 处已有 `x == null ? null :` 守卫或键恒非空（清单进明细）。**② Bug2**：容器里 `ls /app/work` 有 `docs/ chunks/ pages/ samples/ vectors/ tasks.json`（日期 2026-09-20）。查证结论与任务书措辞不同：**镜像本身没有 `app/work`**（`docker export` 列镜像根文件系统只有 `app/app.jar`），那些文件来自本机 `ai-local` 编排的 bind mount（`${AI_WORK_DIR:-./work}` → `ai-backend/work`）；但 **`.dockerignore` 之前确实没生效**——AI 镜像的构建上下文是**仓库根**（Dockerfile 里是 `COPY ai-backend/...`），`ai-backend/.dockerignore` 不参与，仓库根 `.dockerignore` 又没排除 `ai-backend/work`/`target`。修法：仓库根 `.dockerignore` 增 `ai-backend/work`、`ai-backend/target`、`ai-backend/.env`；`ai-backend/.dockerignore` 补"`work/` 是运行期数据，绝不能进镜像"注释；Dockerfile 写明"刻意不 COPY work/"。**验证**：`mvn -o -f backend/pom.xml test` **265 例全绿**（基线 260，新增 5）；把修复行临时改回旧写法后新用例**复现** `ImmutableCollections$MapN.get` NPE（2 例 ERROR），改回即绿；出包 `v3.7.3` / `v1.2.2` 并本地重启，真机 `GET /api/ai/documents?page=1&size=10` → `code=0` 且 total>0、孤儿文档在列且 `projectName=null`，`GET /api/ai/runs?status=QUEUED,RUNNING` → 200 | `b99acb9` |
 | code-1.9 | 2026-11-03 | **H1 守卫跨线程缺陷：附件解析全量失败（扫描件 + 文本 PDF）** | 根因：守卫判据是"本线程"的 ThreadLocal，而 OCR / 向量化跑在自建池里；池线程看不到任务线程的 L1 上下文 ⇒ 合法解析被判违规。新增两态 `GateContext`（准入/旁路）+ `wrap` + `withL1Bypass`，三个池提交点接入，重建/抽取/同步入库补准入；`mvn -o test` **298 例 / 0 失败**（+6 跨线程用例）；真网关冒烟 `/health?with_llm=true` → `ok=true`、`/ocr/file` → 文本非空；出包 `pm-ai-backend:v1.2.3` | `0ccb7e6` |
 | code-1.10 | 2026-11-03 | **P1 上报链路打通：run_id 透传 + 开关固化 + 空阶段如实说明** | 主系统提交解析时带 `run-<taskId>` 与 `project_id`；AI 按主系统给的 run_id 上报五阶段/产物/终态（**没给就不上报并 WARN**，不再发注定 400 的请求）；`.env.example` 把 `AI_PIPELINE_ENABLED` 置 true 并写清令牌**双向**语义（主系统侧 fail closed）；流水线详情对"零阶段"给出三个自查点（**不伪造阶段行**）。`ai-backend` **300 例**、主系统 **265 例**全绿；本地桩端到端收到 5 阶段 + 5 产物 + 事件 + 终态，全部挂在 `/runs/run-7/` 下 | `ca10c36` |
+| code-1.11 | 2026-11-03 | **部署自动化：`.env` 三态合并 + 开发机一键发布** | `pm.sh` 新增 `env-merge` 并在 `upgrade` 时自动执行：模板新增键补齐、没改过的默认值跟随、**密钥与自定义值永不覆盖**、拓扑/存储/端口类不跟随、模板已删的键只报不删、改写前备份（留 5 份）；新增 `scripts/deploy.ps1`（scp → 远端 upgrade → status → 拉日志，`-Follow` 持续跟踪）；出包 `v3.7.5` / `v1.2.5` | `（回填）` |
 
 > 各迭代的完整交付说明见下方「各迭代明细」。
 
@@ -1786,6 +1787,16 @@
 - **验证**：`ai-backend` **300 例 / 0 失败**（新增 2 例：`run_id` 透传后所有上报都在 `/runs/run-42/` 下；无 run_id 时 0 次回调）；主系统 **265 例 / 0 失败**（断言 `submitParse` 收到 `run-<taskId>` 与项目 id）；**本地桩端到端**（假主系统 + 真 AI 服务）：提交 `run_id=run-7`、`project_id=55` 的图片任务，桩按序收到 PARSE(RUNNING/DONE) → page_digest → CLEAN(SKIPPED) → clean_diff → CHUNK → chunk_manifest → EMBED → embed_batch → INDEX → DONE → finish，全部 `/api/ai/pipeline/runs/run-7/` 且 `X-AI-Service-Token` 存在。
 - **未做（如实）**：没有在真主系统 + 真崖山库上跑一遍完整回写（本地桩不校验状态机与表约束，交给部署后验证）；主系统的 `projection_note` 未在浏览器里人眼确认（按约定只做接口/构建核对）。
 - **提交**：`ca10c36`
+
+### code-1.11 — 部署自动化：`.env` 三态合并（`pm.sh env-merge`）+ 开发机一键发布（`deploy.ps1`）（2026-11-03）
+
+- **需求**：① 迭代后模板可能新增/修改/删除键，服务器 `.env` 里存着数据库口令、`JWT_SECRET`、OBS AK/SK、LLM key，**既不能回传也不能被覆盖**，手工 diff 慢且易漏；② 想要"开发机一条命令：上传 → 替换 → 重载 → 启动 → 本地同步看日志"。
+- **`pm.sh env-merge <main|ai> [--dry-run]`**（三态合并：新模板 / 现状 / 上次模板基线 `.env.template-state`）：新增键补齐（密钥留空提示）；当前值==基线（没改过）跟随新模板；当前值!=基线（改过）保留并标注；**密钥类永不覆盖**；**拓扑/存储/端口类即使模板默认值变了也不跟随**（`APP_STORAGE_*`/`YASHAN_*`/`WEB_PORT`/`AI_BIND_IP`/`VEC_*`/`UPLOAD_VOLUME`/`IMAGE_TAG` 等）；模板已删除的键只报数量、绝不自动删；改写前备份 `.env.bak.<时间戳>`（保留 5 份）；日志与 `--dry-run` 里密钥只露首尾 2 位。
+- **接入升级**：`bash pm.sh upgrade <工程> <包>` 在 load 之前自动跑 `env-merge`（新版本要用的新键先补齐，避免"容器起来才发现缺配置"）；合并失败则不启动任何容器。
+- **`scripts/deploy.ps1`**：解析 `dist/` 包 → 检查免密 ssh/建目录 → 逐个 `scp`（`pm.sh` + 工程目录，不用通配符）→ `bash pm.sh upgrade` → `pm.sh status` → 打印并保存最近 N 行日志（`-Tail`，默认 200，落 `.workbuddy/deploy-logs-*.log`）；`-Follow` 持续跟踪；失败自动带回最近 80 行容器日志；`-SkipUpload` 只跑远端。原生调用统一包在临时降级 `$ErrorActionPreference` 的函数里（PS 5.1 的 NativeCommandError 坑，与 `db-sql.ps1` 同手法）。
+- **验证**：`bash -n scripts/pm.sh` 通过；用 `bash:5` 容器跑离线回归（`main/.env` 含真密钥 + 基线 + 新模板）：密钥/自定义值/未知键/行尾注释全部保留，`AI_AUTO_PARSE` 跟随更新，`IMAGE_TAG`/`APP_STORAGE_TYPE` 作为环境相关键保留，新增两键追加在文件末尾，第二次运行报"无需变更"（幂等），改写前生成 `.env.bak.<时间戳>`；`deploy.ps1` 经 PowerShell Parser 校验无语法错，缺包/连不上 ssh 均给出可照做的提示（不打印原始栈）。
+- **未做（如实）**：没有在真实服务器上跑过 `deploy.ps1` 全流程（需要目标机与免密登录，交由首次使用验证）；`-Follow` 与 `-Project all` 同时使用时只跟 main（已提示）；未做 Windows→Linux 换行/编码的额外处理（`.env` 按行读写，CRLF 会在读取时剥掉）。
+- **提交**：`（回填）`
 
 ## 功能完成度
 

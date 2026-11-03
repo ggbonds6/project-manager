@@ -30,7 +30,8 @@
 #   bash pm.sh restart [main|ai|all]        # = stop + start（同一个目标）
 #   bash pm.sh status                       # 两个工程 ps + 各自健康探测结论（可用/不可用）
 #   bash pm.sh logs <main|ai> [服务名]      # docker compose logs -f [服务名]
-#   bash pm.sh upgrade <main|ai> <镜像包>   # load → 解析版本 → 切 .env 的 tag（备份）→ up -d → 健康检查
+#   bash pm.sh env-merge <main|ai> [--dry-run]  # 按 .env.example 合并 .env（密钥/自定义值不覆盖）
+#   bash pm.sh upgrade <main|ai> <镜像包>   # 合并 .env → load → 解析版本 → 切 tag（备份）→ up -d → 健康检查
 #   bash pm.sh <镜像包>                     # 兼容旧习惯，等价于 upgrade main <镜像包>
 #                                           # （包名是 pm-ai-images-* 时拒绝并提示改用 upgrade ai）
 #   bash pm.sh help                         # 用法说明
@@ -147,10 +148,257 @@ set_env_tag() { # <env文件> <键> <版本>
   return 0
 }
 
+# ============================================================
+# 4.5 .env 模板合并（env-merge）
+#     升级时：模板新增的键补齐、没改过的默认值跟随更新、密钥与自定义值一律不覆盖。
+#
+# 为什么需要它：发布包的 .env.example 会随版本增删键，而服务器上的 .env 里存着
+# 数据库口令 / JWT_SECRET / OBS AK·SK / LLM key —— 既不能回传，也绝不能被模板覆盖。
+# 手工 diff 两个文件慢且容易漏；直接 cp .env.example .env 会把密钥抹掉。
+#
+# 三态合并（模板 / 现状 / 上次应用的模板基线 .env.template-state）：
+#   · 新增键                 → 补进 .env（密钥类留空并提示手工填）
+#   · 值 == 上次模板值        → 说明用户没改过，跟随新模板更新
+#   · 值 != 上次模板值        → 用户改过，保留；模板默认值也变了就提示
+#   · 密钥类且当前非空        → 永不覆盖（哪怕模板值变了）
+#   · 模板里已删除的键        → 保留（只报数量，绝不自动删）
+# 每次改写前留 .env.bak.<时间戳>（保留最近 5 份）。
+# ============================================================
+env_tpl()   { printf '%s/.env.example' "$(proj_dir "$1")"; }
+env_state() { printf '%s/.env.template-state' "$(proj_dir "$1")"; }
+
+# 密钥类判据：命中即"绝不自动覆盖已有值"
+is_secret_key() {
+  local k
+  k="$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')"
+  case "$k" in
+    *PASSWORD*|*PASSWD*|*SECRET*|*TOKEN*|*API_KEY*|*_AK|*_SK|*ACCESS_KEY*|*PRIVATE*|*CREDENTIAL*)
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# 环境相关键：模板默认值变了也**不自动跟随**（拓扑/存储/端口跟着模板变会出事故）
+is_env_keep_key() {
+  case "$1" in
+    APP_STORAGE_*|UPLOAD_VOLUME|WEB_PORT|AI_PORT|AI_BIND_IP|WORK_DIR|\
+    YASHAN_*|OPENSEARCH_*|VEC_*|AI_CHUNK_IMPROVED|AI_PIPELINE_BASE_URL|\
+    IMAGE_TAG|AI_IMAGE_TAG|PM_AI_*)
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# 去掉行尾注释（只在出现 " #" 时切；值里带 # 且前面无空格的保持原样）
+value_only() {
+  case "$1" in
+    *' #'*) printf '%s' "${1%% \#*}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# 规范化：去首尾空白 + 去成对引号（只用于比较，不回写）
+norm_val() {
+  local v="${1#"${1%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  case "$v" in
+    \"*\") v="${v#\"}"; v="${v%\"}" ;;
+    \'*\') v="${v#\'}"; v="${v%\'}" ;;
+  esac
+  printf '%s' "$v"
+}
+
+# 逐行读 KEY=VALUE（跳过注释/空行/非法键），输出 "KEY<TAB>RAW"
+read_env_map() {
+  local f="$1" line t k v
+  [ -f "$f" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    t="${line#"${line%%[![:space:]]*}"}"
+    case "$t" in ''|'#'*) continue ;; esac
+    case "$t" in *=*) ;; *) continue ;; esac
+    k="${t%%=*}"
+    k="$(printf '%s' "$k" | sed -e 's/[[:space:]]*$//')"
+    case "$k" in ''|*[!A-Za-z0-9_]*) continue ;; esac
+    v="${t#*=}"
+    v="$(printf '%s' "$v" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    printf '%s\t%s\n' "$k" "$v"
+  done < "$f"
+}
+
+# 掩码：密钥只露首尾 2 位；非密钥截断到 42 字符
+mask_val() {
+  local k="$1" v="$2"
+  if is_secret_key "$k"; then
+    if [ -z "$v" ]; then printf '<空·需手工填>'
+    else printf '%s***%s' "${v:0:2}" "${v: -2}"; fi
+  elif [ "${#v}" -gt 42 ]; then
+    printf '%s…' "${v:0:42}"
+  else
+    printf '%s' "$v"
+  fi
+}
+
+# 把 "K=V # 注释" 里的 V 换成新值，保留缩进与行尾注释
+rewrite_line() {
+  local line="$1" k="$2" newv="$3" suffix
+  suffix="$(printf '%s' "$line" | sed -n 's/^[^#]*\([[:space:]]#.*\)$/\1/p')"
+  printf '%s=%s%s\n' "$k" "$newv" "$suffix"
+}
+
+# 记录"本次模板"作为下次的基线（只存模板值，不含任何用户密钥）
+env_state_write() { # <模板> <state 文件>
+  local tpl="$1" st="$2" k v
+  {
+    printf '# 由 pm.sh env-merge 自动生成：上次应用的模板值（基线）。请勿手工编辑。\n'
+    printf '# 用途：下次升级时区分「用户改过的值」与「没改过、可跟随模板更新的值」。\n'
+    while IFS=$'\t' read -r k v; do
+      if [ -n "$k" ]; then printf '%s=%s\n' "$k" "$(value_only "$v")"; fi
+    done < <(read_env_map "$tpl")
+  } > "$st"
+}
+
+env_merge() { # <main|ai> [--dry-run]
+  local proj="$1" dry="${2:-}"
+  local ef tpl st ts line t k v
+  local adds=0 upd=0 fills=0 keeps=0 customs=0 secrets=0 unknown=0 envkeeps=0
+  local add_list="" upd_list="" custom_list="" envkeep_list="" bak kept tmp
+  ef="$(env_file "$proj")"
+  tpl="$(env_tpl "$proj")"
+  st="$(env_state "$proj")"
+  if [ ! -f "$tpl" ]; then
+    warn "没有模板 $(basename "$tpl")，跳过 .env 合并（本次不改动 $ef）"
+    return 0
+  fi
+
+  local -A TPL_RAW TPL_NORM CUR_NORM STATE_NORM ACT
+  local -a TPL_ORDER=()
+  while IFS=$'\t' read -r k v; do
+    if [ -n "$k" ]; then
+      TPL_RAW["$k"]="$v"
+      TPL_NORM["$k"]="$(norm_val "$(value_only "$v")")"
+      TPL_ORDER+=("$k")
+    fi
+  done < <(read_env_map "$tpl")
+  while IFS=$'\t' read -r k v; do
+    if [ -n "$k" ]; then CUR_NORM["$k"]="$(norm_val "$(value_only "$v")")"; fi
+  done < <(read_env_map "$ef")
+  while IFS=$'\t' read -r k v; do
+    if [ -n "$k" ]; then STATE_NORM["$k"]="$(norm_val "$(value_only "$v")")"; fi
+  done < <(read_env_map "$st")
+
+  for k in "${TPL_ORDER[@]}"; do
+    local tpln="${TPL_NORM[$k]}" curn
+    curn="${CUR_NORM[$k]:-}"
+    if [ -z "${CUR_NORM[$k]+x}" ]; then
+      ACT["$k"]="ADD"; adds=$((adds + 1))
+      add_list="$add_list $k=$(mask_val "$k" "$tpln")"
+    elif is_secret_key "$k"; then
+      if [ -z "$curn" ] && [ -n "$tpln" ]; then
+        ACT["$k"]="FILL"; fills=$((fills + 1))
+      else
+        ACT["$k"]="KEEP"; secrets=$((secrets + 1))
+      fi
+    elif [ -z "${STATE_NORM[$k]+x}" ]; then
+      # 没有基线（第一次跑本功能）：只有"当前值 == 模板值"才认为没改过
+      ACT["$k"]="KEEP"
+      if [ "$curn" = "$tpln" ]; then keeps=$((keeps + 1))
+      else customs=$((customs + 1)); custom_list="$custom_list $k"; fi
+    elif [ "$curn" = "${STATE_NORM[$k]}" ]; then
+      if [ "$tpln" != "$curn" ]; then
+        if is_env_keep_key "$k"; then
+          # 拓扑/存储/端口这类键：模板默认值变了也不跟随（跟错会出事故），如实报告
+          ACT["$k"]="KEEP"; envkeeps=$((envkeeps + 1)); envkeep_list="$envkeep_list $k"
+        else
+          ACT["$k"]="UPDATE"; upd=$((upd + 1))
+          upd_list="$upd_list $k=$(mask_val "$k" "$curn")→$(mask_val "$k" "$tpln")"
+        fi
+      else
+        ACT["$k"]="KEEP"; keeps=$((keeps + 1))
+      fi
+    else
+      ACT["$k"]="KEEP"; customs=$((customs + 1))
+      if [ "${STATE_NORM[$k]}" != "$tpln" ]; then
+        custom_list="$custom_list $k(模板默认值已变)"
+      else
+        custom_list="$custom_list $k"
+      fi
+    fi
+  done
+  for k in "${!CUR_NORM[@]}"; do
+    if [ -z "${TPL_RAW[$k]+x}" ]; then unknown=$((unknown + 1)); fi
+  done
+
+  log "      模板 $(basename "$tpl") ↔ 现状 $(basename "$ef")：新增 ${adds}｜更新 ${upd}｜补空 ${fills}｜保留 ${keeps}｜密钥保留 ${secrets}｜自定义 ${customs}｜环境相关保留 ${envkeeps}｜模板已删但保留 ${unknown}"
+  if [ -n "$add_list" ]; then log "        新增：${add_list# }"; fi
+  if [ -n "$upd_list" ]; then log "        更新：${upd_list# }"; fi
+  if [ -n "$envkeep_list" ]; then log "        环境相关，保留现值（模板默认值变了，如需跟随请手工改）：${envkeep_list# }"; fi
+  if [ -n "$custom_list" ]; then log "        保留（你改过，未覆盖）：${custom_list# }"; fi
+  if [ "$unknown" -gt 0 ]; then
+    log "        提示：有 ${unknown} 个键已不在模板里，脚本不会删除（确需清理请手工编辑 ${ef}）"
+  fi
+
+  if [ "$dry" = "--dry-run" ]; then
+    log "      [dry-run] 未写入任何文件"
+    return 0
+  fi
+  if [ "$adds" -eq 0 ] && [ "$upd" -eq 0 ] && [ "$fills" -eq 0 ]; then
+    ok "      .env 无需变更"
+    env_state_write "$tpl" "$st"    # 仍然刷新基线：下次才判断得准"用户改没改过"
+    return 0
+  fi
+
+  ts="$(date +%Y%m%d-%H%M%S)"
+  if [ -f "$ef" ]; then
+    cp -p "$ef" "${ef}.bak.${ts}"
+    bak="${ef}.bak.${ts}"
+    log "      备份：${bak}"
+    kept="$(ls -1t "${ef}".bak.* 2>/dev/null | tail -n +6 || true)"
+    if [ -n "$kept" ]; then
+      printf '%s\n' "$kept" | while IFS= read -r f; do rm -f "$f"; done
+    fi
+  fi
+
+  tmp="$(mktemp)"
+  : > "$tmp"
+  if [ -f "$ef" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      local l="${line%$'\r'}" tl kk act
+      tl="${l#"${l%%[![:space:]]*}"}"
+      case "$tl" in
+        ''|'#'*) printf '%s\n' "$l" >> "$tmp"; continue ;;
+        *=*) ;;
+        *) printf '%s\n' "$l" >> "$tmp"; continue ;;
+      esac
+      kk="${tl%%=*}"
+      kk="$(printf '%s' "$kk" | sed -e 's/[[:space:]]*$//')"
+      act="${ACT[$kk]:-}"
+      case "$act" in
+        UPDATE|FILL) rewrite_line "$l" "$kk" "${TPL_RAW[$kk]}" >> "$tmp" ;;
+        *) printf '%s\n' "$l" >> "$tmp" ;;
+      esac
+    done < "$ef"
+  fi
+  if [ "$adds" -gt 0 ] || [ "$fills" -gt 0 ]; then
+    {
+      printf '\n# ── 本次发布模板新增/补空的键（pm.sh env-merge 自动添加；密钥请手工填写）──\n'
+      for k in "${TPL_ORDER[@]}"; do
+        case "${ACT[$k]:-}" in
+          ADD|FILL) printf '%s=%s\n' "$k" "${TPL_RAW[$k]}" ;;
+        esac
+      done
+    } >> "$tmp"
+  fi
+  mv "$tmp" "$ef"
+  chmod 600 "$ef" 2>/dev/null || true
+  ok "      .env 已更新（密钥与自定义值均未被覆盖）"
+  env_state_write "$tpl" "$st"
+  return 0
+}
+
 # 只凭包名猜这个包属于哪个工程（判不出来输出空串）。
 # 用途：拦住"把 AI 包升级进主系统"这类手滑——包名是唯一可靠的判据。
-tarball_project() {
-  local base
+tarball_project() {  local base
   base="$(basename "$1")"
   case "$base" in
     pm-ai-images-*.tar.gz) printf 'ai' ;;
@@ -521,6 +769,22 @@ cmd_status() {
   return 0
 }
 
+cmd_env_merge() { # <main|ai> [--dry-run]
+  local proj="${1:-}" flag="${2:-}"
+  [ -n "$proj" ] || die_usage "env-merge 需要指定工程：main | ai（例：bash pm.sh env-merge main --dry-run）"
+  case "$proj" in
+    main|ai) ;;
+    *) die_usage "env-merge 的第一个参数只能是 main | ai（收到：$proj）" ;;
+  esac
+  case "$flag" in
+    ''|--dry-run) ;;
+    *) die_usage "env-merge 的可选参数只有 --dry-run（收到：$flag）" ;;
+  esac
+  require_project "$proj" || return 1
+  log "[env] $(proj_label "$proj")：$(basename "$(env_tpl "$proj")") → $(basename "$(env_file "$proj")")（密钥与自定义值不覆盖）"
+  env_merge "$proj" "$flag"
+}
+
 cmd_logs() { # <main|ai> [服务名...]
   local proj="${1:-}"
   [ -n "$proj" ] || die_usage "logs 需要指定工程：main | ai（例：bash pm.sh logs ai）"
@@ -569,6 +833,17 @@ cmd_upgrade() { # <main|ai> <镜像包>
   ef="$(env_file "$proj")"
   key="$(proj_tagkey "$proj")"
   img="$(proj_image "$proj")"
+
+  # 先把新模板的增删合并进 .env（密钥与用户改过的值不会被覆盖），再 load/切版本。
+  # 放这么前的理由：模板里的新键（如 AI_SERVICE_TOKEN、AI_PIPELINE_*）往往正是本次
+  # 版本要用的配置；等容器起来才发现缺键，就得再来一轮。
+  log ""
+  log "[env] 合并模板：$(env_tpl "$proj") → $ef"
+  if ! env_merge "$proj"; then
+    fail "合并 .env 失败：$ef（未启动任何容器）"
+    log "      原文件不会被半途破坏；上一份备份在 $(ls -1t "${ef}".bak.* 2>/dev/null | head -1 || echo "${ef}.bak.*")"
+    return 1
+  fi
 
   step "1/4" "$(proj_label "$proj")：docker load 镜像包"
   log "      $tarball"
@@ -657,7 +932,10 @@ usage() {
   restart [main|ai|all]       重启 = stop + start
   status                      两个工程 docker compose ps + 各自健康探测结论（可用/不可用）
   logs    <main|ai> [服务名]  跟踪日志（docker compose logs -f [服务名]；额外参数原样转发）
-  upgrade <main|ai> <镜像包>  加载镜像并切版本（main 改 IMAGE_TAG，ai 改 AI_IMAGE_TAG）
+  env-merge <main|ai> [--dry-run]
+                              按同目录的 .env.example 合并 .env：新增键补齐、没改过的默认值跟随更新、
+                              密钥类与用户改过的值**永不覆盖**；模板删掉的键保留（只报数量）
+  upgrade <main|ai> <镜像包>  先 env-merge，再加载镜像并切版本（main 改 IMAGE_TAG，ai 改 AI_IMAGE_TAG）
   help                        显示本说明
   <镜像包>                    等价于 upgrade main <镜像包>（兼容旧习惯；
                               若包名是 pm-ai-images-* 则拒绝，并提示改用 upgrade ai）
@@ -669,6 +947,7 @@ usage() {
   bash pm.sh status
   bash pm.sh logs ai                          # 跟 AI 服务日志
   bash pm.sh logs main backend                # 只看主系统的 backend 服务
+  bash pm.sh env-merge main --dry-run         # 预览本次发布会改哪些键（不写文件、不打印密钥）
   bash pm.sh upgrade main main/releases/pm-images-aarch64-v3.6.3.tar.gz
   bash pm.sh upgrade ai   ai/releases/pm-ai-images-aarch64-v1.0.1.tar.gz
   VER=v3.6.3 bash pm.sh upgrade main main/releases/pm-images-改过名.tar.gz
@@ -677,6 +956,8 @@ usage() {
 服务器布局（BASE = pm.sh 所在目录；脚本按自身位置推导，不硬编码任何路径）:
   <BASE>/pm.sh
   <BASE>/main/  docker-compose.yml  .env  .env.example  服务器部署步骤.txt  releases/
+                .env.template-state（env-merge 的基线，自动生成，勿手工改）
+                .env.bak.<时间戳>（每次改写前自动备份，保留最近 5 份）
   <BASE>/ai/    docker-compose.yml  .env  .env.example  服务器部署步骤-ai.txt  releases/
 
 环境变量:
@@ -709,6 +990,7 @@ case "$cmd" in
   restart) cmd_restart "${1:-all}" ;;
   status)  cmd_status ;;
   logs)    cmd_logs "$@" ;;
+  env-merge) cmd_env_merge "$@" ;;
   upgrade) cmd_upgrade "$@" ;;
   help|-h|--help) usage ;;
   *)

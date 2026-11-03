@@ -109,6 +109,8 @@
 | 服务器首次部署 | `bash pm.sh start`（或按 `docs/部署与发布全流程手册.md` §3~§5 手工） | 服务器 bash | 部署根 `pm/` 下放 `pm.sh`，`main/`、`ai/` 各放 `docker-compose.yml` + `.env`；详见 §4.1 |
 | 服务器升级（主系统） | `bash pm.sh upgrade main main/releases/pm-images-aarch64-v3.x.y.tar.gz` | 服务器 bash | 自动 `docker load` + 切 `.env` 的 `IMAGE_TAG` + `up -d` + 健康检查 |
 | 服务器升级（AI 能力服务） | `bash pm.sh upgrade ai ai/releases/pm-ai-images-aarch64-v1.x.y.tar.gz` | 服务器 bash | 同上，键名换成 `AI_IMAGE_TAG`；AI 独立发版 |
+| **一键发布（开发机→服务器）** | `.\scripts\deploy.ps1 v3.x.y -Server lhim@<服务器>` | PowerShell | 上传 → 远端 `pm.sh upgrade`（含 `.env` 自动合并）→ 状态 → 拉日志；`-Project ai` 发 AI，`-Follow` 持续跟日志 |
+| 预览 `.env` 会怎么变 | `bash pm.sh env-merge main --dry-run`（服务器） | 服务器 bash | 只打印"新增/更新/保留"，不写文件、不打印密钥 |
 | 服务器重启/查看 | `bash pm.sh status` / `bash pm.sh restart` / `bash pm.sh logs ai` | 服务器 bash | 也可手工 `docker compose -f main/docker-compose.yml ps`；详见 §4.1 |
 | 回滚 | `bash pm.sh upgrade main <上一版本的镜像包>`（或手改 `.env` 的 `IMAGE_TAG` → `bash pm.sh restart main`） | 服务器 bash | 镜像仍在本地则秒回滚；升级前的 `.env` 已自动备份为 `.env.bak` |
 
@@ -122,6 +124,7 @@
 | --- | --- | --- |
 | `make-release.ps1` | **一键发版**（主系统 / AI 能力服务两套发布物）：构建镜像 → `docker save` → 产出发布目录（镜像包 + compose + `.env.example` + 部署步骤） | 主系统：`.\scripts\make-release.ps1 v3.5.0`；只重建改动的一端：`.\scripts\make-release.ps1 v3.6.2 -Only backend`；镜像已存在只重打包：`$env:SKIP_BUILD='1'; .\scripts\make-release.ps1 v3.5.0`；AI 服务：`.\scripts\make-release.ps1 v1.0.0 -Project ai` |
 | `dev-reload.ps1` | **开发机一键重建**：重建镜像 + 重启 + 轮询健康检查（不产发布包） | 主系统：`.\scripts\dev-reload.ps1 all\|backend\|frontend`；AI 服务：`.\scripts\dev-reload.ps1 -Project ai` |
+| `deploy.ps1` | **一键发布上服务器**：scp 发布包 → 远端 `pm.sh upgrade`（自动合并 `.env`、load、切 tag、健康检查）→ 打印状态 → 拉回启动日志（`-Follow` 持续跟踪） | `.\scripts\deploy.ps1 v3.7.5 -Server lhim@10.254.208.87`；AI：`-Project ai`；跳过上传：`-SkipUpload`；端口/私钥：`-Port` / `-IdentityFile` |
 
 **`make-release.ps1` 参数表**（两套发布物统一的开关，`-Project` 决定产出哪一套）：
 

@@ -433,7 +433,7 @@ AI 能力服务 $Version 服务器部署步骤（$arch，离线：只 load 不 b
      AI_PORT 默认 8100，AI_WORK_DIR 默认 ./work（文档库/切片/向量缓存落盘处，都是可重建物，别放临时目录）。
    ★本包的 docker-compose.yml【已经】是 docker-compose.deploy.yml 的内容，
      服务器上【不需要】再执行 mv docker-compose.deploy.yml docker-compose.yml（那一步是手工部署流程里的，本包已完成改名）。
-   ★之后升级【不要】用 .env.example 覆盖 .env（会丢 LLM_API_KEY）。
+   ★之后升级【不要】手工 cp .env.example .env（会丢 LLM_API_KEY）——交给 pm.sh upgrade 自动合并即可。
 
 3) 启动（在部署根目录执行；★一条命令起全部，pm.sh 内部先起 ai 再起 main）
    cd /home/lhim/pm
@@ -465,6 +465,9 @@ AI 能力服务 $Version 服务器部署步骤（$arch，离线：只 load 不 b
                 bash pm.sh upgrade ai ai/releases/pm-ai-images-${arch}-<新版本>.tar.gz
    pm.sh 依次做：docker load → 按包名解析版本 → 备份并切换 ai/.env 的 AI_IMAGE_TAG → up -d → 健康检查
    （原 .env 备份为 ai/.env.bak；包名被改过时用 VER=<版本> bash pm.sh upgrade ai <包路径> 显式指定）
+   ★升级会【自动合并 .env】：新版模板新增的键自动补上；你的密钥与改过的值**不会被覆盖**。
+     预览： bash pm.sh env-merge ai --dry-run        备份： ai/.env.bak.<时间戳>（保留最近 5 份）
+   ★开发机一条龙（上传→合并→升级→状态→拉日志）： .\scripts\deploy.ps1 <新版本> -Project ai -Server lhim@<AI服务器>
    ⚠WORK_DIR 卷（默认 ai/work，可用 AI_WORK_DIR 改）存的是文档库 / 切片 / 向量缓存：都是可重建物，
      但别误删（删了要把附件重新 OCR 一遍）；双机主系统时 AI 只集中部署一台，两边各跑会让索引各自演化（手册 §8.3）。
 
@@ -631,7 +634,7 @@ PM $Version 服务器部署步骤（$arch，离线：只 load 不 build）
      cd /home/lhim/pm && bash pm.sh stop main → vi main/.env → bash pm.sh start main
    已出现 YAS-02193 the account is locked：先 stop 止血 → 改对口令 → 仍需 DBA 解锁
      （YAS-02143=口令错；YAS-02193=账号被锁，后者多是前者反复重试所致）
-   之后升级【不要】用 .env.example 覆盖 .env
+   之后升级【不要】手工 cp .env.example .env（会丢口令/密钥）——pm.sh upgrade 会自动合并新增键、保留你的值
    ★AI 能力服务（可选，独立部署）：本次不部署 AI 时，.env 里的 AI_* 保持模板默认即可——
      打开「AI 与知识库 → 服务自检」会明确显示"AI 服务不可用"（这是对的，不是"未找到"）；
      部署 AI 服务后把 AI_SERVICE_BASE_URL 指向它（同宿主机用 host.docker.internal，另一台机器填其内网 IP，
@@ -659,6 +662,9 @@ PM $Version 服务器部署步骤（$arch，离线：只 load 不 build）
                 bash pm.sh upgrade main main/releases/pm-images-${arch}-<新版本>.tar.gz
    pm.sh 依次做：docker load → 按包名解析版本 → 备份并切换 main/.env 的 IMAGE_TAG → up -d → 健康检查
    （原 .env 备份为 main/.env.bak；包名被改过时用 VER=<版本> bash pm.sh upgrade main <包路径> 显式指定）
+   ★升级会【自动合并 .env】：新版模板新增的键自动补上；你的密钥与改过的值**不会被覆盖**。
+     预览： bash pm.sh env-merge main --dry-run        备份： main/.env.bak.<时间戳>（保留最近 5 份）
+   ★开发机一条龙（上传→合并→升级→状态→拉日志）： .\scripts\deploy.ps1 <新版本> -Project main -Server lhim@<服务器>
 
 6) 回滚（如需）
    改 main/.env 的 IMAGE_TAG 回上一版本号 → cd /home/lhim/pm && bash pm.sh restart main
