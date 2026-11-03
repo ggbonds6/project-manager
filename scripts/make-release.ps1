@@ -263,7 +263,16 @@ if ($isToolsPack) {
     if ($hit) { $toolVersion = $hit.Matches[0].Groups[1].Value }
 
     $out = 'dist/pm-tools'
-    if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
+    if (Test-Path -LiteralPath $out) {
+        # 目录被占用（杀软扫描/编辑器打开/资源管理器预览）时不要卡住打包：
+        # 删不掉就退化为"覆盖写入"，并在收尾时提示手工清理废弃文件。
+        try {
+            Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction Stop
+        }
+        catch {
+            Write-Host '[WARN] 旧工具包目录删不掉（可能被杀软/编辑器占用）：改为覆盖写入；若有已废弃的旧文件请手工删'
+        }
+    }
     New-Item -ItemType Directory -Path $out -Force | Out-Null
     Copy-Item -LiteralPath $srcPm -Destination (Join-Path $out 'pm.sh') -Force
 
@@ -308,6 +317,10 @@ if ($isToolsPack) {
    （pm.sh 按【自身位置】推导部署根与两个项目目录，放到哪就管哪）
 
 2) 首次部署顺序（重要）
+   前提：开发机已能【免密】ssh 到服务器（脚本不弹密码）：
+     ssh-keygen -t ed25519
+     type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh <user>@<host> "mkdir -p ~/.ssh; cat >> ~/.ssh/authorized_keys; chmod 700 ~/.ssh; chmod 600 ~/.ssh/authorized_keys"
+     ssh -o BatchMode=yes <user>@<host> "echo ok"        # 必须不提示密码
    ① 先传本工具包 → /home/lhim/pm/pm.sh
    ② 再传主系统包 main/ 与 AI 包 ai/（两个应用包都不再带 pm.sh）
    ③ cd /home/lhim/pm && bash pm.sh menu       # 或 bash pm.sh start
@@ -439,7 +452,10 @@ if ($Project -ceq 'ai') {
 
     $out = "dist/pm-ai-release-$Version"
     # 清空旧产出，避免上一版遗留文件混进发布包
-    if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
+    if (Test-Path -LiteralPath $out) {
+    try { Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction Stop }
+    catch { Write-Host '[WARN] 旧发布目录删不掉（可能被占用）：改为覆盖写入，旧 releases 会保留' }
+}
     New-Item -ItemType Directory -Path $out -Force | Out-Null
     # 新布局：包根放 pm.sh（部署根下的唯一入口），AI 项目放 ai/，镜像包放 ai/releases/
     # ★releases/ 必须先建出来，否则写 tar.gz 时会报「未能找到路径 … 的一部分」
@@ -618,7 +634,10 @@ AI 能力服务 $Version 服务器部署步骤（$arch，离线：只 load 不 b
 # ============================================================
 $out = "dist/pm-release-$Version"
 # 清空旧产出，避免上一版遗留文件（如已停用的 frontend-nginx.conf）混进发布包
-if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
+if (Test-Path -LiteralPath $out) {
+    try { Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction Stop }
+    catch { Write-Host '[WARN] 旧发布目录删不掉（可能被占用）：改为覆盖写入，旧 releases 会保留' }
+}
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 # 新布局：包根放 pm.sh（部署根下的唯一入口），主系统放 main/，镜像包放 main/releases/
 # ★releases/ 必须先建出来，否则写 tar.gz 时会报「未能找到路径 … 的一部分」

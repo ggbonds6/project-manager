@@ -158,8 +158,12 @@ function Do-Status {
 }
 
 function Do-Doctor {
-    $target = New-PmTarget -Server $script:Cfg.Server -RemoteRoot $script:Cfg.RemoteRoot `
-        -Port $script:Cfg.Port -IdentityFile $script:Cfg.IdentityFile -Arch $script:Cfg.Arch
+    # 没配服务器也要能跑：先做本机检查，再给出配 SSH 的四步（不抛异常）
+    $target = $null
+    if (-not [string]::IsNullOrWhiteSpace($script:Cfg.Server)) {
+        $target = New-PmTarget -Server $script:Cfg.Server -RemoteRoot $script:Cfg.RemoteRoot `
+            -Port $script:Cfg.Port -IdentityFile $script:Cfg.IdentityFile -Arch $script:Cfg.Arch
+    }
     $map = @{}
     if (-not [string]::IsNullOrWhiteSpace($script:Cfg.Version)) { $map['main'] = $script:Cfg.Version }
     if (-not [string]::IsNullOrWhiteSpace($script:Cfg.AiVersion)) { $map['ai'] = $script:Cfg.AiVersion }
@@ -227,6 +231,7 @@ function Edit-Config {
 
     Save-CurrentConfig
     Write-PmOk '已保存（不含任何密钥）'
+    Write-PmInfo '下一步：按 9 做连通性自检（会实测 SSH / SCP / 远端 docker）'
 }
 
 function Show-Menu {
@@ -238,6 +243,9 @@ function Show-Menu {
         Write-Host ('  目标：' + $tgt)
         Write-Host ('  版本：main=' + $verMain + '   ai=' + $verAi + '   工程：' + $script:Cfg.Project)
         Write-Host ('  发布包：' + (Get-PmDistDir))
+        if ([string]::IsNullOrWhiteSpace($script:Cfg.Server)) {
+            Write-Host '  [!] 还没有配置服务器：先按 8 填 user@host；按 9 可看 SSH 免密配置步骤' -ForegroundColor Yellow
+        }
         Write-Host ''
         Write-Host '   1) 构建镜像并出包'
         Write-Host '   2) 上传发布包（scp）'

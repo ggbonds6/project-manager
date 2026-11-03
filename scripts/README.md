@@ -114,6 +114,7 @@
 | **菜单式发布（Windows）** | `pwsh -NoProfile -File .\scripts\pm.ps1` | PowerShell 7 | 逐项选：构建/上传/升级/日志/回滚/一键；目标与版本记在 `.workbuddy/deploy-config.json`（不含密钥） |
 | **服务器菜单 / 回滚** | `bash pm.sh menu` / `bash pm.sh rollback main --to v3.7.3` / `bash pm.sh history main` | 服务器 bash | 回滚 = 切回该版本镜像 + 恢复该版本当时的 `.env` 快照 + 重启；每次 upgrade 自动留痕 |
 | 预览 `.env` 会怎么变 | `bash pm.sh env-merge main --dry-run`（服务器） | 服务器 bash | 只打印"新增/更新/保留"，不写文件、不打印密钥 |
+| **首次配 SSH 免密**（一次） | `ssh-keygen -t ed25519` → `type ~/.ssh/id_ed25519.pub \| ssh <user>@<host> "…authorized_keys…"` → `ssh -o BatchMode=yes <user>@<host> "echo ok"` | PowerShell 7 / 客户端 | 脚本不弹密码；配完用 `pm.ps1 -Action doctor` 自检（实测 SSH/SCP/远端 docker） |
 | 服务器重启/查看 | `bash pm.sh status` / `bash pm.sh restart` / `bash pm.sh logs ai` | 服务器 bash | 也可手工 `docker compose -f main/docker-compose.yml ps`；详见 §4.1 |
 | 回滚 | `bash pm.sh upgrade main <上一版本的镜像包>`（或手改 `.env` 的 `IMAGE_TAG` → `bash pm.sh restart main`） | 服务器 bash | 镜像仍在本地则秒回滚；升级前的 `.env` 已自动备份为 `.env.bak` |
 

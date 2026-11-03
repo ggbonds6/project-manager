@@ -158,6 +158,10 @@ function Invoke-PmRollback {
 function Test-PmEnvironment {
     param([pscustomobject]$Target, [hashtable]$Versions = @{})
 
+    $arch = 'aarch64'
+    if ($null -ne $Target) { $arch = $Target.Arch }
+
+    Write-PmTitle '本机'
     Write-PmInfo ('PowerShell：' + $PSVersionTable.PSVersion.ToString() + '（要求 7.x）')
     Write-PmInfo ('发布包目录：' + (Get-PmDistDir))
     if (Test-Path -LiteralPath (Get-PmToolsScript) -PathType Leaf) {
@@ -169,23 +173,80 @@ function Test-PmEnvironment {
     foreach ($p in @('main', 'ai')) {
         $v = $Versions[$p]
         if ([string]::IsNullOrWhiteSpace($v)) { continue }
-        $pkg = Resolve-PmPackage -Version $v -Project $p -Arch $Target.Arch
+        $pkg = Resolve-PmPackage -Version $v -Project $p -Arch $arch
         if ($pkg.Ready) { Write-PmOk ('本地包就绪：' + $p + ' ' + $v) }
         else { Write-PmWarn ('本地包缺失：' + $p + ' ' + $v + '（' + $pkg.Dir + '）') }
     }
 
+    # 还没配服务器：不抛异常，直接给"从零配 SSH"的四步
+    if ($null -eq $Target) {
+        Write-PmWarn '还没有配置服务器，连通性检查已跳过（菜单 8 填写 user@host）'
+        Write-PmInfo '首次配 SSH 免密（只需一次，Windows 没有 ssh-copy-id）：'
+        Write-PmInfo '  1) 生成密钥：      ssh-keygen -t ed25519 -C "pm-deploy"'
+        Write-PmInfo '  2) 装到服务器：    type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh <user>@<host> "mkdir -p ~/.ssh; cat >> ~/.ssh/authorized_keys; chmod 700 ~/.ssh; chmod 600 ~/.ssh/authorized_keys"'
+        Write-PmInfo '  3) 验证免密：      ssh -o BatchMode=yes <user>@<host> "echo ok"   # 必须不提示密码'
+        Write-PmInfo '  4) 回菜单 8 填：   user@host / 部署根（默认 /home/lhim/pm）/ 端口 / 私钥（可空走 ssh-agent）'
+        Write-PmInfo '填完再按 9，会真的测 SSH、SCP 与远端 docker（不是只看配置）。'
+        return $false
+    }
+
+    Write-PmTitle ('连通性：' + $Target.Server)
     $ssh = Test-PmSsh -Target $Target
     if (-not $ssh.Ok) {
         Write-PmFail ('SSH 不可用：' + $ssh.Detail)
-        Write-PmInfo '检查：ssh 密钥是否加载（ssh-add -l）、~/.ssh/config 是否有该主机、服务器是否放行'
+        foreach ($hint in (Get-PmSshHints $ssh.Detail)) { Write-PmInfo ('  · ' + $hint) }
         return $false
     }
-    Write-PmOk ('SSH 可用：' + $Target.Server)
+    Write-PmOk 'SSH 可用（密钥免密）'
 
-    $r = Invoke-PmSsh -Target $Target -Command ("cd '" + $Target.RemoteRoot + "' && docker compose version && bash pm.sh version") -Capture
-    foreach ($line in $r.Output) { Write-Host ('     ' + $line) }
-    if ($r.ExitCode -ne 0) {
-        Write-PmWarn '远端检查未通过：确认部署根存在、pm.sh 已上传、docker compose v2 可用'
+    # SCP 实测：传一个探针文件上去再删掉。ssh 通不代表 scp 通（权限/磁盘/被禁用都可能）
+    $leaf = '.pm-scp-probe-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.txt'
+    $local = Join-Path ([System.IO.Path]::GetTempPath()) $leaf
+    $scpOk = $false
+    try {
+        Set-Content -LiteralPath $local -Value ('pm scp probe ' + (Get-Date -Format 's')) -Encoding utf8
+        $scp = Invoke-PmScp -Target $Target -LocalPath $local
+        if ($scp.ExitCode -ne 0) {
+            Write-PmFail 'SCP 上传失败：ssh 能连但传不了文件（部署根不可写 / 磁盘满 / scp 被禁）'
+        }
+        else {
+            $scpOk = $true
+            $remoteProbe = $Target.RemoteRoot.TrimEnd('/') + '/' + $leaf
+            $null = Invoke-PmSsh -Target $Target -Command ("rm -f '" + $remoteProbe + "'") -Capture
+            Write-PmOk 'SCP 可写（已上传探针并删除）'
+        }
     }
-    return ($r.ExitCode -eq 0)
+    finally {
+        if (Test-Path -LiteralPath $local) { Remove-Item -LiteralPath $local -Force -ErrorAction SilentlyContinue }
+    }
+
+    $cmd = "cd '" + $Target.RemoteRoot + "' 2>/dev/null || { echo REMOTE_ROOT_MISSING; exit 3; }; " +
+    "docker compose version 2>/dev/null || echo DOCKER_COMPOSE_MISSING; " +
+    "bash pm.sh version 2>/dev/null || echo PM_SH_MISSING; " +
+    "df -h . | tail -1; " +
+    "test -w . && echo WRITABLE || echo NOT_WRITABLE"
+    $r = Invoke-PmSsh -Target $Target -Command $cmd -Capture
+    $text = ($r.Output -join "`n")
+    foreach ($line in $r.Output) { Write-PmInfo ('  ' + $line) }
+
+    $remoteOk = $true
+    if ($text -match 'REMOTE_ROOT_MISSING') {
+        $remoteOk = $false
+        Write-PmFail ('部署根不存在：' + $Target.RemoteRoot + '（先在服务器 mkdir -p，或上传工具/应用包）')
+    }
+    if ($text -match 'DOCKER_COMPOSE_MISSING') {
+        $remoteOk = $false
+        Write-PmFail '远端 docker compose v2 不可用（服务器没装或路径不在 PATH）'
+    }
+    if ($text -match 'PM_SH_MISSING') {
+        $remoteOk = $false
+        Write-PmWarn '远端没有 pm.sh：先上传部署工具包（dist/pm-tools/pm.sh）'
+    }
+    if ($text -match 'NOT_WRITABLE') {
+        $remoteOk = $false
+        Write-PmFail ('部署根不可写：检查属主/权限（' + $Target.RemoteRoot + '）')
+    }
+    if ($text -match 'WRITABLE' -and $remoteOk) { Write-PmOk '远端部署根可写' }
+
+    return ($ssh.Ok -and $scpOk -and $remoteOk -and ($r.ExitCode -eq 0))
 }

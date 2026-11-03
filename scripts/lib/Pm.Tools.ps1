@@ -173,6 +173,35 @@ function Test-PmSsh {
     }
 }
 
+# 把 OpenSSH 的报错翻译成"下一步做什么"（脚本不弹密码，所以失败基本是这几类）
+function Get-PmSshHints([string]$Detail) {
+    $d = [string]$Detail
+    $h = @()
+    if ($d -match 'Permission denied \(publickey') {
+        $h += '服务器上没有你的公钥：把 ~/.ssh/id_ed25519.pub 追加到服务器的 ~/.ssh/authorized_keys（目录 700、文件 600）'
+        $h += '若刚生成密钥，确认 ssh-agent 已加载（ssh-add -l 能看到）或 -IdentityFile 指对了'
+    }
+    if ($d -match 'Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED') {
+        $h += '服务器指纹变了（重装/换机）：核对指纹后 ssh-keygen -R <host> 再重连'
+    }
+    if ($d -match 'Connection refused') {
+        $h += '端口不通：确认 sshd 端口（-Port）与防火墙；很多内网只放行特定网段'
+    }
+    if ($d -match 'timed out|No route to host') {
+        $h += '网络不可达：先确认 VPN/内网（ping <host>、telnet <host> 22）'
+    }
+    if ($d -match 'Could not resolve hostname') {
+        $h += '主机名解析失败：直接改用 IP'
+    }
+    if ($d -match 'Too many authentication failures') {
+        $h += 'agent 里的 key 太多被拒：加 -IdentityFile 并在 ssh 参数里带 IdentitiesOnly=yes（本工具已带）'
+    }
+    if ($h.Count -eq 0) {
+        $h += '先用 ssh -v <user>@<host> 看握手细节；脚本走 BatchMode（不弹密码），必须事先配好免密'
+    }
+    return $h
+}
+
 function Get-PmToolsDir { return (Join-Path (Get-PmDistDir) 'pm-tools') }
 
 function Get-PmToolsScript { return (Join-Path (Get-PmToolsDir) 'pm.sh') }
