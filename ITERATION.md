@@ -92,7 +92,7 @@
 | code-1.11 | 2026-11-03 | **部署自动化：`.env` 三态合并 + 开发机一键发布** | `pm.sh` 新增 `env-merge` 并在 `upgrade` 时自动执行：模板新增键补齐、没改过的默认值跟随、**密钥与自定义值永不覆盖**、拓扑/存储/端口类不跟随、模板已删的键只报不删、改写前备份（留 5 份）；新增 `scripts/deploy.ps1`（scp → 远端 upgrade → status → 拉日志，`-Follow` 持续跟踪）；出包 `v3.7.5` / `v1.2.5` | `390fb2a` |
 | code-1.12 | 2026-11-03 | **部署入口重构：原子动作 + 双端菜单 + 可回滚** | 拆出 `scripts/lib/Pm.Tools.ps1`（ssh/scp 安全参数、脱敏、配置）与 `Pm.Actions.ps1`（构建/上传/升级/日志/回滚）；新增 `pm.ps1` 统一入口（**强制 PowerShell 7**、9 项菜单 + `-Action` 单步、主/AI **两条版本线**分开）；`pm.sh` 新增 `history/rollback/menu`：每次 upgrade 成功后记录**运行态 .env 快照**，回滚 = 切回该版本镜像 + 恢复当时的 .env + 重启 + 健康检查（回滚本身也可回滚）；`deploy.ps1` 退化为薄封装 | `e2d3d9e` |
 | code-1.13 | 2026-11-03 | **部署工具与应用包解耦：`pm.sh` 独立成包（`dist/pm-tools/`）** | `make-release.ps1 -Project tools` 产出**固定目录**（pm.sh + 部署说明，无版本号）；`main/`、`ai/` 应用包**不再携带 pm.sh**，服务器部署根下只保留一份，消除"两套包各带一份、后传覆盖"；`pm.sh` 新增 `PM_TOOL_VERSION` 与 `version` 子命令；`pm.ps1` 构建时顺手刷新工具包、上传时先传工具（缺失则明确报错）；手册/README/包内部署步骤同步"先工具、后应用" | `051da29` |
-| code-1.14 | 2026-11-03 | **部署工具包补齐 Windows 端（`win/`）+ 脱离仓库可运行** | `-Project tools` 产物增加 `win/{pm.ps1, deploy.ps1, lib/*.ps1}`；`Pm.Tools` 不再假定"脚本一定在仓库里"：发布包目录按 `-DistDir` / `PM_DIST_DIR` / 上次配置 / 工具包位置推断，配置与日志目录在仓库外走用户级/包目录；工具包内"构建"明确拒绝（没有源码与 make-release）；doctor 打印发布包目录 | `（回填）` |
+| code-1.14 | 2026-11-03 | **部署工具包补齐 Windows 端（`win/`）+ 脱离仓库可运行** | `-Project tools` 产物增加 `win/{pm.ps1, deploy.ps1, lib/*.ps1}`；`Pm.Tools` 不再假定"脚本一定在仓库里"：发布包目录按 `-DistDir` / `PM_DIST_DIR` / 上次配置 / 工具包位置推断，配置与日志目录在仓库外走用户级/包目录；工具包内"构建"明确拒绝（没有源码与 make-release）；doctor 打印发布包目录 | `087d067` |
 
 > 各迭代的完整交付说明见下方「各迭代明细」。
 
@@ -1833,7 +1833,7 @@
 - **入口**：`pm.ps1` / `deploy.ps1` 增加 `-DistDir`；`pm.ps1` 菜单与 `doctor` 都打印当前发布包目录；配置里记住 `DistDir`。
 - **验证**：重打工具包后文件为 `pm.sh / win/pm.ps1 / win/deploy.ps1 / win/lib/Pm.{Tools,Actions}.ps1 / 部署说明.txt`；**在 `dist/pm-tools/win` 目录下直接运行** `pm.ps1 -Action doctor` → 自动识别发布包目录为 `...\dist`、工具与 main v3.7.5 / ai v1.2.5 两个包均就绪，SSH 假主机失败 → exit 1；同目录跑 `-Action build` → 明确提示"当前是部署工具包…构建请在仓库里执行"（exit 1）。
 - **未做（如实）**：`win/` 里没有 `make-release.ps1`（构建必须回仓库）；工具包内的 Windows 入口未在真实服务器上跑过完整发布。
-- **提交**：`（回填）`
+- **提交**：`087d067`
 
 ## 功能完成度
 
