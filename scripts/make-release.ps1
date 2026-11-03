@@ -280,6 +280,15 @@ if ($isToolsPack) {
             Write-Host "[WARN] 缺少 scripts/$f：工具包的 Windows 端会不完整"
         }
     }
+    # .cmd 双击入口（只有它们是"双击不会闪退"的）：自动找 pwsh、结束后 pause
+    foreach ($f in @('pm.cmd', 'deploy.cmd')) {
+        $src = Join-Path $repoRoot ('scripts\' + $f)
+        if (Test-Path -LiteralPath $src -PathType Leaf) {
+            Copy-Item -LiteralPath $src -Destination $winDir -Force
+        } else {
+            Write-Host "[WARN] 缺少 scripts/$f：双击入口会缺失（仍可用 pwsh -File 运行）"
+        }
+    }
     $libDir = Join-Path $repoRoot 'scripts\lib'
     if (Test-Path -LiteralPath $libDir -PathType Container) {
         Get-ChildItem -LiteralPath $libDir -Filter '*.ps1' | ForEach-Object {
@@ -318,13 +327,17 @@ if ($isToolsPack) {
    · 新服务器上"先工具、后应用"，顺序明确，不会出现"包解完却没有入口脚本"。
 
 5) Windows 端（win/，可选；只在开发机/跳板机上用）
+   win/pm.cmd       ★双击这个：自动用 PowerShell 7 运行 pm.ps1，结束后窗口不会闪退
+   win/deploy.cmd   快捷键版（上传 + 升级 + 日志）
    win/pm.ps1       菜单 + 单步（上传/升级/日志/回滚；构建需要仓库，工具包内不可用）
    win/deploy.ps1   "上传 + 升级 + 日志"的快捷封装
    win/lib/*.ps1    公共层与原子动作（不要单独执行）
    要求 PowerShell 7（pwsh）。常用：
-     pwsh -NoProfile -File .\win\pm.ps1                    # 菜单
+     win\pm.cmd                                            # 菜单（双击也行）
      pwsh -NoProfile -File .\win\pm.ps1 -Action doctor -Server lhim@<服务器> -Version v3.7.5 -AiVersion v1.2.5
-     pwsh -NoProfile -File .\win\deploy.ps1 v3.7.5 -AiVersion v1.2.5 -Server lhim@<服务器>
+     win\deploy.cmd v3.7.5 -AiVersion v1.2.5 -Server lhim@<服务器>
+   ★为什么不直接双击 .ps1：Windows 默认把 .ps1 关联到"编辑"，右键"使用 PowerShell 运行"用的是
+     Windows PowerShell 5.1（本工具要求 7）→ 打印一行提示就退出，窗口一闪而过。.cmd 解决了这两件事。
    ★发布包目录默认取"本工具包所在目录"（因为工具包就在 dist/ 下）；放在别处时用 -DistDir 指定。
    ★服务器上只需要 pm.sh，win/ 不必上传。
 

@@ -93,6 +93,7 @@
 | code-1.12 | 2026-11-03 | **部署入口重构：原子动作 + 双端菜单 + 可回滚** | 拆出 `scripts/lib/Pm.Tools.ps1`（ssh/scp 安全参数、脱敏、配置）与 `Pm.Actions.ps1`（构建/上传/升级/日志/回滚）；新增 `pm.ps1` 统一入口（**强制 PowerShell 7**、9 项菜单 + `-Action` 单步、主/AI **两条版本线**分开）；`pm.sh` 新增 `history/rollback/menu`：每次 upgrade 成功后记录**运行态 .env 快照**，回滚 = 切回该版本镜像 + 恢复当时的 .env + 重启 + 健康检查（回滚本身也可回滚）；`deploy.ps1` 退化为薄封装 | `e2d3d9e` |
 | code-1.13 | 2026-11-03 | **部署工具与应用包解耦：`pm.sh` 独立成包（`dist/pm-tools/`）** | `make-release.ps1 -Project tools` 产出**固定目录**（pm.sh + 部署说明，无版本号）；`main/`、`ai/` 应用包**不再携带 pm.sh**，服务器部署根下只保留一份，消除"两套包各带一份、后传覆盖"；`pm.sh` 新增 `PM_TOOL_VERSION` 与 `version` 子命令；`pm.ps1` 构建时顺手刷新工具包、上传时先传工具（缺失则明确报错）；手册/README/包内部署步骤同步"先工具、后应用" | `051da29` |
 | code-1.14 | 2026-11-03 | **部署工具包补齐 Windows 端（`win/`）+ 脱离仓库可运行** | `-Project tools` 产物增加 `win/{pm.ps1, deploy.ps1, lib/*.ps1}`；`Pm.Tools` 不再假定"脚本一定在仓库里"：发布包目录按 `-DistDir` / `PM_DIST_DIR` / 上次配置 / 工具包位置推断，配置与日志目录在仓库外走用户级/包目录；工具包内"构建"明确拒绝（没有源码与 make-release）；doctor 打印发布包目录 | `087d067` |
+| code-1.15 | 2026-11-03 | **双击入口 `pm.cmd` / `deploy.cmd`（修"双击 .ps1 闪退"）** | `.cmd` 包装器：自动找 `pwsh`、`chcp 65001`、**无参数时 `pause`**（双击不闪退）、带参数时不暂停（可脚本化）；没装 PowerShell 7 时直接给 `winget` 安装命令；`.cmd` 保持 **ASCII**（cmd 按 OEM 码页解析批处理，非 ASCII 会乱码/截断），中文界面全部留在 ps1；工具包 `win/` 一并携带 | `（回填）` |
 
 > 各迭代的完整交付说明见下方「各迭代明细」。
 
@@ -1834,6 +1835,16 @@
 - **验证**：重打工具包后文件为 `pm.sh / win/pm.ps1 / win/deploy.ps1 / win/lib/Pm.{Tools,Actions}.ps1 / 部署说明.txt`；**在 `dist/pm-tools/win` 目录下直接运行** `pm.ps1 -Action doctor` → 自动识别发布包目录为 `...\dist`、工具与 main v3.7.5 / ai v1.2.5 两个包均就绪，SSH 假主机失败 → exit 1；同目录跑 `-Action build` → 明确提示"当前是部署工具包…构建请在仓库里执行"（exit 1）。
 - **未做（如实）**：`win/` 里没有 `make-release.ps1`（构建必须回仓库）；工具包内的 Windows 入口未在真实服务器上跑过完整发布。
 - **提交**：`087d067`
+
+### code-1.15 — 双击入口 `pm.cmd` / `deploy.cmd`（修"双击 .ps1 闪退"）（2026-11-03）
+
+- **现象**：双击 `pm.ps1` 窗口一闪而过。**两个原因叠加**：① Windows 默认把 `.ps1` 关联到"编辑"（记事本），右键"使用 PowerShell 运行"才会执行；② 那种方式启动的是 **Windows PowerShell 5.1**，而脚本要求 7，打印提示后 `exit 1`，临时控制台随即关闭。
+- **为什么 cmd 也不解决**：`cmd /c` 或双击 `.cmd` 时，如果脚本结束，窗口照样关——关键是"结束后要有人暂停"，不是"用哪个宿主"。
+- **改动**：新增 `scripts/pm.cmd` 与 `scripts/deploy.cmd`：`where pwsh` 找 7、`chcp 65001`、`pwsh -NoProfile -File <同名 ps1> %*`、**无参数（双击）时 `pause`**、带参数时不暂停（脚本化/CI 不被卡住）；找不到 pwsh 时打印 `winget install --id Microsoft.PowerShell` 并暂停。两个 `.cmd` 保持纯 ASCII（cmd 按 OEM 码页逐行解析批处理，非 ASCII 会乱码甚至截断命令）；中文提示仍在 ps1 里。
+- **打包**：`-Project tools` 把 `*.cmd` 一并复制进 `win/`；`部署说明.txt` 增加"双击 pm.cmd"与闪退原因说明；`scripts/README`、部署手册 §4.2 同步。
+- **验证**：`.cmd` 三份文件（仓库 2 + 包内 1）非 ASCII 字节数为 0；工具包 `find` 结果含 `win/pm.cmd`、`win/deploy.cmd`；`.ps1` 侧已在前序迭代验证（doctor / 菜单 / 缺 pwsh 分支为纯 echo）。
+- **未做（如实）**：本沙箱禁止从 PowerShell 调 `cmd.exe`，`.cmd` 未做运行时回归；其逻辑仅为 `where/if/pwsh/pause` 四件事，建议首次双击时确认。
+- **提交**：`（回填）`
 
 ## 功能完成度
 
