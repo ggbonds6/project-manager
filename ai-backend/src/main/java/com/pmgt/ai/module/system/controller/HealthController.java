@@ -79,7 +79,9 @@ public class HealthController {
         body.put("provider", "platform");
 
         if (withLlm) {
-            LlmClient.LlmPing ping = llmClient.ping();
+            // 探活是运维旁路：不占业务并发（1.5s 内拿不到 interactive permit 就误报"模型不可用"），
+            // 但又必须让 H1 守卫认得出"这是获准的调用"——所以显式旁路，而不是裸调。
+            LlmClient.LlmPing ping = PipelineGate.withL1Bypass(llmClient::ping);
             Map<String, Object> llm = new LinkedHashMap<>();
             llm.put("ok", ping.ok());
             llm.put("detail", ping.detail());
@@ -93,6 +95,8 @@ public class HealthController {
         if (withMetrics) {
             body.put("metrics", modelRegistry.snapshot());
             body.put("limits", modelRegistry.configSummary());
+            // H1 守卫的违规计数：正常恒为 0；>0 说明有链路"没持 L1 就调模型"（多半是新加的线程池没 wrap）
+            body.put("h1_violations", modelRegistry.h1Violations());
             Map<String, Object> queue = new LinkedHashMap<>();
             queue.put("reindex", reindexService.configSummary());
             // L1 业务闸门（设计 §5.5 的 10 项 ai.gate.* 聚合）+ 流水线上报状态（**不含令牌**）

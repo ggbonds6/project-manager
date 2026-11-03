@@ -182,6 +182,7 @@ public class DocumentReader {
             doc.setImageFormat(fmt);
             doc.setStages(stages);
             doc.setNotes(notes);
+            surfaceOcrFailure(doc);
         } finally {
             // 中间图不留给下一轮（Python: shutil.rmtree(out_dir, ignore_errors=True)）
             deleteQuietly(outDir);
@@ -205,9 +206,43 @@ public class DocumentReader {
         doc.setProvider("platform");
         doc.setImageFormat(rawSuffix(path));   // Python: path.suffix.lstrip(".")（保持原大小写）
         doc.setNotes(notes);
+        surfaceOcrFailure(doc);
         attachChecks(doc, progress);
         doc.setElapsed(seconds(started));
         return doc;
+    }
+
+    /**
+     * <b>全页失败时把真正的原因上浮到 {@code doc.error}</b>。
+     *
+     * <p>为什么要它：失败页原本只把错误放进 {@code notes}（人读摘要），{@code doc.error} 仍为空，
+     * 于是上层统一报"未从文件中提取到任何文本"——把"平台 OCR 被 H1 守卫拒绝/网关超时/编码异常"
+     * 这类<b>可操作的原因</b>全淹没成"可能是空白页"。2026-11-02 的 run-101 就是这么排错排了半天的。
+     *
+     * <p>边界：只在<b>所有页都失败且全文为空</b>时上浮；部分页失败仍按 PARTIAL 语义保留原文
+     * （有内容就不该整份失败）。
+     */
+    private static void surfaceOcrFailure(DocumentText doc) {
+        String text = doc.text();
+        List<PageText> pages = doc.getPages();
+        if (text != null && !text.isBlank()) {
+            return;
+        }
+        if (pages == null || pages.isEmpty()) {
+            return;
+        }
+        List<PageText> failed = new ArrayList<>();
+        for (PageText page : pages) {
+            if (page.getError() != null && !page.getError().isBlank()) {
+                failed.add(page);
+            }
+        }
+        if (failed.size() != pages.size()) {
+            return;
+        }
+        PageText first = failed.get(0);
+        doc.setError("平台 OCR 全部失败（共 " + pages.size() + " 页）：第 " + first.getPageNo()
+                + " 页：" + first.getError());
     }
 
     /**

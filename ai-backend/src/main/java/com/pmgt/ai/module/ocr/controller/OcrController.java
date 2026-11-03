@@ -1,6 +1,7 @@
 package com.pmgt.ai.module.ocr.controller;
 
 import com.pmgt.ai.common.config.AiSettings;
+import com.pmgt.ai.common.gate.PipelineGate;
 import com.pmgt.ai.common.util.ProgressFn;
 import com.pmgt.ai.common.web.ApiException;
 import com.pmgt.ai.common.web.ApiResponse;
@@ -72,7 +73,11 @@ public class OcrController {
             @RequestParam(name = "force_ocr", defaultValue = "false") boolean forceOcr) {
         Path path = tempUploads.save(file);
         try {
-            DocumentText doc = documentReader.read(path, dpi > 0 ? dpi : null, forceOcr, ProgressFn.NONE);
+            // 排障接口走显式旁路：它本来就不该占业务并发，但 OCR 批次仍跑在 platform-ocr-* 池里，
+            // 由 recognize 内部的 wrap 把这条旁路上下文带进池线程（否则会被 H1 守卫判死、
+            // 表现为"200 + 空文本"，2026-11-02 的 run-101 就是这么来的）。
+            DocumentText doc = PipelineGate.withL1Bypass(
+                    () -> documentReader.read(path, dpi > 0 ? dpi : null, forceOcr, ProgressFn.NONE));
             if (doc.getError() != null && !doc.getError().isBlank()) {
                 throw ApiException.badRequest(doc.getError());
             }

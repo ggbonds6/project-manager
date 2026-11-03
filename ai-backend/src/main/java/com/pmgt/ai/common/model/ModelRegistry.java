@@ -284,13 +284,15 @@ public class ModelRegistry {
         Map<Kind, Integer> held = HELD.get();
         int depth = held.getOrDefault(kind, 0);
         if (depth == 0 && H1_GUARD_ENABLED
-                && com.pmgt.ai.common.gate.PipelineGate.currentAdmission() == null) {
+                && !com.pmgt.ai.common.gate.PipelineGate.hasContext()) {
             h1Violations.incrementAndGet();
             throw new IllegalStateException("违反 L1→L2 获取顺序（H1）：模型 " + kind.key()
-                    + " 的调用发生在本线程持有 L1 业务 permit 之前。"
-                    + "正确写法：先 PipelineGate.admit(...) 拿到 L1 permit（任务期间持有，见 H2），"
-                    + "再在本方法里取 L2 permit；反之会与「持 L2 等 L1」的任务形成环形等待（死锁）。"
-                    + "若这是无需 L1 的旁路调用（如 /health 探活），请显式用 withL1Bypass(...) 包裹。");
+                    + " 的调用发生在「既未持有 L1 业务 permit、也不在显式旁路」的线程上。"
+                    + "正确写法：① 任务线程先 PipelineGate.admit(...) 拿到 L1 permit（任务期间持有，见 H2），"
+                    + "再在本方法里取 L2 permit；② 提交到自建线程池的任务必须用 "
+                    + "pool.submit(PipelineGate.wrap(task)) 把闸门上下文带进池线程（否则池线程看不到）；"
+                    + "③ 运维探活与排障接口用 withL1Bypass(...) 显式旁路。"
+                    + "禁止「先 L2 再等 L1」，那会与批量任务形成环形等待（死锁）。");
         }
 
         // 同一线程内的嵌套调用直接放行：java.util.concurrent.Semaphore **不可重入**，

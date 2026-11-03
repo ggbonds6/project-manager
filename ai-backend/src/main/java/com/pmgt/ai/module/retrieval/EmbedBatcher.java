@@ -1,6 +1,7 @@
 package com.pmgt.ai.module.retrieval;
 
 import com.pmgt.ai.common.config.AiSettings;
+import com.pmgt.ai.common.gate.PipelineGate;
 import com.pmgt.ai.common.model.ModelRegistry;
 
 import java.util.ArrayList;
@@ -74,7 +75,9 @@ public class EmbedBatcher {
 
         List<Future<List<float[]>>> futures = new ArrayList<>(tasks.size());
         for (Callable<List<float[]>> task : tasks) {
-            futures.add(pool.submit(task));
+            // ⚠️ 必须 wrap：池线程是常驻的独立线程，看不到任务线程的 L1 上下文，
+            //    不传过去就会被 ModelRegistry 的 H1 守卫判成"未持 L1"（2026-11-02 的线上故障）。
+            futures.add(pool.submit(PipelineGate.wrap(task)));
         }
 
         float[][] slots = new float[total][];

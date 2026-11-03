@@ -1,5 +1,8 @@
 package com.pmgt.ai.module.llm.controller;
 
+import com.pmgt.ai.common.gate.GateResult;
+import com.pmgt.ai.common.gate.PipelineGate;
+import com.pmgt.ai.common.web.ApiException;
 import com.pmgt.ai.common.web.ApiResponse;
 import com.pmgt.ai.common.web.TempUploads;
 import com.pmgt.ai.module.llm.AnalyzeService;
@@ -23,6 +26,7 @@ public class AnalyzeController {
 
     private final AnalyzeService analyzeService;
     private final TempUploads tempUploads;
+    private final PipelineGate gate;
 
     @PostMapping("/analyze")
     public Map<String, Object> analyze(
@@ -30,10 +34,22 @@ public class AnalyzeController {
             @RequestParam(name = "instruction", defaultValue = "") String instruction,
             @RequestParam(name = "dpi", defaultValue = "0") int dpi) {
         Path path = tempUploads.save(file);
+        // L1 交互式准入：抽取要调 chat 模型，与 /chat 同口径——拿不到就 503 快速失败，
+        // 不排队到用户超时；也没有"裸调模型"这条后门（2026-11-02 的 H1 事故里有它一份）。
+        GateResult admission = null;
         try {
+            if (gate != null) {
+                admission = gate.admitInteractive(null);
+                if (!admission.admitted()) {
+                    throw ApiException.unavailable(admission.describe());
+                }
+            }
             return ApiResponse.ok(
                     analyzeService.analyze(path, instruction, dpi > 0 ? dpi : null).toPayload());
         } finally {
+            if (admission != null) {
+                admission.close();
+            }
             tempUploads.deleteQuietly(path);
         }
     }

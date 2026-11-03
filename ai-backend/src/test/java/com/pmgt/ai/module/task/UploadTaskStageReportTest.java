@@ -81,7 +81,9 @@ class UploadTaskStageReportTest {
         DocStore docs = new DocStore(tmp.resolve("docs"));
         DocMetaStore metaStore = new DocMetaStore(tmp);
         RetrievalService retrieval = new RetrievalService(settings, new StubVec(), docs, null,
-                TstRegistry.l2(settings), meters, metaStore);
+                // 生产口径：H1 守卫必须开启。关掉它会让"池线程没有 L1 上下文"这类问题静默通过
+                //（2026-11-02 事故就是被这个开关放过去的）。
+                TstRegistry.l2Guarded(settings), meters, metaStore);
         DocIndexer indexer = new DocIndexer(settings, docs, retrieval, null, meters, metaStore);
 
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();

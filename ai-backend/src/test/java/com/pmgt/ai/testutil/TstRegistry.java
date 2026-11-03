@@ -24,4 +24,16 @@ public final class TstRegistry {
         ModelRegistry.setH1GuardEnabled(false);
         return new ModelRegistry(settings, new SimpleMeterRegistry());
     }
+
+    /**
+     * 进程内 L2 注册表，<b>H1 守卫开启</b>（生产口径）。
+     *
+     * <p>端到端用例必须用它：2026-11-02 的事故正是"端到端测试用 {@link #l2} 把守卫关掉了"，
+     * 于是"池线程没有 L1 上下文"这个唯一的问题点被完美跳过。开关是进程级静态的，
+     * 用完请由调用方或下一个用例显式复位（各用例的 {@code @BeforeEach} 里设置自己需要的值）。
+     */
+    public static ModelRegistry l2Guarded(AiSettings settings) {
+        ModelRegistry.setH1GuardEnabled(true);
+        return new ModelRegistry(settings, new SimpleMeterRegistry());
+    }
 }

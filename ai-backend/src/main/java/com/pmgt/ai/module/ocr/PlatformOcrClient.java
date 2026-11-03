@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.pmgt.ai.common.config.AiSettings;
+import com.pmgt.ai.common.gate.PipelineGate;
 import com.pmgt.ai.common.model.ModelRegistry;
 import com.pmgt.ai.common.util.ProgressFn;
 import jakarta.annotation.PreDestroy;
@@ -219,8 +220,10 @@ public class PlatformOcrClient {
         for (int start = 0; start < items.size(); start += perRequest) {
             int from = start;
             // 每批单独提交到共享池：在飞数由池大小（= OCR_CONCURRENCY）决定，与文档页数无关。
-            futures.add(pool.submit(() -> runBatch(items, out, from, perRequest, seal, sealMinPixels,
-                    onProgress, done)));
+            // ⚠️ 必须 wrap：OCR 批次在 platform-ocr-* 上跑，池线程看不到任务线程的 L1 上下文，
+            //    不传过去会被 H1 守卫判成"未持 L1"，表现为"整份扫描件识别为空"。
+            futures.add(pool.submit(PipelineGate.wrap(() -> runBatch(items, out, from, perRequest, seal, sealMinPixels,
+                    onProgress, done))));
         }
         for (Future<?> future : futures) {
             try {

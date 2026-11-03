@@ -2,6 +2,9 @@ package com.pmgt.ai.module.admin;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pmgt.ai.common.config.AiSettings;
+import com.pmgt.ai.common.gate.GateChannel;
+import com.pmgt.ai.common.gate.GateResult;
+import com.pmgt.ai.common.gate.PipelineGate;
 import com.pmgt.ai.module.chunk.DocumentChunker;
 import com.pmgt.ai.module.pipeline.PipelineRev;
 import com.pmgt.ai.module.retrieval.DocIndexer;
@@ -71,6 +74,7 @@ public class ReindexService {
     private final DocStore docStore;
     private final DocIndexer docIndexer;
     private final OpenSearchIndex openSearchIndex;
+    private final PipelineGate gate;
 
     private final Map<String, Job> jobs = new ConcurrentHashMap<>();
     private final ExecutorService runner = Executors.newSingleThreadExecutor(runnable -> {
@@ -79,12 +83,25 @@ public class ReindexService {
         return thread;
     });
 
+    @org.springframework.beans.factory.annotation.Autowired
     public ReindexService(AiSettings settings, DocStore docStore, DocIndexer docIndexer,
-                          OpenSearchIndex openSearchIndex) {
+                          OpenSearchIndex openSearchIndex, PipelineGate gate) {
         this.settings = settings;
         this.docStore = docStore;
         this.docIndexer = docIndexer;
         this.openSearchIndex = openSearchIndex;
+        this.gate = gate;
+    }
+
+    /**
+     * 测试/向后兼容用的装配：<b>不接 L1 闸门</b>（{@code gate=null} ⇒ 不申请准入）。
+     *
+     * <p>生产路径必须走 5 参构造（带 {@link PipelineGate}）——重建也是"会调模型"的链路，
+     * 没有 L1 就会被 H1 守卫拒绝（2026-11-02 事故的第三条受害链路）。
+     */
+    public ReindexService(AiSettings settings, DocStore docStore, DocIndexer docIndexer,
+                          OpenSearchIndex openSearchIndex) {
+        this(settings, docStore, docIndexer, openSearchIndex, null);
     }
 
     /** 一次重建任务的状态（对外的 {@code GET} 形状）。 */
@@ -328,6 +345,23 @@ public class ReindexService {
      */
     private void run(Job job) {
         long startedNanos = System.nanoTime();
+
+        // ── L1 准入（BATCH.REINDEX）───────────────────────────────────
+        // 重建过去是"裸调模型"的第三条链路（没有准入）：闸门上线后它会被 H1 守卫拒绝，
+        // 表现为"重建任务跑完但每份文档都失败"。permit 由本线程全程持有，
+        // 工作线程通过 PipelineGate.wrap 借用同一张 permit（H1 的正确姿势）。
+        GateResult admission = gate == null ? null
+                : gate.admit(GateChannel.BATCH_REINDEX, null, 0,
+                        Math.max(0, settings.getLimits().getBatchAcquireMs()));
+        if (admission != null && !admission.admitted()) {
+            job.status = "FAILED";
+            job.error = admission.describe();
+            job.finishedAt = LocalDateTime.now().format(TS);
+            job.currentDocId = "";
+            log.warn("重建索引任务 {} 未能取得 L1 准入（诚实失败）：{}", job.jobId, job.error);
+            return;
+        }
+
         int workers = Math.max(1, Math.min(settings.getLimits().getEmbedConcurrency(), job.docIds.size()));
         ExecutorService pool = Executors.newFixedThreadPool(workers, runnable -> {
             Thread thread = new Thread(runnable, "pm-ai-reindex-worker");
@@ -337,7 +371,8 @@ public class ReindexService {
         try {
             List<Future<?>> futures = new ArrayList<>(job.docIds.size());
             for (String docId : job.docIds) {
-                futures.add(pool.submit(() -> processDoc(job, docId)));
+                // ⚠️ 必须 wrap：pm-ai-reindex-worker 是池线程，看不到本线程的 L1 permit
+                futures.add(pool.submit(PipelineGate.wrap(() -> processDoc(job, docId))));
             }
             for (Future<?> future : futures) {
                 try {
@@ -366,6 +401,10 @@ public class ReindexService {
             log.info("重建索引任务 {} 结束：status={} processed={} skipped={} failed={} chunks={} written={} 耗时 {}s",
                     job.jobId, job.status, job.processed, job.skippedDocs, job.failed, job.chunks, job.written,
                     Math.round((System.nanoTime() - startedNanos) / 1_000_000_000.0));
+            // 所有路径（成功/失败/取消/异常）都必须归还 L1 permit，否则就是 permit 泄漏
+            if (admission != null) {
+                admission.close();
+            }
         }
     }
 

@@ -15,6 +15,7 @@ import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -22,6 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 
 /**
  * L1 <b>业务并发闸门</b>（设计 §5）：AI 服务进程内的准入、排队、优先级、按项目公平与背压。
@@ -85,6 +87,15 @@ public class PipelineGate {
 
     /** 本线程当前持有的 L1 准入（H1 守卫读它；{@code ModelRegistry} 在取 L2 permit 前断言非空）。 */
     private static final ThreadLocal<Admission> HOLDER = new ThreadLocal<>();
+
+    /**
+     * 本线程当前的<b>显式旁路</b>标记（运维探活 / 排障接口用）。
+     *
+     * <p>为什么不合并进 {@link #HOLDER}：旁路没有 permit 可归还，语义与"持牌"完全不同；
+     * 分开存能让"归还 permit"这条路径保持唯一（{@link Admission#close()} 只碰 HOLDER）。
+     * 两者共同构成 {@link #hasContext()} 的判据。
+     */
+    private static final ThreadLocal<Boolean> BYPASS_HOLDER = new ThreadLocal<>();
 
     private final AiSettings settings;
     private final MeterRegistry registry;
@@ -173,7 +184,14 @@ public class PipelineGate {
         String project = normalizeProject(projectId);
         if (!gate.isEnabled()) {
             // 显式关闭 L1：直接放行（只用于灰度对照/排障）。不建队列、不排队、不计数。
-            return new GateResult.Admitted(channel, project, taskPriority, 0L, () -> { });
+            // ⚠️ 仍要给出"H1 守卫能识别"的旁路上下文：否则闸门关了、模型守卫还在，结果比开着更糟
+            //    （所有模型调用一律被判"未持 L1"）。这是 code-1.2 的缺陷之一，2026-11-03 修。
+            boolean installed = !hasContext();
+            if (installed) {
+                BYPASS_HOLDER.set(Boolean.TRUE);
+            }
+            return new GateResult.Admitted(channel, project, taskPriority, 0L,
+                    installed ? BYPASS_HOLDER::remove : () -> { });
         }
         Channel state = channels.get(channel);
         long started = System.nanoTime();
@@ -366,9 +384,159 @@ public class PipelineGate {
         }
     }
 
-    /** 本线程当前持有的 L1 准入（没有则 {@code null}）——<b>H1 守卫</b>读它。 */
+    /** 本线程当前持有的 L1 准入（没有则 {@code null}）——<b>H1 守卫</b>读它的上层判据。 */
     public static Admission currentAdmission() {
         return HOLDER.get();
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // 闸门上下文的跨线程传递（H1 判据的维度修正）
+    // ══════════════════════════════════════════════════════════════
+
+    /**
+     * 一次"已获准执行"的上下文：要么持着一张 L1 permit（{@code admission}），
+     * 要么是<b>显式旁路</b>（{@code bypass}，运维探活 / 排障接口，不占业务并发）。
+     *
+     * <p>为什么需要它：H1 的原判据是"<b>本线程</b>持不持 L1"，但模型调用自
+     * {@code EmbedBatcher}/{@code PlatformOcrClient}/重建 worker 起就跑在<b>子线程</b>上——
+     * 子线程看不到任务线程的 ThreadLocal，于是一次合法解析被判成"违反 H1"。
+     * 上下文把"持牌"这件事从<b>线程</b>解耦成<b>任务</b>，由提交方显式带进子线程。
+     */
+    public record GateContext(Admission admission, boolean bypass) {
+
+        /** 是否是有效上下文（准入或旁路任一即可）。 */
+        public boolean valid() {
+            return admission != null || bypass;
+        }
+    }
+
+    /**
+     * 当前线程是否处于"已获准执行"状态（持 L1 permit 或显式旁路）。
+     *
+     * <p>{@code ModelRegistry} 的 H1 守卫读它，而不是直接读 {@link #currentAdmission()}——
+     * 后者只覆盖"持牌"一种形态，会把旁路调用（/health 探活）也判成违规。
+     */
+    public static boolean hasContext() {
+        return HOLDER.get() != null || Boolean.TRUE.equals(BYPASS_HOLDER.get());
+    }
+
+    /** 捕获当前线程的上下文（用于提交子线程）；没有上下文时返回 {@code null}。 */
+    public static GateContext capture() {
+        Admission admission = HOLDER.get();
+        boolean bypass = Boolean.TRUE.equals(BYPASS_HOLDER.get());
+        return admission == null && !bypass ? null : new GateContext(admission, bypass);
+    }
+
+    /** 把上下文装到当前线程（{@code null} = 清空）。仅供本类的 wrap / 旁路使用。 */
+    private static void install(GateContext context) {
+        if (context == null || context.admission() == null) {
+            HOLDER.remove();
+        } else {
+            HOLDER.set(context.admission());
+        }
+        if (context == null || !context.bypass()) {
+            BYPASS_HOLDER.remove();
+        } else {
+            BYPASS_HOLDER.set(Boolean.TRUE);
+        }
+    }
+
+    /**
+     * 把一个要提交到<b>自建线程池</b>的任务包装成"携带当前闸门上下文"的版本（H1 的正确用法）。
+     *
+     * <p>用法：{@code pool.submit(PipelineGate.wrap(task))}——在<b>提交时</b>（通常就是持有 L1 的
+     * 任务线程）捕获上下文，在池线程执行前装上、执行后<b>还原</b>（避免常驻池线程串味）。
+     *
+     * <p>三条边界：
+     * <ul>
+     *   <li>提交线程没有上下文 ⇒ 原样返回，不做无谓包装（该路径本来就该被守卫拒绝）；</li>
+     *   <li>只"借用"，<b>不新建 permit、不 close</b>：permit 的所有权仍在任务线程；</li>
+     *   <li>可嵌套：子线程里再次提交会捕获同一个上下文，还原链是栈式的。</li>
+     * </ul>
+     */
+    public static <T> Callable<T> wrap(Callable<T> task) {
+        if (task == null) {
+            throw new IllegalArgumentException("task 不能为空");
+        }
+        GateContext captured = capture();
+        if (captured == null) {
+            return task;
+        }
+        return () -> {
+            GateContext previous = capture();
+            install(captured);
+            try {
+                return task.call();
+            } finally {
+                install(previous);
+            }
+        };
+    }
+
+    /** {@link #wrap(Callable)} 的 {@link Runnable} 版本（失败语义与直接提交一致）。 */
+    public static Runnable wrap(Runnable task) {
+        if (task == null) {
+            throw new IllegalArgumentException("task 不能为空");
+        }
+        GateContext captured = capture();
+        if (captured == null) {
+            return task;
+        }
+        return () -> {
+            GateContext previous = capture();
+            install(captured);
+            try {
+                task.run();
+            } finally {
+                install(previous);
+            }
+        };
+    }
+
+    /**
+     * <b>显式旁路</b>：不占 L1 permit 地执行一段会调模型的代码。
+     *
+     * <p>白名单只有两类：<b>运维探活</b>（{@code /health} 的模型探针）与<b>排障接口</b>
+     * （{@code /ocr/file}）。它们不该占用业务并发，也不该因为"没排队"被判成违反 H1。
+     *
+     * <p>已经持有更强上下文（真实准入）时<b>直接执行、不降级</b>——绝不能用旁路"顺带"绕过准入。
+     */
+    public static <T> T withL1Bypass(Supplier<T> body) {
+        if (body == null) {
+            throw new IllegalArgumentException("body 不能为空");
+        }
+        if (hasContext()) {
+            return body.get();
+        }
+        BYPASS_HOLDER.set(Boolean.TRUE);
+        try {
+            return body.get();
+        } finally {
+            BYPASS_HOLDER.remove();
+        }
+    }
+
+    /**
+     * {@link #withL1Bypass(Supplier)} 的"无返回值"版本。
+     *
+     * <p>为什么不重载同名：Java 的重载解析对"值返回的方法引用/表达式 lambda"会同时匹配
+     * {@code Supplier} 与 {@code Runnable}（方法调用是语句表达式，两种都算兼容），编译直接报
+     * "对 withL1Bypass 的引用不明确"。名字分开是唯一不会在调用点上踩坑的写法。
+     */
+    public static void runWithL1Bypass(Runnable body) {
+        if (body == null) {
+            throw new IllegalArgumentException("body 不能为空");
+        }
+        if (hasContext()) {
+            body.run();
+            return;
+        }
+        BYPASS_HOLDER.set(Boolean.TRUE);
+        try {
+            body.run();
+        } finally {
+            BYPASS_HOLDER.remove();
+        }
     }
 
     // ── 运行时热更新（设计 §5.6 白名单：只有优先级/老化/软闸门可以运行时改）──

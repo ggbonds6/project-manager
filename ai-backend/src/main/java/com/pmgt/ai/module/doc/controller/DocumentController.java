@@ -1,5 +1,7 @@
 package com.pmgt.ai.module.doc.controller;
 
+import com.pmgt.ai.common.gate.GateResult;
+import com.pmgt.ai.common.gate.PipelineGate;
 import com.pmgt.ai.common.util.ProgressFn;
 import com.pmgt.ai.common.web.ApiException;
 import com.pmgt.ai.common.web.ApiResponse;
@@ -42,13 +44,23 @@ public class DocumentController {
     private final DocStore docStore;
     private final DocMetaStore docMetaStore;
     private final TempUploads tempUploads;
+    private final PipelineGate gate;
 
     @PostMapping
     public Map<String, Object> upload(
             @RequestParam("file") MultipartFile file,
             @RequestParam(name = "dpi", defaultValue = "0") int dpi) {
         Path path = tempUploads.save(file);
+        // 同步入库同样要调模型（扫描件走 OCR、之后还可能向量化）：与 /chat 同一套交互式准入，
+        // 拿不到就 503 快速失败——不排长队、也不留"裸调模型"的后门。
+        GateResult admission = null;
         try {
+            if (gate != null) {
+                admission = gate.admitInteractive(null);
+                if (!admission.admitted()) {
+                    throw ApiException.unavailable(admission.describe());
+                }
+            }
             DocumentText doc = documentReader.read(path, dpi > 0 ? dpi : null, false, ProgressFn.NONE);
             if (doc.getError() != null && !doc.getError().isBlank()) {
                 throw ApiException.badRequest(doc.getError());
@@ -60,6 +72,9 @@ public class DocumentController {
             StoredDoc stored = docStore.save(tempUploads.originalName(file), doc, sizeOf(path));
             return ApiResponse.ok(stored.meta());
         } finally {
+            if (admission != null) {
+                admission.close();
+            }
             tempUploads.deleteQuietly(path);
         }
     }
