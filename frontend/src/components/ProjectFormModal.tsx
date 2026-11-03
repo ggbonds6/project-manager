@@ -120,22 +120,28 @@ export default function ProjectFormModal({
               <Input placeholder="如：XX 局政务云扩容项目" />
             </Form.Item>
           </Col>
-          {!!parentOptions?.length && (
-            <Col span={12}>
-              <Form.Item label="所属总项目" name="parentId" tooltip="留空表示顶层项目；选某个总项目则本项目作为其子项目">
-                <Select
-                  allowClear
-                  showSearch
-                  optionFilterProp="label"
-                  placeholder="选择所属总项目（留空=顶层）"
-                  options={parentOptions.map((p) => ({
-                    value: p.id,
-                    label: `${p.name}（${p.code}）`,
-                  }))}
-                />
-              </Form.Item>
-            </Col>
-          )}
+          <Col span={12}>
+            {/* ★ 始终渲染（2026-11-03 修）：之前 {!!parentOptions?.length && …} 条件渲染，
+                详情页漏传 parentOptions 或库为空时字段消失，presetParentId 写不进表单 →
+                "新增子项目"建成普通项目。字段常驻后 parentId 恒为已注册字段，提交必定带值。 */}
+            <Form.Item
+              label="所属总项目"
+              name="parentId"
+              tooltip={presetParentId ? '已由「新增子项目」入口预设，不可更改' : '留空表示顶层项目；选某个总项目则本项目作为其子项目'}
+            >
+              <Select
+                allowClear
+                showSearch
+                optionFilterProp="label"
+                disabled={!!presetParentId && !initial}
+                placeholder={parentOptions?.length ? '选择所属总项目（留空=顶层）' : '暂无可选总项目（留空=顶层）'}
+                options={(parentOptions ?? []).map((p) => ({
+                  value: p.id,
+                  label: `${p.name}（${p.code}）`,
+                }))}
+              />
+            </Form.Item>
+          </Col>
           <Col span={12}>
             <Form.Item label="项目类型" name="type" rules={[{ required: true }]}>
               <Select

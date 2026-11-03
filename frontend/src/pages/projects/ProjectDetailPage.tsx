@@ -54,7 +54,7 @@ import {
 } from '@/components/ai/useAttachmentPreview';
 import { useAiAttachmentStatus } from '@/hooks/useAiAttachmentStatus';
 import { useAttachmentAvailability } from '@/hooks/useAttachmentAvailability';
-import ProjectFormModal from '@/components/ProjectFormModal';
+import ProjectFormModal, { ParentOption } from '@/components/ProjectFormModal';
 import PhaseEditModal from '@/components/PhaseEditModal';
 import AttachmentUploadModal from '@/components/AttachmentUploadModal';
 import AttachmentPreviewModal from '@/components/AttachmentPreviewModal';
@@ -628,6 +628,23 @@ export default function ProjectDetailPage() {
   // 新建子项目时预设父项目
   const [presetParent, setPresetParent] = useState<number | null>(null);
   const [editingChild, setEditingChild] = useState(false);
+  // 「所属总项目」候选（顶层项目）：编辑/新建弹窗需要。之前漏传导致新建子项目时
+  // 该字段不渲染、parentId 没进表单，建成了普通项目（2026-11-03 修）
+  const [parentOptions, setParentOptions] = useState<ParentOption[]>([]);
+  useEffect(() => {
+    if (!editOpen) return;
+    projectApi
+      .page({ page: 1, size: 500 })
+      .then((res) =>
+        // 排除自己：项目不能把自己设为自己的父项目
+        setParentOptions(
+          res.records
+            .filter((r) => r.id !== Number(id))
+            .map((r) => ({ id: r.id, name: r.name, code: r.code })),
+        ),
+      )
+      .catch(() => undefined);
+  }, [editOpen, id]);
 
   /**
    * 从 AI 问答/文档库点引用跳进来时（`?tab=attach&aiPreviewAttachmentId=N`）自动打开该附件预览。
@@ -2495,6 +2512,7 @@ export default function ProjectDetailPage() {
       <ProjectFormModal
         open={editOpen}
         initial={editingChild ? null : detail}
+        parentOptions={parentOptions}
         presetParentId={editingChild ? presetParent : undefined}
         submitting={submitting}
         onOk={onProjectSaved}

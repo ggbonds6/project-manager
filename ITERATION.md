@@ -100,6 +100,7 @@
 | code-1.19 | 2026-11-03 | **工具包内也能构建（上溯三级定位仓库）+ 空服务器自检崩溃修复** | 用户指出 `dist` 与代码目录是固定相对位置，工具包内不该拒绝构建。① `Get-PmRepoRoot` 增第②分支：`<repo>/dist/pm-tools/win` **上溯三级**即仓库根，判据是根下确有 `scripts/make-release.ps1`（工具包被拷到仓库外仍正确返回空，不误判）；② 新增 `Test-PmInsideToolsPack`，`Do-Build` 在工具包内**跳过工具包自刷新**（`-Project tools` 会删 `dist/pm-tools`，而进程正在其中）只出应用包，仓库内行为不变；③ 修 `Get-CurrentTargets` / `Do-Doctor` 未用 `@()` 包 `Split-PmServers`（空数组被展开成 `$null`）导致未配服务器时 `[FAIL] 找不到属性 Count`；④ `Import-PmConfig` 增用户级回落，工具包放进仓库后不会丢早期保存的服务器；⑤ `部署说明.txt` / `scripts/README.md` / 部署手册同步，并补齐模板里两处缺 `-P 522` 的 `scp` | `6d9a25d` |
 | code-1.20 | 2026-11-03 | **空库 dashboard 修复（空 IN () 崖山兜底）+ 用户-项目数据权限（V16）** | 86 现场三问题：① `/api/dashboard` 报"系统繁忙"（HTTP 200）——清空工作空间后项目表为空，`StatsService.dashboard` 我的待办生成 `project_id IN ()`，崖山报 `YAS-04213`；② 新增用户-项目分配（MANAGER/VIEWER 只能在被分配项目+子孙范围内读写）；③ AI 解析排查——链路本身通（当天 14:29 曾成功写入 OS 8 条），"没解析成功"是清库只清了主系统、未重新触发解析所致。明细见下 | `14df4ce` |
 | code-1.21 | 2026-11-03 | **五角色体系：开放厂商/监理（多方协同）+ 领导全量只读** | 政府项目管理系统要开放给厂商开发/管理人员与监理。角色从三档扩为五档（ADMIN/MANAGER/VIEWER/VENDOR/SUPERVISOR，纯枚举扩展零迁移）；权限矩阵：厂商/监理=分配范围内推进阶段+上传交付物/报告+触发解析（不可碰合同/付款/分工/项目信息/删除）；领导 VIEWER 未分配项目时可见全量（只读）；管理员账户管理模块沿用（用户增删改/重置密码/分配角色/分配项目）。明细见下 | `49a6ce6` |
+| code-1.22 | 2026-11-03 | **修子项目建错 / AI 悬浮窗报错 / 解析后 chunks 查不到三连** | 86/87 部署 v3.7.6 后用户现场三问题：① 新建项目「所属总项目」字段时有时无、详情页新建子项目建成普通项目——字段条件渲染 + 详情弹窗漏传候选；② 点 AI 悬浮窗选项目报 `e.warning is not a function`——main.tsx 缺 antd `<App>` 包裹，`App.useApp()` 拿不到 message；③ 附件解析 DONE 但 pm-ai-chunks 查不到——索引 refresh_interval=-1（旧版本建索引遗留），写入永不刷新；任务 docId=null——AI 终态上报缺 doc_id。修复见明细 | 见下方明细 |
 
 > 各迭代的完整交付说明见下方「各迭代明细」。
 
@@ -2009,6 +2010,34 @@
   该 400 是主系统状态机正确拒绝了 AI 的乱序终态上报，未污染数据。
 - **验证**：`mvn compile` ✅；`tsc --noEmit` ✅；权限行为以出包部署后为准（用 vendor01 未分配项目登录应看不到任何项目）。
 - **提交**：`49a6ce6`
+- **提交**：`49a6ce6`
+
+### code-1.22 — 修「子项目建错 / AI 悬浮窗报错 / 解析后 chunks 查不到」三连（2026-11-03）
+
+- **① 子项目建成普通项目 + 字段时有时无**：`ProjectFormModal` 的「所属总项目」字段是
+  `{!!parentOptions?.length && …}` 条件渲染——候选为空（清库后/无分配）字段消失；
+  **项目详情页的弹窗压根没传 parentOptions**，从详情「新增子项目」时字段不渲染，
+  `presetParentId` 写不进表单 → 建成普通项目。修复：字段**始终渲染**（空候选给提示 placeholder）；
+  详情页弹窗打开时拉取顶层项目候选（**排除自己**）并传入；预设父项目时字段锁定不可改。
+- **② AI 悬浮窗选项目报 `e.warning is not a function`**：`main.tsx` 只有 ConfigProvider，
+  **没有 antd `<App>` 包裹**——`AiChatPanel`/`useAttachmentPreview` 用的 `App.useApp()`
+  拿到的 message 对象方法全为 undefined。修复：`<AntdApp>` 包裹（潜伏 bug，首次使用悬浮窗即触发）。
+- **③ 解析 DONE 但 pm-ai-chunks 查不到 + 耗时极短**（86/87 双机现场）：
+  - **耗时短是正常的**：该 PDF 是文本型（`provider: text-layer`，7 页直接抽文本层，不走 OCR）；
+  - **解析其实成功了**：87 的 AI 完成 8 切片并向 OS bulk 成功（`_cat/indices` docs.count=16），
+    但 `_search/_count` 恒为 0——**索引 `refresh_interval=-1`**（旧版本/人工建索引遗留，
+    新版 AI 建索引代码明确写 1s 但不会更新已存在的索引）：文档进 lucene 后永不 refresh，
+    带参数 `?refresh=true` 或外部手动刷新后瞬间全部可见。已在线上把该索引改回 1s（数据无损恢复）；
+    代码兜底：`ensureIndexOnce` 对已存在索引**自愈**（探测到 -1 就幂等 PUT 回 1s）；
+  - **docId=null**：AI 终态上报 `finish` 不带 doc_id（主系统契约有字段、还专门写了兜底 note）。
+    修复：`PipelineReportClient.finish`/`RunContext.finish` 加 docId 参数，
+    `UploadTaskService` 终态上报传 `task.getDocId()`（DONE 时主系统即回填附件 ai_doc_id）。
+  - **双机部署注意**：86/87 各有一个 AI 实例（各自 work 目录、上报各自 backend、共用同一 OS 索引）——
+    部署手册 §8 早已建议“双机时 AI 应集中一台，避免两个索引各自演化”，本次现场再次印证。
+- **验证**：`mvn compile`（backend/ai-backend）✅、`tsc --noEmit` ✅；线上索引 refresh 修复后
+  count=16、search 正常返回；docId 回填与前端修复以出包部署后为准。
+- **提交**：见下方哈希回填
+
 
 
 ## 功能完成度

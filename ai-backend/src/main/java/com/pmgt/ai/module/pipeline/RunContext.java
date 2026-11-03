@@ -171,11 +171,19 @@ public final class RunContext implements AutoCloseable {
      * 但<b>终态上报失败会重试</b>（见 {@code PipelineReportClient.finish}）。
      */
     public void finish(String status, String errorMsg) {
+        finish(status, errorMsg, null);
+    }
+
+    /**
+     * 终态上报（带 doc_id）：DONE/PARTIAL 时必须带，主系统据此把附件标记为「已可检索」。
+     * FAILED/CANCELLED 传 null（本来就没有文档）。
+     */
+    public void finish(String status, String errorMsg, String docId) {
         if (!active || terminalReported) {
             return;
         }
         terminalReported = true;
-        client.finish(runId, status, errorMsg, pipelineRev(), revisions.cleanRev());
+        client.finish(runId, status, errorMsg, pipelineRev(), revisions.cleanRev(), docId);
     }
 
     /** 是否已经报过终态（调用方可用它避免"取消后又报 DONE"这类矛盾）。 */

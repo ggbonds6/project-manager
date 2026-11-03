@@ -566,7 +566,8 @@ public class UploadTaskService {
             if (run != null) {
                 run.event("RUNNING", terminalStatus, "task=" + taskId + " elapsed_ms="
                         + (System.nanoTime() - started) / 1_000_000, "ai-backend");
-                run.finish(terminalStatus, terminalError);
+                // ★ 带上 doc_id：主系统「DONE = doc_id 有值」，缺了它附件永远停在"解析中"（2026-11-03 修）
+                run.finish(terminalStatus, terminalError, task.getDocId());
                 runContexts.remove(taskId);
                 run.close();
             }

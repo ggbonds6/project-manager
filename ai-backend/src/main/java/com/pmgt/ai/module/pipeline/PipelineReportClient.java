@@ -172,8 +172,24 @@ public class PipelineReportClient {
      * 终态丢失会让任务永远停在 {@code RUNNING}，而终态<b>以主系统为准</b>。
      */
     public boolean finish(String runId, String status, String errorMsg, String pipelineRev, Integer cleanRev) {
+        return finish(runId, status, errorMsg, pipelineRev, cleanRev, null);
+    }
+
+    /**
+     * 终态上报（带 doc_id）。
+     *
+     * <p>为什么必须带：主系统侧「DONE = doc_id 有值」——附件的 {@code ai_doc_id} 要等
+     * finish 里带上才会变成「已可检索」。缺了它任务虽 DONE，附件却一直停在"解析中"
+     * （2026-11-03 现场：任务 DONE 但 docId=null，问答/文档列表都关联不上）。
+     * {@code docId} 允许为 null（FAILED/CANCELLED 时本来就没有文档）。
+     */
+    public boolean finish(String runId, String status, String errorMsg, String pipelineRev, Integer cleanRev,
+                          String docId) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("status", status);
+        if (docId != null && !docId.isBlank()) {
+            body.put("doc_id", docId);
+        }
         if (errorMsg != null && !errorMsg.isBlank()) {
             body.put("error_msg", errorMsg);
         }

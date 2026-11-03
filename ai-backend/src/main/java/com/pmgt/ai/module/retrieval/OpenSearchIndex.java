@@ -312,6 +312,10 @@ public class OpenSearchIndex {
             HttpResponse<String> response = execute("HEAD", "/" + indexName(), null, "application/json",
                     timeoutSeconds(), false);
             if (response.statusCode() == 200) {
+                // 存量索引自愈：早期版本没写 refresh_interval（默认 1s），后来某些环境手工建过
+                // refresh_interval=-1 的索引——写入"成功"但查询方永远看不到（2026-11-03 现场）。
+                // 幂等 PUT 一次 1s：已是 1s 无副作用，是 -1 则当场修复。
+                fixRefreshIntervalIfDisabled();
                 return null;
             }
             if (response.statusCode() == 404) {
@@ -321,6 +325,31 @@ public class OpenSearchIndex {
             throw new VecClient.VecException(unavailable("建索引前探测失败（HEAD " + indexName()
                     + " 返回 HTTP " + response.statusCode() + "）" + snippet(response.body())));
         });
+    }
+
+    /**
+     * 存量索引自愈：{@code refresh_interval=-1} 时改回 1s。
+     *
+     * <p>背景（2026-11-03 现场）：索引是旧版本/人工建的，{@code refresh_interval=-1}（离线灌库写法），
+     * AI 的 bulk 不带 refresh → 文档进 lucene 但永不刷新 → {@code _search/_count} 恒为 0，
+     * 而参数 {@code ?refresh=true} 或外部手动 refresh 后又全部可见——表现为"解析成功但索引没有数据"。
+     * 本方法幂等：设置已是 1s 时 PUT 无副作用；失败（网络/权限）不抛——下次写入还会再试。
+     */
+    private void fixRefreshIntervalIfDisabled() {
+        try {
+            HttpResponse<String> settings = execute("GET", "/" + indexName() + "/_settings",
+                    null, "application/json", timeoutSeconds(), false);
+            String body = settings.body();
+            if (body == null || !body.contains("\"refresh_interval\":\"-1\"")) {
+                return;
+            }
+            ObjectNode fix = MAPPER.createObjectNode();
+            fix.putObject("index").put("refresh_interval", "1s");
+            send("PUT", "/" + indexName() + "/_settings", fix, timeoutSeconds());
+        } catch (Exception e) {
+            // 检查/修正失败不影响本次写入：下一次 ensureIndexOnce 会再试。
+            // 刻意不抛——写入链路不该被"自愈动作"阻断。
+        }
     }
 
     // ══════════════════════════════════════════════════════════════
