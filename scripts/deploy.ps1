@@ -23,6 +23,7 @@ param(
     [int]$Port = 22,
     [string]$IdentityFile = '',
     [string]$Arch = 'aarch64',
+    [string]$DistDir = '',
     [switch]$SkipUpload,
     [switch]$Follow,
     [int]$Tail = 200
@@ -38,6 +39,8 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
 Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+
+if (-not [string]::IsNullOrWhiteSpace($DistDir)) { $env:PM_DIST_DIR = $DistDir }
 
 . (Join-Path $PSScriptRoot 'lib\Pm.Tools.ps1')
 . (Join-Path $PSScriptRoot 'lib\Pm.Actions.ps1')

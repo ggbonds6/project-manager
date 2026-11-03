@@ -27,6 +27,7 @@ param(
     [int]$Port = 22,
     [string]$IdentityFile = '',
     [string]$Arch = 'aarch64',
+    [string]$DistDir = '',
     [int]$Tail = 200,
     [switch]$Follow,
     [switch]$Fast,
@@ -44,6 +45,10 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
 Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+
+# 发布包目录：仓库里默认 <repo>/dist；独立工具包里默认 <包所在目录>（dist）。
+# 想从任意位置跑，用 -DistDir 指定（也可以设环境变量 PM_DIST_DIR）。
+if (-not [string]::IsNullOrWhiteSpace($DistDir)) { $env:PM_DIST_DIR = $DistDir }
 
 . (Join-Path $PSScriptRoot 'lib\Pm.Tools.ps1')
 . (Join-Path $PSScriptRoot 'lib\Pm.Actions.ps1')
@@ -70,6 +75,11 @@ if (-not $PSBoundParameters.ContainsKey('Port')) {
     $savedPort = Read-Saved $saved 'Port' ''
     if ($savedPort -match '^\d+$') { $Port = [int]$savedPort }
 }
+# 发布包目录：命令行 > 环境变量 > 上次记住的 > 自动推断
+if ([string]::IsNullOrWhiteSpace($env:PM_DIST_DIR)) {
+    $savedDist = Read-Saved $saved 'DistDir' ''
+    if (-not [string]::IsNullOrWhiteSpace($savedDist)) { $env:PM_DIST_DIR = $savedDist }
+}
 
 $script:Cfg = [pscustomobject]@{
     Server       = $Server
@@ -92,6 +102,7 @@ function Save-CurrentConfig {
             Version      = $script:Cfg.Version
             AiVersion    = $script:Cfg.AiVersion
             Project      = $script:Cfg.Project
+            DistDir      = (Get-PmDistDir)
         })
 }
 
@@ -122,7 +133,8 @@ function Get-VersionMap {
 # ── 菜单动作 ────────────────────────────────────────────────
 function Do-Build {
     # 部署工具包没有镜像、秒级完成：顺手刷新，避免"应用更新了但服务器上的 pm.sh 还是旧的"
-    $make = Join-Path (Get-PmRepoRoot) 'scripts\make-release.ps1'
+    $repo = Get-PmRepoRootOrThrow
+    $make = Join-Path $repo 'scripts\make-release.ps1'
     Write-PmInfo '刷新部署工具包（dist/pm-tools）'
     & pwsh -NoProfile -File $make -Project tools
     if ($LASTEXITCODE -ne 0) { throw '构建部署工具包失败' }
@@ -225,6 +237,7 @@ function Show-Menu {
         $verAi = if ([string]::IsNullOrWhiteSpace($script:Cfg.AiVersion)) { '（未设置）' } else { $script:Cfg.AiVersion }
         Write-Host ('  目标：' + $tgt)
         Write-Host ('  版本：main=' + $verMain + '   ai=' + $verAi + '   工程：' + $script:Cfg.Project)
+        Write-Host ('  发布包：' + (Get-PmDistDir))
         Write-Host ''
         Write-Host '   1) 构建镜像并出包'
         Write-Host '   2) 上传发布包（scp）'

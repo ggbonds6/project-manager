@@ -14,9 +14,43 @@
 # ============================================================
 Set-StrictMode -Version 3.0
 
-$script:PmRepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+# 脚本位置：
+#   仓库内      → <repo>/scripts（同目录有 make-release.ps1）
+#   部署工具包  → <dist>/pm-tools/win（没有 make-release.ps1，不能构建）
+$script:PmHome = Split-Path -Parent $PSScriptRoot
 
-function Get-PmRepoRoot { return $script:PmRepoRoot }
+function Get-PmRepoRoot {
+    if (Test-Path -LiteralPath (Join-Path $script:PmHome 'make-release.ps1') -PathType Leaf) {
+        return (Split-Path -Parent $script:PmHome)
+    }
+    return $null
+}
+
+function Get-PmDistDir {
+    if (-not [string]::IsNullOrWhiteSpace($env:PM_DIST_DIR)) { return $env:PM_DIST_DIR }
+    $repo = Get-PmRepoRoot
+    if ($repo) { return (Join-Path $repo 'dist') }
+    # 工具包布局：<dist>/pm-tools/win → 发布包就在 <dist> 下
+    $dist = Split-Path -Parent (Split-Path -Parent $script:PmHome)
+    if (-not [string]::IsNullOrWhiteSpace($dist) -and (Test-Path -LiteralPath $dist -PathType Container)) {
+        return $dist
+    }
+    return (Get-Location).Path
+}
+
+function Get-PmWorkDir {
+    $repo = Get-PmRepoRoot
+    if ($repo) { return (Join-Path $repo '.workbuddy') }
+    return (Join-Path (Get-PmDistDir) '.pm-work')
+}
+
+function Get-PmRepoRootOrThrow {
+    $repo = Get-PmRepoRoot
+    if (-not $repo) {
+        throw '当前是部署工具包（不含源码与构建脚本）：构建/出包请在仓库里执行；工具包只做上传、升级、回滚、日志'
+    }
+    return $repo
+}
 
 function Write-PmTitle([string]$Text) {
     Write-Host ''
@@ -139,7 +173,7 @@ function Test-PmSsh {
     }
 }
 
-function Get-PmToolsDir { return (Join-Path (Get-PmRepoRoot) 'dist\pm-tools') }
+function Get-PmToolsDir { return (Join-Path (Get-PmDistDir) 'pm-tools') }
 
 function Get-PmToolsScript { return (Join-Path (Get-PmToolsDir) 'pm.sh') }
 
@@ -149,13 +183,13 @@ function Resolve-PmPackage {
         [ValidateSet('main', 'ai')][string]$Project,
         [string]$Arch = 'aarch64'
     )
-    $root = Get-PmRepoRoot
+    $root = Get-PmDistDir
     if ($Project -eq 'main') {
-        $dir = Join-Path $root ("dist\pm-release-" + $Version)
+        $dir = Join-Path $root ("pm-release-" + $Version)
         $tarRel = "main/releases/pm-images-$Arch-$Version.tar.gz"
     }
     else {
-        $dir = Join-Path $root ("dist\pm-ai-release-" + $Version)
+        $dir = Join-Path $root ("pm-ai-release-" + $Version)
         $tarRel = "ai/releases/pm-ai-images-$Arch-$Version.tar.gz"
     }
     $tarLocal = Join-Path $dir ($tarRel -replace '/', '\')
@@ -170,7 +204,7 @@ function Resolve-PmPackage {
 
 function Save-PmLog {
     param([string[]]$Lines, [string]$Name)
-    $dir = Join-Path (Get-PmRepoRoot) '.workbuddy'
+    $dir = Get-PmWorkDir
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $path = Join-Path $dir ('deploy-logs-' + $Name + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log')
     $safe = @($Lines | ForEach-Object { Protect-PmText ([string]$_) })
@@ -179,8 +213,18 @@ function Save-PmLog {
 }
 
 # ── 记住上次的目标与版本（**不存任何密钥**，只有地址/端口/路径） ──
+# 仓库里沿用 .workbuddy（已在 .gitignore）；独立工具包里没有仓库，放用户级目录，
+# 这样"发布包目录"换位置时也能找到上次的配置。
 function Get-PmConfigPath {
-    $dir = Join-Path (Get-PmRepoRoot) '.workbuddy'
+    $repo = Get-PmRepoRoot
+    if ($repo) {
+        $dir = Join-Path $repo '.workbuddy'
+    }
+    else {
+        $base = $env:LOCALAPPDATA
+        if ([string]::IsNullOrWhiteSpace($base)) { $base = [System.IO.Path]::GetTempPath() }
+        $dir = Join-Path $base 'pm-deploy'
+    }
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     return (Join-Path $dir 'deploy-config.json')
 }

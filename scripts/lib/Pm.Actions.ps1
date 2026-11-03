@@ -19,7 +19,8 @@ function Invoke-PmBuild {
         [ValidateSet('main', 'ai', 'all')][string]$Project = 'all',
         [switch]$Fast
     )
-    $make = Join-Path (Get-PmRepoRoot) 'scripts\make-release.ps1'
+    $repo = Get-PmRepoRootOrThrow
+    $make = Join-Path $repo 'scripts\make-release.ps1'
     if (-not (Test-Path -LiteralPath $make)) { throw ('找不到构建脚本：' + $make) }
 
     foreach ($p in (Get-PmProjectList $Project)) {
@@ -158,6 +159,7 @@ function Test-PmEnvironment {
     param([pscustomobject]$Target, [hashtable]$Versions = @{})
 
     Write-PmInfo ('PowerShell：' + $PSVersionTable.PSVersion.ToString() + '（要求 7.x）')
+    Write-PmInfo ('发布包目录：' + (Get-PmDistDir))
     if (Test-Path -LiteralPath (Get-PmToolsScript) -PathType Leaf) {
         Write-PmOk '部署工具就绪：dist/pm-tools/pm.sh'
     }

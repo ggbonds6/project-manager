@@ -148,7 +148,7 @@
 | --- | --- | --- |
 | `make-release.ps1 <版本>` | `dist/pm-release-<版本>/` | `main/` 下：`pm-images-<arch>-<版本>.tar.gz`（**backend + frontend 两个镜像**）、`docker-compose.yml`、`.env.example`（预填 `IMAGE_TAG`）、`服务器部署步骤.txt`。**不含 pm.sh**（由工具包提供） |
 | `make-release.ps1 <版本> -Project ai` | `dist/pm-ai-release-<版本>/` | `ai/` 下：`pm-ai-images-<arch>-<版本>.tar.gz`（只有 AI 镜像）、`docker-compose.yml`（← `ai-backend/docker-compose.deploy.yml`，**包内已改名，服务器不用再 mv**）、`.env.example`（预填 `AI_IMAGE_TAG`）、`服务器部署步骤-ai.txt`。**不含 pm.sh** |
-| `make-release.ps1 -Project tools` | `dist/pm-tools/` | `pm.sh`（**服务器唯一入口**）+ `部署说明.txt`；固定目录、无版本号，工具升级单独重传 |
+| `make-release.ps1 -Project tools` | `dist/pm-tools/` | `pm.sh`（**服务器唯一入口**）+ `win/{pm.ps1, deploy.ps1, lib/*.ps1}`（**Windows 端，可在没有仓库的机器上跑**）+ `部署说明.txt`；固定目录、无版本号，工具升级单独重传 |
 
 > **退出码约定**：参数非法或语义冲突 = **2**（例：`-Only` 配 `-Project ai`、`-Only` 配 `SKIP_BUILD=1`、`-ReuseTag` 没配 `-Only`、平台写法不支持）；缺文件 / 本机缺镜像 = **1**；构建失败 = 透传 docker 的退出码。
 > **`-Only` 的语义**：只省掉「没改动那一端」的构建时间，**发布包内容与默认行为完全一致**（包里仍是两个镜像、同一个 `<版本>` tag，服务器端零额外操作）。

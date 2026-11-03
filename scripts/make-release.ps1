@@ -267,6 +267,28 @@ if ($isToolsPack) {
     New-Item -ItemType Directory -Path $out -Force | Out-Null
     Copy-Item -LiteralPath $srcPm -Destination (Join-Path $out 'pm.sh') -Force
 
+    # Windows 端也一起打进去：可以在没有仓库的机器上直接跑（发布包目录用 -DistDir 指定，
+    # 不给就默认取 <本工具包所在目录>，因为工具包就在 dist/ 下）。
+    $winDir = Join-Path $out 'win'
+    $winLib = Join-Path $winDir 'lib'
+    New-Item -ItemType Directory -Path $winLib -Force | Out-Null
+    foreach ($f in @('pm.ps1', 'deploy.ps1')) {
+        $src = Join-Path $repoRoot ('scripts\' + $f)
+        if (Test-Path -LiteralPath $src -PathType Leaf) {
+            Copy-Item -LiteralPath $src -Destination $winDir -Force
+        } else {
+            Write-Host "[WARN] 缺少 scripts/$f：工具包的 Windows 端会不完整"
+        }
+    }
+    $libDir = Join-Path $repoRoot 'scripts\lib'
+    if (Test-Path -LiteralPath $libDir -PathType Container) {
+        Get-ChildItem -LiteralPath $libDir -Filter '*.ps1' | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $winLib -Force
+        }
+    } else {
+        Write-Host '[WARN] 缺少 scripts/lib：工具包的 Windows 端会不完整'
+    }
+
     $readme = @"
 部署工具包（pm.sh）—— 主系统与 AI 能力服务共用的【服务器唯一入口】
 =====================================================
@@ -295,7 +317,18 @@ if ($isToolsPack) {
    · 工具升级与应用升级解耦：pm.sh 改了才重传（几十 KB），应用照常各自发版；
    · 新服务器上"先工具、后应用"，顺序明确，不会出现"包解完却没有入口脚本"。
 
-5) 注意
+5) Windows 端（win/，可选；只在开发机/跳板机上用）
+   win/pm.ps1       菜单 + 单步（上传/升级/日志/回滚；构建需要仓库，工具包内不可用）
+   win/deploy.ps1   "上传 + 升级 + 日志"的快捷封装
+   win/lib/*.ps1    公共层与原子动作（不要单独执行）
+   要求 PowerShell 7（pwsh）。常用：
+     pwsh -NoProfile -File .\win\pm.ps1                    # 菜单
+     pwsh -NoProfile -File .\win\pm.ps1 -Action doctor -Server lhim@<服务器> -Version v3.7.5 -AiVersion v1.2.5
+     pwsh -NoProfile -File .\win\deploy.ps1 v3.7.5 -AiVersion v1.2.5 -Server lhim@<服务器>
+   ★发布包目录默认取"本工具包所在目录"（因为工具包就在 dist/ 下）；放在别处时用 -DistDir 指定。
+   ★服务器上只需要 pm.sh，win/ 不必上传。
+
+6) 注意
    · 服务器上只需要【一份】pm.sh；历史版本包里的 pm.sh 可以删掉，别留在子目录里误用；
    · 升级/回滚/合并 .env 的行为见 docs/部署与发布全流程手册.md §4。
 "@
