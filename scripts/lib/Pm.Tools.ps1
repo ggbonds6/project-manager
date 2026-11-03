@@ -1,0 +1,194 @@
+﻿#requires -Version 7.0
+# ============================================================
+# Pm.Tools.ps1 —— 部署工具的公共层（被 pm.ps1 / deploy.ps1 点源加载）
+#
+# 只放"与业务无关"的东西：输出、交互、脱敏、ssh/scp 参数、路径与配置。
+# 这里不出现任何具体动作（构建/上传/升级），那些在 Pm.Actions.ps1。
+#
+# 安全约定（改之前先读）：
+#   1) ssh 一律 BatchMode=yes —— 只允许密钥/ssh-agent，脚本绝不弹密码、也不存密码；
+#   2) 主机指纹 StrictHostKeyChecking=accept-new（首次自动记录，之后变更即拒绝）；
+#   3) IdentityFile 存在时加 IdentitiesOnly=yes —— 避免 agent 里别的 key 被误用；
+#   4) 所有要落盘/打印的远端输出都过 Protect-PmText 脱敏（sk-/password=/token= 等）；
+#   5) 配置文件只存服务器地址与端口，**不存任何密钥**。
+# ============================================================
+Set-StrictMode -Version 3.0
+
+$script:PmRepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+
+function Get-PmRepoRoot { return $script:PmRepoRoot }
+
+function Write-PmTitle([string]$Text) {
+    Write-Host ''
+    Write-Host $Text -ForegroundColor Cyan
+}
+function Write-PmStep([string]$No, [string]$Text) {
+    Write-Host ''
+    Write-Host "[$No] $Text" -ForegroundColor Cyan
+}
+function Write-PmInfo([string]$Text) { Write-Host "     $Text" }
+function Write-PmOk([string]$Text) { Write-Host "[OK] $Text" -ForegroundColor Green }
+function Write-PmWarn([string]$Text) { Write-Host "[WARN] $Text" -ForegroundColor Yellow }
+function Write-PmFail([string]$Text) { Write-Host "[FAIL] $Text" -ForegroundColor Red }
+
+# 脱敏：日志里可能带 sk-xxx / password=xxx / token=xxx，落盘与打印前都过一遍
+function Protect-PmText([string]$Text) {
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    $t = [regex]::Replace($Text, '(?i)(sk-[A-Za-z0-9_\-]{6,})', 'sk-***')
+    $t = [regex]::Replace($t, '(?i)((?:password|passwd|secret|token|api[_-]?key|access[_-]?key)\s*[=:]\s*)(\S+)', '$1***')
+    return $t
+}
+
+function Read-PmChoice([string]$Prompt, [string[]]$Allowed) {
+    while ($true) {
+        $v = Read-Host $Prompt
+        if ($null -eq $v) { return $null }
+        $v = $v.Trim()
+        if ($Allowed -contains $v) { return $v }
+        Write-PmWarn ("无效输入：" + $v + "（可选：" + ($Allowed -join ' / ') + "）")
+    }
+}
+
+function Confirm-Pm([string]$Question) {
+    $ans = Read-Host ($Question + ' (y/N)')
+    if ($null -eq $ans) { return $false }
+    return ($ans.Trim() -match '^(y|Y|yes|YES)$')
+}
+
+function Pause-Pm {
+    $null = Read-Host '按回车返回菜单'
+}
+
+function New-PmTarget {
+    param(
+        [string]$Server,
+        [string]$RemoteRoot = '/home/lhim/pm',
+        [int]$Port = 22,
+        [string]$IdentityFile = '',
+        [string]$Arch = 'aarch64'
+    )
+    if ([string]::IsNullOrWhiteSpace($Server)) {
+        throw '缺少服务器地址（形如 lhim@10.254.208.87）'
+    }
+    return [pscustomobject]@{
+        Server       = $Server
+        RemoteRoot   = $RemoteRoot
+        Port         = $Port
+        IdentityFile = $IdentityFile
+        Arch         = $Arch
+    }
+}
+
+function Get-PmProjectList([string]$Project) {
+    if ($Project -eq 'all') { return @('main', 'ai') }
+    return @($Project)
+}
+
+function New-PmSshArgs([pscustomobject]$Target, [switch]$Tty) {
+    $a = @('-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new',
+        '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=30')
+    if ($Tty) { $a = @('-t') + $a }
+    if ($Target.Port -ne 22) { $a += @('-p', "$($Target.Port)") }
+    if (-not [string]::IsNullOrWhiteSpace($Target.IdentityFile)) {
+        $a += @('-i', $Target.IdentityFile, '-o', 'IdentitiesOnly=yes')
+    }
+    return $a
+}
+
+function New-PmScpArgs([pscustomobject]$Target) {
+    $a = @('-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10')
+    if ($Target.Port -ne 22) { $a += @('-P', "$($Target.Port)") }
+    if (-not [string]::IsNullOrWhiteSpace($Target.IdentityFile)) {
+        $a += @('-i', $Target.IdentityFile, '-o', 'IdentitiesOnly=yes')
+    }
+    return $a
+}
+
+# 远端执行：Capture 时收集输出（脱敏后返回），否则直通控制台（升级/日志这类要实时看的）
+function Invoke-PmSsh {
+    param([pscustomobject]$Target, [string]$Command, [switch]$Capture, [switch]$Tty)
+
+    $all = (New-PmSshArgs $Target -Tty:$Tty) + @($Target.Server, $Command)
+    $ErrorActionPreference = 'Continue'
+    if ($Capture) {
+        $out = @(& ssh @all 2>&1)
+        $lines = @($out | ForEach-Object { Protect-PmText ([string]$_) })
+        return [pscustomobject]@{ Output = $lines; ExitCode = $LASTEXITCODE }
+    }
+    & ssh @all
+    return [pscustomobject]@{ Output = @(); ExitCode = $LASTEXITCODE }
+}
+
+function Invoke-PmScp {
+    param([pscustomobject]$Target, [string]$LocalPath, [switch]$Recurse)
+
+    $a = New-PmScpArgs $Target
+    if ($Recurse) { $a += '-r' }
+    $all = $a + @($LocalPath, ($Target.Server + ':' + $Target.RemoteRoot + '/'))
+    $ErrorActionPreference = 'Continue'
+    & scp @all
+    return [pscustomobject]@{ Output = @(); ExitCode = $LASTEXITCODE }
+}
+
+function Test-PmSsh {
+    param([pscustomobject]$Target)
+    $r = Invoke-PmSsh -Target $Target -Command 'echo PM_SSH_OK' -Capture
+    return [pscustomobject]@{
+        Ok      = ($r.ExitCode -eq 0 -and (($r.Output -join "`n") -match 'PM_SSH_OK'))
+        Detail  = (($r.Output -join ' ') -replace '\s+', ' ')
+    }
+}
+
+function Resolve-PmPackage {
+    param(
+        [string]$Version,
+        [ValidateSet('main', 'ai')][string]$Project,
+        [string]$Arch = 'aarch64'
+    )
+    $root = Get-PmRepoRoot
+    if ($Project -eq 'main') {
+        $dir = Join-Path $root ("dist\pm-release-" + $Version)
+        $tarRel = "main/releases/pm-images-$Arch-$Version.tar.gz"
+    }
+    else {
+        $dir = Join-Path $root ("dist\pm-ai-release-" + $Version)
+        $tarRel = "ai/releases/pm-ai-images-$Arch-$Version.tar.gz"
+    }
+    $tarLocal = Join-Path $dir ($tarRel -replace '/', '\')
+    return [pscustomobject]@{
+        Project  = $Project
+        Dir      = $dir
+        TarRel   = $tarRel
+        TarLocal = $tarLocal
+        Ready    = ((Test-Path -LiteralPath $dir -PathType Container) -and (Test-Path -LiteralPath $tarLocal -PathType Leaf))
+    }
+}
+
+function Save-PmLog {
+    param([string[]]$Lines, [string]$Name)
+    $dir = Join-Path (Get-PmRepoRoot) '.workbuddy'
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $path = Join-Path $dir ('deploy-logs-' + $Name + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log')
+    $safe = @($Lines | ForEach-Object { Protect-PmText ([string]$_) })
+    $safe | Set-Content -LiteralPath $path -Encoding utf8
+    return $path
+}
+
+# ── 记住上次的目标与版本（**不存任何密钥**，只有地址/端口/路径） ──
+function Get-PmConfigPath {
+    $dir = Join-Path (Get-PmRepoRoot) '.workbuddy'
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    return (Join-Path $dir 'deploy-config.json')
+}
+
+function Import-PmConfig {
+    $p = Get-PmConfigPath
+    if (-not (Test-Path -LiteralPath $p)) { return $null }
+    try { return Get-Content -LiteralPath $p -Raw -Encoding utf8 | ConvertFrom-Json }
+    catch { return $null }
+}
+
+function Save-PmConfig([pscustomobject]$Config) {
+    $p = Get-PmConfigPath
+    $Config | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $p -Encoding utf8
+}

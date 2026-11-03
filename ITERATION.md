@@ -14,7 +14,7 @@
 | 附件存储 | 抽象 `AttachmentStorage`：默认本地盘，可切**华为 OBS**（`app.storage.type`）；归属分四类 `PROJECT` / `PROJECT_PHASE` / `CONTRACT` / `PAYMENT` |
 | 需求基线 | `docs/政府信息化项目管理系统-设计方案.md`（设计与实现同步稿，Q1–Q15 处置状态见 §11） |
 | 脚本清单 | `scripts/README.md`（发版打包 / 演示数据 / 开发机数据库工具） |
-| 当前版本 | **v3.7.5**（2026-11-03：`code-1.11` 部署自动化——`.env` 三态合并 + 开发机一键发布；同批 `code-1.9/1.10` 修 H1 跨线程并打通解析流水线上报） |
+| 当前版本 | **v3.7.5**（2026-11-03：`code-1.11/1.12` 部署自动化——`.env` 三态合并 + 一键发布 + 原子入口/菜单/回滚；同批 `code-1.9/1.10` 修 H1 跨线程并打通解析流水线上报） |
 | ai-backend | **`ai-1.2.5`**（2026-11-03）：Java 版 AI 能力服务（Spring Boot 3.3.5 / Java 17，**与主系统同栈**），**独立构建与部署**（默认 8100、独立镜像与发版，不动主系统）；附件解析 + 平台 OCR + 文档库/问答 + **检索链路（Embedding 召回 + Reranker 精排，向量后端可切 `local`/`opensearch`）** + **结构化引用 `citations`**（答案按 `[n]` 标注、可跳附件第 N 页）；接口 `/analyze`、`/documents`、`/upload-tasks`、`/chat`、`/admin/reindex`（全量重建索引，可中断续跑）；**发版链路与主系统对齐**（`make-release.ps1 -Project ai`，见 v3.6.2）；`code-1.6` 起切片改进默认关（`AI_CHUNK_IMPROVED=false`）；见 `ai-backend/README.md`。原 Python 版 `ai-service/` **已删除**（知识资产迁入 `ai-backend/docs/`） |
 | 仓库 | GitHub `ggbonds6/project-manager`（main 分支，全程 git 管理） |
 
@@ -90,6 +90,7 @@
 | code-1.9 | 2026-11-03 | **H1 守卫跨线程缺陷：附件解析全量失败（扫描件 + 文本 PDF）** | 根因：守卫判据是"本线程"的 ThreadLocal，而 OCR / 向量化跑在自建池里；池线程看不到任务线程的 L1 上下文 ⇒ 合法解析被判违规。新增两态 `GateContext`（准入/旁路）+ `wrap` + `withL1Bypass`，三个池提交点接入，重建/抽取/同步入库补准入；`mvn -o test` **298 例 / 0 失败**（+6 跨线程用例）；真网关冒烟 `/health?with_llm=true` → `ok=true`、`/ocr/file` → 文本非空；出包 `pm-ai-backend:v1.2.3` | `0ccb7e6` |
 | code-1.10 | 2026-11-03 | **P1 上报链路打通：run_id 透传 + 开关固化 + 空阶段如实说明** | 主系统提交解析时带 `run-<taskId>` 与 `project_id`；AI 按主系统给的 run_id 上报五阶段/产物/终态（**没给就不上报并 WARN**，不再发注定 400 的请求）；`.env.example` 把 `AI_PIPELINE_ENABLED` 置 true 并写清令牌**双向**语义（主系统侧 fail closed）；流水线详情对"零阶段"给出三个自查点（**不伪造阶段行**）。`ai-backend` **300 例**、主系统 **265 例**全绿；本地桩端到端收到 5 阶段 + 5 产物 + 事件 + 终态，全部挂在 `/runs/run-7/` 下 | `ca10c36` |
 | code-1.11 | 2026-11-03 | **部署自动化：`.env` 三态合并 + 开发机一键发布** | `pm.sh` 新增 `env-merge` 并在 `upgrade` 时自动执行：模板新增键补齐、没改过的默认值跟随、**密钥与自定义值永不覆盖**、拓扑/存储/端口类不跟随、模板已删的键只报不删、改写前备份（留 5 份）；新增 `scripts/deploy.ps1`（scp → 远端 upgrade → status → 拉日志，`-Follow` 持续跟踪）；出包 `v3.7.5` / `v1.2.5` | `390fb2a` |
+| code-1.12 | 2026-11-03 | **部署入口重构：原子动作 + 双端菜单 + 可回滚** | 拆出 `scripts/lib/Pm.Tools.ps1`（ssh/scp 安全参数、脱敏、配置）与 `Pm.Actions.ps1`（构建/上传/升级/日志/回滚）；新增 `pm.ps1` 统一入口（**强制 PowerShell 7**、9 项菜单 + `-Action` 单步、主/AI **两条版本线**分开）；`pm.sh` 新增 `history/rollback/menu`：每次 upgrade 成功后记录**运行态 .env 快照**，回滚 = 切回该版本镜像 + 恢复当时的 .env + 重启 + 健康检查（回滚本身也可回滚）；`deploy.ps1` 退化为薄封装 | `（回填）` |
 
 > 各迭代的完整交付说明见下方「各迭代明细」。
 
@@ -1797,6 +1798,18 @@
 - **验证**：`bash -n scripts/pm.sh` 通过；用 `bash:5` 容器跑离线回归（`main/.env` 含真密钥 + 基线 + 新模板）：密钥/自定义值/未知键/行尾注释全部保留，`AI_AUTO_PARSE` 跟随更新，`IMAGE_TAG`/`APP_STORAGE_TYPE` 作为环境相关键保留，新增两键追加在文件末尾，第二次运行报"无需变更"（幂等），改写前生成 `.env.bak.<时间戳>`；`deploy.ps1` 经 PowerShell Parser 校验无语法错，缺包/连不上 ssh 均给出可照做的提示（不打印原始栈）。
 - **未做（如实）**：没有在真实服务器上跑过 `deploy.ps1` 全流程（需要目标机与免密登录，交由首次使用验证）；`-Follow` 与 `-Project all` 同时使用时只跟 main（已提示）；未做 Windows→Linux 换行/编码的额外处理（`.env` 按行读写，CRLF 会在读取时剥掉）。
 - **提交**：`390fb2a`
+
+### code-1.12 — 部署入口重构：原子动作 + 双端菜单 + 可回滚（2026-11-03）
+
+- **起因**：发布脚本越堆越多（make-release / deploy / pm.sh …），失败后只能从头再来；且主系统（v3.x）与 AI（v1.x）版本线不同，`-Project all` 用一个版本号会找错包。
+- **原子划分**：`scripts/lib/Pm.Tools.ps1`（输出/交互/脱敏/ssh-scp 参数/包解析/配置）与 `Pm.Actions.ps1`（`Invoke-PmBuild/Upload/Deploy`、`Show-PmStatus/Logs`、`Get-PmHistory`、`Invoke-PmRollback`、`Test-PmEnvironment`）。入口脚本只做编排，不再各写一套 ssh 参数。
+- **Windows 统一入口** `scripts/pm.ps1`：**强制 PowerShell 7**（低于 7 直接提示并退出）；菜单 9 项（构建/上传/升级/日志/跟踪/回滚/一键/改目标/自检），也支持 `-Action build|upload|deploy|logs|rollback|all|doctor`；目标/版本/端口/私钥记在 `.workbuddy/deploy-config.json`（**不含密钥**）；主/AI 版本分开（`-Version` / `-AiVersion`）。`deploy.ps1` 改为同一套函数的薄封装。
+- **服务器入口** `pm.sh` 新增：`history`（版本 + 快照 + 包名，最近 20 条）、`rollback`（`--to`/交互选择，镜像不在本机时自动从 `releases/` load）、`menu`（10 项，复用已有子命令）。`upgrade` 成功后写一条历史并把**运行态 .env**（合并后、切 tag 后）存为 `.env.snap.<时间戳>`（权限 600，留 10 份）。
+- **回滚语义**：先备份当前 `.env`（`.bak.pre-rollback.*`）→ 恢复目标版本快照 → 切 tag → `up -d` → 健康检查 → 记 `ROLLBACK`。被回滚掉的版本仍在历史里，**回滚错了可以再滚回来**。
+- **SSH 安全**：`BatchMode=yes`（只允许密钥/agent，不弹密码、不存密码）、`StrictHostKeyChecking=accept-new`、指定私钥时 `IdentitiesOnly=yes`；远端输出与落盘日志统一脱敏（`sk-***`/`password=***`/`token=***`）；配置文件只存地址与路径。
+- **验证**：`bash -n scripts/pm.sh` 通过；`bash:5` 容器回归——`history` 渲染、`rollback --to` 的候选选择/确认/快照恢复/切 tag/回滚前备份全部符合预期（用 stub docker 顶替，健康检查按预期失败）；`help` 与 `menu` 渲染正常。PowerShell 侧四个脚本经 Parser 校验无语法错；`pm.ps1 -Action doctor` 在假主机上正确报"包就绪 main v3.7.5 / ai v1.2.5 + SSH 不可用"并 **exit 1**；缺 `-AiVersion` 时给出可照做的提示；菜单可渲染并按 0 退出。
+- **未做（如实）**：没有在真实服务器上跑过菜单全流程（需目标机与免密登录）；`-Follow` 与 `-Project all` 同用时只跟 main（已提示）；`make-release.ps1` 仍为 Windows PowerShell 5.1 时代写法，本次由 `pwsh` 调用（未改写它，只验证了语法与调用参数）。
+- **提交**：`（回填）`
 
 ## 功能完成度
 

@@ -785,6 +785,238 @@ cmd_env_merge() { # <main|ai> [--dry-run]
   env_merge "$proj" "$flag"
 }
 
+# ============================================================
+# 8.5 部署历史与回滚
+#     每次 upgrade 成功都记一条：版本 + 该版本的**运行态 .env 快照**（合并后，含密钥）+ 镜像包名。
+#     回滚 = 切回该版本镜像 + 原样恢复它当时的 .env + 重启（并再记一条 ROLLBACK）。
+#     为什么快照取"合并后"而不是"升级前"：回滚到 vX 要的是 vX 跑起来时那份配置；
+#     升级前的快照是上一代的配置，可能缺 vX 新增的键。
+# ============================================================
+history_file() { printf '%s/.deploy-history' "$(proj_dir "$1")"; }
+
+record_history() { # <proj> <kind> <version> <env快照路径|""> <镜像包名>
+  local proj="$1" kind="$2" ver="$3" snap="$4" tar="${5:-}" f
+  f="$(history_file "$proj")"
+  printf '%s|%s|%s|%s|%s|%s\n' \
+    "$(date +%s)" "$(date '+%Y-%m-%d %H:%M:%S')" "$kind" "${ver:-unknown}" \
+    "$(basename "${snap:-}")" "$tar" >> "$f"
+  tail -n 20 "$f" > "${f}.tmp" && mv "${f}.tmp" "$f"
+  if ls -1 "$(proj_dir "$proj")"/.env.snap.* >/dev/null 2>&1; then
+    ls -1t "$(proj_dir "$proj")"/.env.snap.* | tail -n +11 | while IFS= read -r old; do rm -f "$old"; done
+  fi
+}
+
+cmd_history() { # <main|ai>
+  local proj="${1:-}" f
+  case "$proj" in
+    main|ai) ;;
+    *) die_usage "history 需要指定工程：main | ai（例：bash pm.sh history main）" ;;
+  esac
+  require_project "$proj" || return 1
+  f="$(history_file "$proj")"
+  if [ ! -f "$f" ] || [ ! -s "$f" ]; then
+    log "（$(proj_label "$proj") 还没有部署历史：执行过一次 upgrade 之后才会记录）"
+    return 0
+  fi
+  log "$(proj_label "$proj") 部署历史（最近 20 条，新→旧）："
+  log "  时间                  类型       版本        环境快照"
+  while IFS='|' read -r _epoch iso kind ver snap _tar; do
+    printf '  %-20s %-9s %-11s %s\n' "$iso" "$kind" "$ver" "${snap:-—}"
+  done < <(tac "$f")
+  log ""
+  log "  回滚： bash pm.sh rollback $proj --to <版本> [--yes]"
+}
+
+cmd_rollback() { # <main|ai> [--to <版本>] [--yes]
+  local proj="${1:-}" to="" assume_yes=0 arg
+  case "$proj" in
+    main|ai) ;;
+    *) die_usage "rollback 需要指定工程：main | ai（例：bash pm.sh rollback main --to v3.7.3）" ;;
+  esac
+  shift || true
+  while [ "$#" -gt 0 ]; do
+    arg="$1"
+    case "$arg" in
+      --to) shift; to="${1:-}"; [ -n "$to" ] || die_usage "--to 需要一个版本号（例：--to v3.7.3）" ;;
+      --to=*) to="${arg#--to=}" ;;
+      --yes|-y) assume_yes=1 ;;
+      *) die_usage "rollback 不认识的参数：$arg" ;;
+    esac
+    shift
+  done
+  require_docker || return 1
+  require_project "$proj" || return 1
+  require_env "$proj" || return 1
+
+  local ef key img f cur_ver
+  ef="$(env_file "$proj")"
+  key="$(proj_tagkey "$proj")"
+  img="$(proj_image "$proj")"
+  f="$(history_file "$proj")"
+  if [ ! -f "$f" ] || [ ! -s "$f" ]; then
+    fail "没有部署历史，无法回滚（$(proj_label "$proj")）"
+    return 1
+  fi
+  cur_ver="$(env_val "$ef" "$key")"
+
+  # 候选：历史里与当前版本不同的版本，按版本去重（同版本只留最新一次）
+  local -a cand_ver=() cand_snap=() cand_iso=()
+  local epoch iso kind ver snap tar v dup i
+  while IFS='|' read -r epoch iso kind ver snap tar; do
+    [ -z "$ver" ] && continue
+    [ "$ver" = "$cur_ver" ] && continue
+    dup=0
+    for v in ${cand_ver[@]+"${cand_ver[@]}"}; do
+      if [ "$v" = "$ver" ]; then dup=1; break; fi
+    done
+    [ "$dup" -eq 1 ] && continue
+    cand_ver+=("$ver"); cand_snap+=("$snap"); cand_iso+=("$iso")
+  done < <(tac "$f")
+
+  if [ "${#cand_ver[@]}" -eq 0 ]; then
+    fail "历史里没有可回滚的其它版本（当前 $cur_ver）"
+    return 1
+  fi
+
+  local idx=-1 pick ans
+  if [ -n "$to" ]; then
+    for i in "${!cand_ver[@]}"; do
+      if [ "${cand_ver[$i]}" = "$to" ]; then idx="$i"; break; fi
+    done
+    if [ "$idx" -lt 0 ]; then
+      fail "历史里找不到版本 $to；可回滚的版本： ${cand_ver[*]}"
+      return 1
+    fi
+  else
+    log "$(proj_label "$proj") 当前版本：${cur_ver:-<未设置>}"
+    log "可回滚的版本（新→旧）："
+    for i in "${!cand_ver[@]}"; do
+      printf '  %d) %-10s 部署于 %s\n' "$((i + 1))" "${cand_ver[$i]}" "${cand_iso[$i]}"
+    done
+    printf '请选择序号（0 = 取消）：'
+    read -r pick || true
+    case "$pick" in ''|0) log "已取消"; return 0 ;; esac
+    case "$pick" in *[!0-9]*) fail "请输入数字序号"; return 1 ;; esac
+    idx=$((pick - 1))
+    if [ "$idx" -lt 0 ] || [ "$idx" -ge "${#cand_ver[@]}" ]; then
+      fail "序号超出范围"
+      return 1
+    fi
+  fi
+
+  local target_ver="${cand_ver[$idx]}" snap_name="${cand_snap[$idx]}" snap_file
+  snap_file="$(proj_dir "$proj")/${snap_name}"
+  log ""
+  warn "回滚 = 镜像切回 ${target_ver} + .env 恢复成那次部署前的快照 + 重启容器"
+  log "      目标版本：${target_ver}（部署于 ${cand_iso[$idx]}）"
+  if [ -n "$snap_name" ] && [ -f "$snap_file" ]; then
+    log "      环境快照：${snap_file}"
+  else
+    warn "      环境快照缺失：只回滚版本、不改 .env（新版本新增的键会保留）"
+  fi
+  if [ "$assume_yes" -ne 1 ]; then
+    printf '  确认回滚？(y/N) '
+    read -r ans || true
+    case "$ans" in y|Y|yes|YES) ;; *) log "已取消"; return 0 ;; esac
+  fi
+
+  # 镜像不在本机时，尝试从 releases/ 找同版本的包
+  if ! docker image inspect "${img}:${target_ver}" >/dev/null 2>&1; then
+    tar="$(ls -1t "$(proj_dir "$proj")"/releases/*"${target_ver}"*.tar.gz 2>/dev/null | head -1 || true)"
+    if [ -n "$tar" ]; then
+      log "本机没有 ${img}:${target_ver}，先从 ${tar} 载入"
+      docker load -i "$tar" || { fail "docker load 失败：$tar"; return 1; }
+    else
+      fail "本机没有 ${img}:${target_ver}，$(proj_dir "$proj")/releases/ 里也没有对应镜像包"
+      log "      请先把该版本的发布包传上来，再执行回滚"
+      return 1
+    fi
+  fi
+
+  # 当前 .env 再留一份：回滚本身也必须可回滚
+  cp -p "$ef" "${ef}.bak.pre-rollback.$(date +%Y%m%d-%H%M%S)"
+  if [ -n "$snap_name" ] && [ -f "$snap_file" ]; then
+    cp -p "$snap_file" "$ef" || { fail "恢复环境快照失败"; return 1; }
+    ok "已恢复 .env 快照：${snap_name}"
+  fi
+  set_env_tag "$ef" "$key" "$target_ver" || return 1
+
+  step "rollback" "启动容器（回滚到 ${target_ver}）"
+  if ! compose "$proj" config --quiet; then
+    fail "compose 配置校验未通过（上一份 .env 在 ${ef}.bak.pre-rollback.*）"
+    return 1
+  fi
+  if ! compose "$proj" up -d; then
+    fail "回滚启动失败；排查： bash pm.sh logs $proj"
+    return 1
+  fi
+  compose "$proj" ps || true
+  if wait_health "$proj"; then
+    ok "$(proj_label "$proj") 已回滚到 ${target_ver}"
+    record_history "$proj" ROLLBACK "$target_ver" "$snap_file" "-"
+    return 0
+  fi
+  fail "回滚后健康检查未通过（回滚前的 .env 已备份为 ${ef}.bak.pre-rollback.*）"
+  return 1
+}
+
+# ============================================================
+# 8.6 交互菜单（服务器上没有构建与上传，只保留"运维动作"）
+# ============================================================
+cmd_menu() {
+  local choice p t
+  while true; do
+    printf '\n=== PM 服务器部署入口 ===\n'
+    printf '部署根：%s\n' "$BASE"
+    printf '  1) 状态              2) 启动              3) 停止\n'
+    printf '  4) 重启              5) 日志（跟踪）      6) 预览 .env 合并\n'
+    printf '  7) 合并 .env         8) 升级（输入包）    9) 回滚\n'
+    printf ' 10) 部署历史          0) 退出\n'
+    printf '请选择：'
+    read -r choice || return 0
+    case "$choice" in
+      1) cmd_status || true ;;
+      2) cmd_start all || true ;;
+      3) cmd_stop all || true ;;
+      4) cmd_restart all || true ;;
+      5)
+        printf '哪个工程？(main/ai) '
+        read -r p || return 0
+        case "$p" in main|ai) cmd_logs "$p" || true ;; *) warn "只能选 main 或 ai" ;; esac
+        ;;
+      6)
+        printf '哪个工程？(main/ai) '
+        read -r p || return 0
+        case "$p" in main|ai) cmd_env_merge "$p" --dry-run || true ;; *) warn "只能选 main 或 ai" ;; esac
+        ;;
+      7)
+        printf '哪个工程？(main/ai) '
+        read -r p || return 0
+        case "$p" in main|ai) cmd_env_merge "$p" || true ;; *) warn "只能选 main 或 ai" ;; esac
+        ;;
+      8)
+        printf '镜像包路径（例：main/releases/pm-images-aarch64-v3.7.5.tar.gz）：'
+        read -r t || return 0
+        printf '工程？(main/ai) '
+        read -r p || return 0
+        case "$p" in main|ai) cmd_upgrade "$p" "$t" || true ;; *) warn "只能选 main 或 ai" ;; esac
+        ;;
+      9)
+        printf '哪个工程？(main/ai) '
+        read -r p || return 0
+        case "$p" in main|ai) cmd_rollback "$p" || true ;; *) warn "只能选 main 或 ai" ;; esac
+        ;;
+      10)
+        printf '哪个工程？(main/ai) '
+        read -r p || return 0
+        case "$p" in main|ai) cmd_history "$p" || true ;; *) warn "只能选 main 或 ai" ;; esac
+        ;;
+      0|q|quit|exit) return 0 ;;
+      *) warn "无效选择：$choice" ;;
+    esac
+  done
+}
+
 cmd_logs() { # <main|ai> [服务名...]
   local proj="${1:-}"
   [ -n "$proj" ] || die_usage "logs 需要指定工程：main | ai（例：bash pm.sh logs ai）"
@@ -804,7 +1036,7 @@ cmd_logs() { # <main|ai> [服务名...]
 # 9. upgrade：load → 解析版本 → 切 .env 的 tag（备份）→ up -d → 健康检查
 # ============================================================
 cmd_upgrade() { # <main|ai> <镜像包>
-  local proj="${1:-}" tarball="${2:-}" ef key img ver old guess
+  local proj="${1:-}" tarball="${2:-}" ef key img ver old guess snap
   [ -n "$proj" ] || die_usage "upgrade 需要两个参数：<main|ai> <镜像包>（例：$(upgrade_eg main)）"
   case "$proj" in
     main|ai) ;;
@@ -904,10 +1136,19 @@ cmd_upgrade() { # <main|ai> <镜像包>
   log ""
   if wait_health "$proj"; then
     old="$(env_raw "$ef" "$key")"
+    # 记录本次部署的**运行态 .env 快照**（合并后、切 tag 后）：回滚到该版本时原样恢复它。
+    # 不用"升级前"的快照：那样恢复到的是上一代的配置（可能缺这个版本新增的键）。
+    snap="$(proj_dir "$proj")/.env.snap.$(date +%Y%m%d-%H%M%S)"
+    if ! cp -p "$ef" "$snap" 2>/dev/null; then
+      warn "无法创建 .env 快照（$snap），本次部署将不记录可回滚的环境快照"
+      snap=""
+    fi
     if [ -z "$ver" ]; then
       ok "$(proj_label "$proj") 升级流程完成（未切版本，仍运行 $key=${old:-<未设置>}）"
+      record_history "$proj" UPGRADE "${old:-unknown}" "$snap" "$(basename "$tarball")"
     else
       ok "$(proj_label "$proj") 已升级到 $ver（$key=${old}，原 .env 备份为 ${ef}.bak）"
+      record_history "$proj" UPGRADE "$ver" "$snap" "$(basename "$tarball")"
     fi
     return 0
   fi
@@ -936,6 +1177,10 @@ usage() {
                               按同目录的 .env.example 合并 .env：新增键补齐、没改过的默认值跟随更新、
                               密钥类与用户改过的值**永不覆盖**；模板删掉的键保留（只报数量）
   upgrade <main|ai> <镜像包>  先 env-merge，再加载镜像并切版本（main 改 IMAGE_TAG，ai 改 AI_IMAGE_TAG）
+  history <main|ai>           部署历史（每次 upgrade 记：版本 + 当时的 .env 快照）
+  rollback <main|ai> [--to <版本>] [--yes]
+                              回滚：切回该版本镜像 + 原样恢复当时的 .env + 重启（不写 --to 则交互选择）
+  menu                        交互菜单（状态/启停/日志/env 合并/升级/回滚/历史）
   help                        显示本说明
   <镜像包>                    等价于 upgrade main <镜像包>（兼容旧习惯；
                               若包名是 pm-ai-images-* 则拒绝，并提示改用 upgrade ai）
@@ -991,6 +1236,9 @@ case "$cmd" in
   status)  cmd_status ;;
   logs)    cmd_logs "$@" ;;
   env-merge) cmd_env_merge "$@" ;;
+  history)  cmd_history "$@" ;;
+  rollback) cmd_rollback "$@" ;;
+  menu)     cmd_menu ;;
   upgrade) cmd_upgrade "$@" ;;
   help|-h|--help) usage ;;
   *)
