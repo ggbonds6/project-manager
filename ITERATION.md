@@ -100,7 +100,7 @@
 | code-1.19 | 2026-11-03 | **工具包内也能构建（上溯三级定位仓库）+ 空服务器自检崩溃修复** | 用户指出 `dist` 与代码目录是固定相对位置，工具包内不该拒绝构建。① `Get-PmRepoRoot` 增第②分支：`<repo>/dist/pm-tools/win` **上溯三级**即仓库根，判据是根下确有 `scripts/make-release.ps1`（工具包被拷到仓库外仍正确返回空，不误判）；② 新增 `Test-PmInsideToolsPack`，`Do-Build` 在工具包内**跳过工具包自刷新**（`-Project tools` 会删 `dist/pm-tools`，而进程正在其中）只出应用包，仓库内行为不变；③ 修 `Get-CurrentTargets` / `Do-Doctor` 未用 `@()` 包 `Split-PmServers`（空数组被展开成 `$null`）导致未配服务器时 `[FAIL] 找不到属性 Count`；④ `Import-PmConfig` 增用户级回落，工具包放进仓库后不会丢早期保存的服务器；⑤ `部署说明.txt` / `scripts/README.md` / 部署手册同步，并补齐模板里两处缺 `-P 522` 的 `scp` | `6d9a25d` |
 | code-1.20 | 2026-11-03 | **空库 dashboard 修复（空 IN () 崖山兜底）+ 用户-项目数据权限（V16）** | 86 现场三问题：① `/api/dashboard` 报"系统繁忙"（HTTP 200）——清空工作空间后项目表为空，`StatsService.dashboard` 我的待办生成 `project_id IN ()`，崖山报 `YAS-04213`；② 新增用户-项目分配（MANAGER/VIEWER 只能在被分配项目+子孙范围内读写）；③ AI 解析排查——链路本身通（当天 14:29 曾成功写入 OS 8 条），"没解析成功"是清库只清了主系统、未重新触发解析所致。明细见下 | `14df4ce` |
 | code-1.21 | 2026-11-03 | **五角色体系：开放厂商/监理（多方协同）+ 领导全量只读** | 政府项目管理系统要开放给厂商开发/管理人员与监理。角色从三档扩为五档（ADMIN/MANAGER/VIEWER/VENDOR/SUPERVISOR，纯枚举扩展零迁移）；权限矩阵：厂商/监理=分配范围内推进阶段+上传交付物/报告+触发解析（不可碰合同/付款/分工/项目信息/删除）；领导 VIEWER 未分配项目时可见全量（只读）；管理员账户管理模块沿用（用户增删改/重置密码/分配角色/分配项目）。明细见下 | `49a6ce6` |
-| code-1.22 | 2026-11-03 | **修子项目建错 / AI 悬浮窗报错 / 解析后 chunks 查不到三连** | 86/87 部署 v3.7.6 后用户现场三问题：① 新建项目「所属总项目」字段时有时无、详情页新建子项目建成普通项目——字段条件渲染 + 详情弹窗漏传候选；② 点 AI 悬浮窗选项目报 `e.warning is not a function`——main.tsx 缺 antd `<App>` 包裹，`App.useApp()` 拿不到 message；③ 附件解析 DONE 但 pm-ai-chunks 查不到——索引 refresh_interval=-1（旧版本建索引遗留），写入永不刷新；任务 docId=null——AI 终态上报缺 doc_id。修复见明细 | 见下方明细 |
+| code-1.22 | 2026-11-03 | **修子项目建错 / AI 悬浮窗报错 / 解析后 chunks 查不到三连** | 86/87 部署 v3.7.6 后用户现场三问题：① 新建项目「所属总项目」字段时有时无、详情页新建子项目建成普通项目——字段条件渲染 + 详情弹窗漏传候选；② 点 AI 悬浮窗选项目报 `e.warning is not a function`——main.tsx 缺 antd `<App>` 包裹，`App.useApp()` 拿不到 message；③ 附件解析 DONE 但 pm-ai-chunks 查不到——索引 refresh_interval=-1（旧版本建索引遗留），写入永不刷新；任务 docId=null——AI 终态上报缺 doc_id。修复见明细 | `0e09e5c` |
 
 > 各迭代的完整交付说明见下方「各迭代明细」。
 
@@ -2036,7 +2036,7 @@
     部署手册 §8 早已建议“双机时 AI 应集中一台，避免两个索引各自演化”，本次现场再次印证。
 - **验证**：`mvn compile`（backend/ai-backend）✅、`tsc --noEmit` ✅；线上索引 refresh 修复后
   count=16、search 正常返回；docId 回填与前端修复以出包部署后为准。
-- **提交**：见下方哈希回填
+- **提交**：`0e09e5c`
 
 
 
