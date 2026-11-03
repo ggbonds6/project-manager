@@ -165,7 +165,10 @@ public class AiTaskService {
             // 边推边算 sha1：不为了拿指纹把 500MB 的文件读两遍，也不整份读进内存
             DigestInputStream in = AiPipelineKeys.sha1Stream(raw);
             Map<String, Object> submitted = ai.submitParse(
-                    att.getFileName(), AiServiceClient.contentTypeOf(att.getFileName()), in);
+                    att.getFileName(), AiServiceClient.contentTypeOf(att.getFileName()), in,
+                    // run_id 必须在这里给：AI 侧的五阶段/产物/终态上报只认 run-<taskId>，
+                    // 自建 id 会被主系统 400 拒收（随后被 best-effort 吞掉 ⇒ 任务流一片空白）。
+                    AiPipelineKeys.runIdOf(task.getId()), task.getProjectId());
             task.setContentHash(AiPipelineKeys.digestHex(in));
             task.setAiTaskId(AiJson.nullableText(submitted, "task_id"));
             task.setStatus(translateStatus(AiJson.text(submitted, "status")));

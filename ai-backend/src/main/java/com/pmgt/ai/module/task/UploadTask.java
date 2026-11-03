@@ -52,6 +52,15 @@ public class UploadTask {
     private String filename = "";
     private long sizeBytes;
     private Integer dpi;
+    /**
+     * 主系统给的流水线运行 id（形如 {@code run-<taskId>}）。
+     *
+     * <p><b>为什么必须由主系统给</b>：主系统的阶段/产物/终态接口只认 {@code run-<taskId>}
+     * （{@code AiPipelineRunLookup}），AI 侧自建的 {@code upload-<uuid>} 会被 400 拒收。
+     * 空值 = 主系统没透传（老版本或不走主系统），此时<b>主动放弃上报</b>并 WARN，
+     * 而不是发一串必然 400 的请求。
+     */
+    private String runId = "";
     private String status = "QUEUED";
     private String stageKey = "receive";
     private String stage = STAGE_LABEL.get("receive");
@@ -110,6 +119,7 @@ public class UploadTask {
     public Map<String, Object> toBrief() {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("task_id", taskId);
+        out.put("run_id", runId);
         out.put("filename", filename);
         out.put("size_bytes", sizeBytes);
         out.put("status", status);

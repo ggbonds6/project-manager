@@ -221,8 +221,22 @@ public class UploadTaskService {
      */
     public UploadTask submit(Path tmpPath, String filename, long sizeBytes, Integer dpi, String projectId,
                              String taskKey) {
+        return submit(tmpPath, filename, sizeBytes, dpi, projectId, taskKey, null);
+    }
+
+    /**
+     * 带主系统 {@code run_id} 的提交（<b>生产路径</b>）。
+     *
+     * <p>为什么 run_id 必须由主系统给：阶段/产物/终态接口只认 {@code run-<taskId>}
+     * （{@code AiPipelineRunLookup}），AI 侧自建 {@code upload-<uuid>} 会被 400 拒收；
+     * 而 400 是 best-effort 吞掉的，结果就是"任务跑完了、任务流一片空白"——静默且难查。
+     * 所以宁可在这里明确跳过上报并 WARN，也不发注定被拒的请求。
+     */
+    public UploadTask submit(Path tmpPath, String filename, long sizeBytes, Integer dpi, String projectId,
+                             String taskKey, String runId) {
         UploadTask task = new UploadTask();
         task.setTaskId(UUID.randomUUID().toString().replace("-", "").substring(0, 16));
+        task.setRunId(runId == null ? "" : runId.strip());
         task.setFilename(filename);
         task.setSizeBytes(sizeBytes);
         task.setDpi(dpi);
@@ -417,9 +431,16 @@ public class UploadTaskService {
 
         // ── 上报上下文：run_id / pipeline_token 全程贯穿；构造时写日志 MDC ──
         String contentSha1 = sha1Of(tmp);
-        RunContext run = reporter == null
+        String runId = task.getRunId() == null ? "" : task.getRunId().strip();
+        if (reporter != null && reporter.enabled() && runId.isBlank()) {
+            // 不静默 400：宁可明确"这次没有阶段数据"，也不要发一串注定被主系统拒收的请求
+            log.warn("任务 {}（{}）未收到主系统 run_id：本次跳过阶段/产物/终态上报，"
+                            + "任务流将只有任务级状态。请确认主系统版本已透传 run_id（POST /upload-tasks 的 run_id 字段）",
+                    taskId, task.getFilename());
+        }
+        RunContext run = reporter == null || !reporter.enabled() || runId.isBlank()
                 ? null
-                : reporter.open(null, null, contentSha1, projectId);
+                : reporter.open(runId, null, contentSha1, projectId);
         if (run != null) {
             runContexts.put(taskId, run);
             if (taskKey != null) {

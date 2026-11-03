@@ -154,6 +154,21 @@ public class AiServiceClient {
      * 明确走 chunked，避免 Spring 为了算长度把流缓冲起来。
      */
     public Map<String, Object> submitParse(String filename, String contentType, InputStream content) {
+        return submitParse(filename, contentType, content, null, null);
+    }
+
+    /**
+     * 提交解析（<b>带流水线标识</b>，生产路径）。
+     *
+     * <p>为什么要带 {@code run_id}：AI 侧的五阶段上报只认主系统的 {@code run-<taskId>}
+     * （{@code AiPipelineRunLookup}）。不传的话 AI 会自建 {@code upload-<uuid>}，
+     * 主系统一律 400 拒收，而 400 又被"上报 best-effort"吞掉 —— 表现就是
+     * "任务跑完了、任务流一片空白"。{@code project_id} 则是 L1 闸门按项目公平调度的维度。
+     *
+     * <p>两者都是可选字段：老版本 AI 服务（不认识这两个参数）照旧只读 {@code file}，不会报错。
+     */
+    public Map<String, Object> submitParse(String filename, String contentType, InputStream content,
+                                           String runId, Long projectId) {
         String safeName = filename == null || filename.isBlank() ? "file" : filename;
         MultipartBodyBuilder builder = new MultipartBodyBuilder();
         builder.part("file", new InputStreamResource(content) {
@@ -167,6 +182,12 @@ public class AiServiceClient {
                 return -1;
             }
         }).contentType(MediaType.parseMediaType(contentType));
+        if (runId != null && !runId.isBlank()) {
+            builder.part("run_id", runId).contentType(MediaType.TEXT_PLAIN);
+        }
+        if (projectId != null) {
+            builder.part("project_id", String.valueOf(projectId)).contentType(MediaType.TEXT_PLAIN);
+        }
         MultiValueMap<String, org.springframework.http.HttpEntity<?>> parts = builder.build();
 
         return dataObject("提交解析任务", () -> statusHandler("提交解析任务", fastClient.post()

@@ -36,10 +36,16 @@ public class UploadTaskController {
     @PostMapping
     public Map<String, Object> create(
             @RequestParam("file") MultipartFile file,
-            @RequestParam(name = "dpi", defaultValue = "0") int dpi) {
+            @RequestParam(name = "dpi", defaultValue = "0") int dpi,
+            @RequestParam(name = "run_id", required = false) String runId,
+            @RequestParam(name = "project_id", required = false) String projectId,
+            @RequestParam(name = "task_key", required = false) String taskKey) {
         Path path = tempUploads.save(file);
+        // run_id / project_id 由主系统透传：前者是阶段上报的唯一合法标识（run-<taskId>），
+        // 后者是 L1 闸门"按项目公平调度"的维度。缺失时仍可解析，只是不上报、按默认桶排队。
         UploadTask task = taskService.submit(
-                path, tempUploads.originalName(file), file.getSize(), dpi > 0 ? dpi : null);
+                path, tempUploads.originalName(file), file.getSize(), dpi > 0 ? dpi : null,
+                projectId, taskKey, runId);
         return ApiResponse.ok(task.toBrief());
     }
 

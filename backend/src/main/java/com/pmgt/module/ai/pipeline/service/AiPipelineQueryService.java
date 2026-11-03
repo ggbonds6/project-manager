@@ -322,6 +322,14 @@ public class AiPipelineQueryService {
                     + "pm.ai.pipeline.stale-running-seconds）。这可能是 AI 侧已中断（进程被杀/回调丢失）。"
                     + "本提示只是主系统的<b>只读投影</b>，数据库里的阶段状态没有被修改；"
                     + "需要人工确认时请同时看 AI 服务侧的任务日志。");
+        } else if (stageVOs.isEmpty()) {
+            // 空阶段条最容易被误读成"任务没跑"。这里给三个可自查的点，**不伪造阶段行**：
+            // 上报本来就是 best-effort，如实说"没上报"比画一条假进度有用。
+            vo.setProjectionNote("该运行没有任何阶段上报，只显示任务级状态。可自查三点："
+                    + "① AI 服务是否已配 AI_PIPELINE_ENABLED=true、AI_PIPELINE_BASE_URL 以及与主系统一致的 "
+                    + "AI_SERVICE_TOKEN（AI 启动日志会打印「流水线阶段上报已启用/未启用」）；"
+                    + "② 提交解析时是否透传 run_id（必须形如 run-<taskId>；AI 自建的 upload-<uuid> 会被拒收）；"
+                    + "③ AI 服务 /health?with_metrics=true 的 queues.pipeline.failed 是否在增长。");
         }
 
         List<AiPipelineArtifact> artifacts = artifactMapper.selectList(new LambdaQueryWrapper<AiPipelineArtifact>()

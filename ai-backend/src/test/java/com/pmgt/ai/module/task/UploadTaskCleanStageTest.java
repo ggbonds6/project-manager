@@ -140,7 +140,7 @@ class UploadTaskCleanStageTest {
                 (method, path, body) -> "{\"code\":0,\"message\":\"ok\",\"data\":{}}")) {
             Env env = env(server, true);
             try {
-                UploadTask task = env.service.submit(upload(), "招标文件.pdf", 4096L, 150, "P1", null);
+                UploadTask task = env.service.submit(upload(), "招标文件.pdf", 4096L, 150, "P1", null, "run-clean");
                 awaitFinished(env.service, task);
                 assertEquals("DONE", task.getStatus(), "任务应成功：" + task.getError());
                 assertNotNull(task.getDocId());
@@ -183,7 +183,7 @@ class UploadTaskCleanStageTest {
                 (method, path, body) -> "{\"code\":0,\"message\":\"ok\",\"data\":{}}")) {
             Env env = env(server, false);
             try {
-                UploadTask task = env.service.submit(upload(), "招标文件.pdf", 4096L, 150, "P1", null);
+                UploadTask task = env.service.submit(upload(), "招标文件.pdf", 4096L, 150, "P1", null, "run-clean");
                 awaitFinished(env.service, task);
                 assertEquals("DONE", task.getStatus(), task.getError());
             } finally {

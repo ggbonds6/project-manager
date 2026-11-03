@@ -131,7 +131,7 @@ class AiTaskServiceTest {
         AttachmentAiTask returned = taskService.autoParse(11L, 9L);
 
         assertEquals(5L, returned.getId(), "应返回既有任务而不是新建");
-        verify(ai, never()).submitParse(any(), anyString(), any());
+        verify(ai, never()).submitParse(any(), anyString(), any(), any(), any());
         verify(taskMapper, never()).insert(any(AttachmentAiTask.class));
     }
 
@@ -145,7 +145,7 @@ class AiTaskServiceTest {
         submitted.put("task_id", "ai-task-9");
         submitted.put("status", "PARSING");
         submitted.put("percent", 12.5);
-        when(ai.submitParse(any(), anyString(), any())).thenReturn(submitted);
+        when(ai.submitParse(any(), anyString(), any(), any(), any())).thenReturn(submitted);
 
         AttachmentAiTask task = taskService.autoParse(11L, 9L);
 
@@ -165,7 +165,7 @@ class AiTaskServiceTest {
         submitted.put("task_id", "ai-task-1");
         submitted.put("status", "QUEUED");
         submitted.put("percent", 0.0);
-        when(ai.submitParse(eq("中标通知书.pdf"), anyString(), any())).thenReturn(submitted);
+        when(ai.submitParse(eq("中标通知书.pdf"), anyString(), any(), any(), any())).thenReturn(submitted);
 
         AttachmentAiTask task = taskService.parse(11L);
 
@@ -193,7 +193,7 @@ class AiTaskServiceTest {
         submitted.put("percent", 5.0);
         // 真实的 submitParse 会把 InputStream 读完（multipart 发出去）——桩也必须读，
         // 否则摘要算的是"空内容"，content_hash 就成了一条永远对不上的假指纹
-        when(ai.submitParse(any(), anyString(), any())).thenAnswer(inv -> {
+        when(ai.submitParse(any(), anyString(), any(), any(), any())).thenAnswer(inv -> {
             java.io.InputStream in = inv.getArgument(2);
             in.readAllBytes();
             return submitted;
@@ -202,6 +202,11 @@ class AiTaskServiceTest {
         when(taskMapper.update(isNull(), any())).thenReturn(1);
 
         AttachmentAiTask task = taskService.parse(11L);
+
+        // ① 主系统必须把 run_id（run-<taskId>）与 project_id 透传给 AI：
+        //    AI 侧靠它上报五阶段；不给的话 AI 会自建 upload-<uuid>，被主系统 400 拒收 ⇒ 任务流空白。
+        verify(ai).submitParse(eq("中标通知书.pdf"), anyString(), any(),
+                eq(AiPipelineKeys.runIdOf(100L)), eq(1L));
 
         // ① V15 的流水线列：内容指纹 + 版本串（幂等键 task_key 的两半）+ 分类 + 优先级
         assertEquals(AiPipelineKeys.sha1Hex("pdf".getBytes()), task.getContentHash(),
@@ -276,7 +281,7 @@ class AiTaskServiceTest {
         when(scopeResolver.projectIdOf(any())).thenReturn(1L);
         when(taskMapper.selectList(any())).thenReturn(List.of());
         when(storage.open(anyString())).thenReturn(new ByteArrayInputStream("pdf".getBytes()));
-        when(ai.submitParse(any(), anyString(), any())).thenReturn(Map.of("task_id", "ai-1", "status", "QUEUED"));
+        when(ai.submitParse(any(), anyString(), any(), any(), any())).thenReturn(Map.of("task_id", "ai-1", "status", "QUEUED"));
 
         AttachmentAiTask task = taskService.autoParse(11L, 9L);
 
@@ -290,7 +295,7 @@ class AiTaskServiceTest {
         when(scopeResolver.projectIdOf(any())).thenReturn(1L);
         when(taskMapper.selectList(any())).thenReturn(List.of());
         when(storage.open(anyString())).thenReturn(new ByteArrayInputStream(new byte[0]));
-        when(ai.submitParse(any(), anyString(), any()))
+        when(ai.submitParse(any(), anyString(), any(), any(), any()))
                 .thenThrow(new AiUnavailableException("连接失败（http://127.0.0.1:8100）：Connection refused"));
 
         assertThrows(AiUnavailableException.class, () -> taskService.parse(11L));
@@ -319,7 +324,7 @@ class AiTaskServiceTest {
 
         assertEquals(400, e.getCode());
         assertTrue(e.getMessage().contains("已有解析任务在进行中"), e.getMessage());
-        verify(ai, never()).submitParse(any(), anyString(), any());
+        verify(ai, never()).submitParse(any(), anyString(), any(), any(), any());
     }
 
     @Test
@@ -333,7 +338,7 @@ class AiTaskServiceTest {
         BizException e = assertThrows(BizException.class, () -> disabled.parse(11L));
 
         assertEquals(503, e.getCode());
-        verify(ai, never()).submitParse(any(), anyString(), any());
+        verify(ai, never()).submitParse(any(), anyString(), any(), any(), any());
     }
 
     @Test

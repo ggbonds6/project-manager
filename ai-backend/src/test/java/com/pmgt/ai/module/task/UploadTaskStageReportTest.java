@@ -128,7 +128,7 @@ class UploadTaskStageReportTest {
                 (method, path, body) -> "{\"code\":0,\"message\":\"ok\",\"data\":{}}")) {
             Env env = env(server, g -> { });
             try {
-                UploadTask task = env.service.submit(upload(2), "合同.pdf", 2048L, 150, "PROJECT_7", null);
+                UploadTask task = env.service.submit(upload(2), "合同.pdf", 2048L, 150, "PROJECT_7", null, "run-1");
                 awaitFinished(env.service, task);
                 assertEquals("DONE", task.getStatus(), "任务应成功：" + task.getError());
                 assertNotNull(task.getDocId());
@@ -183,6 +183,44 @@ class UploadTaskStageReportTest {
     }
 
     @Test
+    @DisplayName("run_id 由主系统透传：所有上报都落在 /runs/run-42/ 下（不再自建 upload-<uuid>）")
+    void reportsUnderRunIdFromSubmit() throws Exception {
+        try (StubHttpServer server = new StubHttpServer(
+                (method, path, body) -> "{\"code\":0,\"message\":\"ok\",\"data\":{}}")) {
+            Env env = env(server, g -> { });
+            try {
+                UploadTask task = env.service.submit(upload(1), "a.pdf", 1024L, 120, "55", null, "run-42");
+                awaitFinished(env.service, task);
+                assertEquals("DONE", task.getStatus(), "任务应成功：" + task.getError());
+                assertEquals("run-42", task.getRunId(), "run_id 必须原样保留在任务详情里");
+            } finally {
+                env.executor.shutdown();
+            }
+            List<String> paths = server.requests().stream().map(r -> r.split(" ")[1]).toList();
+            assertFalse(paths.isEmpty(), "配了上报就必须真的发过请求");
+            assertTrue(paths.stream().allMatch(p -> p.contains("/runs/run-42/")),
+                    "所有上报都必须挂在主系统给的 run_id 下（否则会被 400 拒收）：" + paths);
+        }
+    }
+
+    @Test
+    @DisplayName("没有 run_id 时一条都不发：不发注定 400 的请求，解析照常 DONE")
+    void skipsReportingWhenRunIdMissing() throws Exception {
+        try (StubHttpServer server = new StubHttpServer(
+                (method, path, body) -> "{\"code\":0,\"message\":\"ok\",\"data\":{}}")) {
+            Env env = env(server, g -> { });
+            try {
+                UploadTask task = env.service.submit(upload(1), "b.pdf", 1024L, 120, "55", null);
+                awaitFinished(env.service, task);
+                assertEquals("DONE", task.getStatus(), "任务应成功：" + task.getError());
+            } finally {
+                env.executor.shutdown();
+            }
+            assertEquals(0, server.calls(), "没有 run_id 时不应发出任何上报（避免一串被拒的 400）");
+        }
+    }
+
+    @Test
     @DisplayName("阶段上报全失败也不影响解析结果（best-effort）：任务照样 DONE，ai.pipeline.report_failed > 0")
     void reportingFailureDoesNotBreakParsing() throws Exception {
         try (StubHttpServer server = new StubHttpServer(
@@ -190,7 +228,7 @@ class UploadTaskStageReportTest {
             server.setStatus(500);
             Env env = env(server, g -> { });
             try {
-                UploadTask task = env.service.submit(upload(1), "合同.pdf", 1024L, 150, null, null);
+                UploadTask task = env.service.submit(upload(1), "合同.pdf", 1024L, 150, null, null, "run-fail");
                 awaitFinished(env.service, task);
                 assertEquals("DONE", task.getStatus(), "上报失败绝不能把解析判成失败：" + task.getError());
                 assertNotNull(task.getDocId());
@@ -252,7 +290,7 @@ class UploadTaskStageReportTest {
                 g.getBatchParse().setQueue(2);
             });
             try {
-                UploadTask task = env.service.submit(upload(2), "合同.pdf", 1024L, 150, null, null);
+                UploadTask task = env.service.submit(upload(2), "合同.pdf", 1024L, 150, null, null, "run-2");
                 // 等它进入终态（本桩解析很快），取消必须在"未结束"时才有意义
                 long deadline = System.currentTimeMillis() + 5000;
                 while (System.currentTimeMillis() < deadline && !env.service.holdsPermit(task.getTaskId())
