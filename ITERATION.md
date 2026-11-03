@@ -98,7 +98,7 @@
 | code-1.17 | 2026-11-03 | **多台服务器 + SSH 522 端口 + `pm.sh` 执行权限自愈** | 起因：`10.254.208.86` 的 SSH 是 **522**（连默认 22 → `Connection refused`）、服务端 `./pm.sh` 报 `Permission denied`（`-rw-rw-rw-` 缺 `x` 位）、且 `dist/pm-tools/win/lib` 两个 lib 未随仓库刷新。① 服务端 `pm.sh` 升 **1.1.0**：`version` 打印路径/权限/执行位自检、`help`/`menu` 给出 `chmod 755` 修法（一条命令自证"是不是旧版"）；② `New-PmTarget` 支持每台 `user@host:端口` 覆盖全局，`Split-PmServers` 多台逗号分隔，`pm.ps1` 改 `Get-CurrentTargets` 让上传/升级/日志/状态/doctor/一键**逐台串行**（回滚先选目标，不一次动两台），`deploy.ps1` 同步；三个入口默认端口改 **522**；③ `Invoke-PmUpload` 上传后自动 `chmod 755 $RemoteRoot/pm.sh`，doctor 增执行位检查；④ SSH hints / 四步提示改 cmd 版 `%USERPROFILE%` + `-p 522`，明确"`scp -P 522`、两台装同一把公钥、不用重新生成密钥"；⑤ `部署说明.txt`、部署手册 §0/§2.4/§4.2/§6、`scripts/README.md` 同步；重新 `-Project tools` 打包并逐文件哈希核对 | `33e70e8` |
 | code-1.18 | 2026-11-03 | **发布菜单：版本自动检测 + 工具包内"构建"友好降级** | 起因：在 `dist/pm-tools/win` 点菜单 1 直接 FAIL"工具包不含源码"、菜单头部 `main/ai=（未设置）` 要手填版本。① 新增 `ConvertTo-PmVersionKey`（语义比较，`v3.7.10 > v3.7.9`）/ `Get-PmVersionList` / `Get-LatestPmVersion`：扫 `dist/pm-release-*` 与 `pm-ai-release-*` 取最新；② `pm.ps1` 默认 `VersionAuto/AiVersionAuto=true`，启动即自动填最新（头部显示"自动/手动"），菜单 8 输入具体版本锁定、输入 `auto` 恢复；`Get-VersionMap` 与 `deploy.ps1` 同样兜底自动取，找不到才提示"先出包"；③ 工具包内菜单 1 改为说明"需回仓库执行"并给命令（不再抛红字），菜单项文案同步标注；④ 顺手修 `-Action rollback` 仍调用已改名 `Get-CurrentTarget` 的残留 bug；⑤ 重打 `pm-tools` 与 `v3.7.5`/`v1.2.5` 应用包（`SKIP_BUILD=1` 复用镜像，不重建） | `61e5a91` |
 | code-1.19 | 2026-11-03 | **工具包内也能构建（上溯三级定位仓库）+ 空服务器自检崩溃修复** | 用户指出 `dist` 与代码目录是固定相对位置，工具包内不该拒绝构建。① `Get-PmRepoRoot` 增第②分支：`<repo>/dist/pm-tools/win` **上溯三级**即仓库根，判据是根下确有 `scripts/make-release.ps1`（工具包被拷到仓库外仍正确返回空，不误判）；② 新增 `Test-PmInsideToolsPack`，`Do-Build` 在工具包内**跳过工具包自刷新**（`-Project tools` 会删 `dist/pm-tools`，而进程正在其中）只出应用包，仓库内行为不变；③ 修 `Get-CurrentTargets` / `Do-Doctor` 未用 `@()` 包 `Split-PmServers`（空数组被展开成 `$null`）导致未配服务器时 `[FAIL] 找不到属性 Count`；④ `Import-PmConfig` 增用户级回落，工具包放进仓库后不会丢早期保存的服务器；⑤ `部署说明.txt` / `scripts/README.md` / 部署手册同步，并补齐模板里两处缺 `-P 522` 的 `scp` | `6d9a25d` |
-| code-1.20 | 2026-11-03 | **空库 dashboard 修复（空 IN () 崖山兜底）+ 用户-项目数据权限（V16）** | 86 现场三问题：① `/api/dashboard` 报"系统繁忙"（HTTP 200）——清空工作空间后项目表为空，`StatsService.dashboard` 我的待办生成 `project_id IN ()`，崖山报 `YAS-04213`；② 新增用户-项目分配（MANAGER/VIEWER 只能在被分配项目+子孙范围内读写）；③ AI 解析排查——链路本身通（当天 14:29 曾成功写入 OS 8 条），"没解析成功"是清库只清了主系统、未重新触发解析所致。明细见下 | 见下方明细 |
+| code-1.20 | 2026-11-03 | **空库 dashboard 修复（空 IN () 崖山兜底）+ 用户-项目数据权限（V16）** | 86 现场三问题：① `/api/dashboard` 报"系统繁忙"（HTTP 200）——清空工作空间后项目表为空，`StatsService.dashboard` 我的待办生成 `project_id IN ()`，崖山报 `YAS-04213`；② 新增用户-项目分配（MANAGER/VIEWER 只能在被分配项目+子孙范围内读写）；③ AI 解析排查——链路本身通（当天 14:29 曾成功写入 OS 8 条），"没解析成功"是清库只清了主系统、未重新触发解析所致。明细见下 | `14df4ce` |
 
 > 各迭代的完整交付说明见下方「各迭代明细」。
 
@@ -1973,7 +1973,7 @@
     AI 终态后又有 FAILED 上报被主系统状态机正确拒绝（未污染数据）。AI 侧为何补报 FAILED 待复现后再查（观察项，未修）。
 - **验证**：后端 `mvn compile` 通过；前端 `tsc --noEmit` 通过；运行时表现以重新出包部署后为准
   （dashboard 空库应返回正常空数据；重新上传附件后 `pm-ai-chunks` 应出现新记录）。
-- **提交**：见下方哈希回填
+- **提交**：`14df4ce`
 
 ## 功能完成度
 
