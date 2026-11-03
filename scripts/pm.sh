@@ -57,7 +57,7 @@ readonly BASE MAIN_DIR AI_DIR
 
 # 部署工具自身的版本（与应用版本解耦：pm.sh 独立成包，只在脚本改动时重传）
 # 1.1.0：新增 version 自检（执行位/路径/权限），并让 usage/menu 明确给出 chmod 755 的修法
-readonly PM_TOOL_VERSION="1.2.0"
+readonly PM_TOOL_VERSION="1.3.0"
 
 # 执行位自检：Windows 打包 / scp 常把 x 位丢掉，表现为 `./pm.sh: Permission denied`。
 # `bash pm.sh ...` 不受影响，但用户敲 ./pm.sh 会失败，所以把"怎么修"直接印在 version/menu/help 里。
@@ -979,36 +979,60 @@ cmd_rollback() { # <main|ai> [--to <版本>] [--yes]
 # ============================================================
 # 8.6 交互菜单（服务器上没有构建与上传，只保留"运维动作"）
 # ============================================================
-# ── 镜像包自动发现与选择（v1.2.0）─────────────────────────────────
-# 部署根是固定布局（main/ai 的 releases/），没必要让用户手敲包路径：
-# 扫描两边的 *.tar.gz 按时间新→旧列出，回车选最新；手动输入与 CLI 传参两条口子都保留。
+# ── 镜像包自动发现与选择（v1.2.1）─────────────────────────────────
+# 部署根是固定布局（main/ai 的 releases/），没必要让用户手敲包路径。
+# ★ 服务隔离（2026-11-03 用户纠正）：v1.2.0 把两工程的包混在一个列表里按时间排序，
+#   "最新上传的包"不等于"要升级的服务"——只部署了 ai 时回车会误升级 ai。
+#   现改为：先选工程（展示当前 .env 版本 vs 最新可用包），再在该工程**自己的**包列表里选。
 
 list_releases() { # <main|ai> → 该工程 releases/ 下的镜像包（按修改时间新→旧）
   ls -1t "$(proj_dir "$1")"/releases/*.tar.gz 2>/dev/null || true
 }
 
-# 交互选择镜像包 → 结果写入 PICKED（路径）与 PICKED_PROJ（main|ai）。
-# 返回非 0 = 用户取消/无包/输入非法。工程归属由包名自动判定，不再询问。
-pick_tarball() {
-  PICKED=""; PICKED_PROJ=""
-  local all f base proj size mt i=0 pick label
-  all="$(ls -1t "$(proj_dir main)"/releases/*.tar.gz "$(proj_dir ai)"/releases/*.tar.gz 2>/dev/null)"
+latest_release_ver() { # <main|ai> → 该工程最新包的版本（无包返回空）
+  local f
+  f="$(list_releases "$1" | head -n 1)"
+  [ -n "$f" ] && parse_version "$1" "$f"
+  return 0
+}
+
+# 交互选择镜像包（<main|ai>）→ 结果写入 PICKED（路径）与 PICKED_PROJ（=传入的工程）。
+# 只列该工程自己的包；m) 手动输入时若包名归属与工程不符直接拒绝（宁可让用户改命令）。
+pick_tarball() { # <main|ai>
+  PICKED=""; PICKED_PROJ="$1"
+  local proj="$1" all f base size mt i=0 pick
+  all="$(list_releases "$proj")"
   if [ -z "$all" ]; then
-    warn "两个工程的 releases/ 里都没有镜像包（*.tar.gz）"
-    log "      镜像包应放在：$(proj_dir main)/releases/（主系统）与 $(proj_dir ai)/releases/（AI）"
-    log "      也可以用 m 手动输入任意路径。"
-    return 1
+    # 无包不直接退出：提示期望路径后仍允许 m 手动输入（说得到就要做得到）
+    warn "$(proj_label "$proj") 的 releases/ 里没有镜像包（*.tar.gz）"
+    log "      镜像包应放在：$(proj_dir "$proj")/releases/"
+    printf 'm = 手动输入路径；其它任意键 = 取消。请选择：'
+    read -r pick || return 1
+    case "$pick" in
+      m|M)
+        printf '镜像包路径（例：%s）：' "$(upgrade_eg "$proj")"
+        read -r f || return 1
+        if [ -z "$f" ]; then return 1; fi
+        if [ ! -f "$f" ]; then fail "找不到文件：$f"; return 1; fi
+        guess="$(tarball_project "$f")"
+        if [ "$guess" != "$proj" ]; then
+          fail "镜像包与工程不匹配：$(basename "$f") 看起来是 $(proj_label "$guess") 的包"
+          return 1
+        fi
+        PICKED="$f"
+        return 0
+        ;;
+      *) return 1 ;;
+    esac
   fi
-  printf '可用的镜像包（新 → 旧）：\n'
+  printf '%s 可用的镜像包（新 → 旧）：\n' "$(proj_label "$proj")"
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     i=$((i + 1))
     base="$(basename "$f")"
-    proj="$(tarball_project "$f")"
-    label=$(case "$proj" in main) printf '[主系统]' ;; ai) printf '[AI] ' ;; *) printf '[??]  ' ;; esac)
     size="$(du -h "$f" 2>/dev/null | awk '{print $1}')"
     mt="$(stat -c '%y' "$f" 2>/dev/null | cut -c1-16)"
-    printf '  %2d) %s %-44s %7s  %s\n' "$i" "$label" "$base" "$size" "$mt"
+    printf '  %2d) %-46s %7s  %s\n' "$i" "$base" "$size" "$mt"
   done <<EOF_LIST
 $all
 EOF_LIST
@@ -1018,7 +1042,7 @@ EOF_LIST
     ''|1) f="$(printf '%s\n' "$all" | head -n 1)" ;;
     0) return 1 ;;
     m|M)
-      printf '镜像包路径（工程由包名自动判定，例：%s）：' "$(upgrade_eg main)"
+      printf '镜像包路径（例：%s）：' "$(upgrade_eg "$proj")"
       read -r f || return 1
       [ -n "$f" ] || return 1
       ;;
@@ -1035,9 +1059,11 @@ EOF_LIST
     fail "找不到文件：$f"
     return 1
   fi
-  PICKED_PROJ="$(tarball_project "$f")"
-  if [ -z "$PICKED_PROJ" ]; then
-    fail "包名无法识别工程归属（应为 pm-images-*.tar.gz 或 pm-ai-images-*.tar.gz）：$(basename "$f")"
+  # 手动输入的包也要通过归属校验（cmd_upgrade 里还有一道，这里提前拦截给更直接的提示）
+  local guess
+  guess="$(tarball_project "$f")"
+  if [ "$guess" != "$proj" ]; then
+    fail "镜像包与工程不匹配：$(basename "$f") 看起来是 $(proj_label "$guess") 的包"
     return 1
   fi
   PICKED="$f"
@@ -1045,7 +1071,7 @@ EOF_LIST
 }
 
 cmd_menu() {
-  local choice p t
+  local choice p t up p2
   while true; do
     printf '\n=== PM 服务器部署入口（pm.sh %s）===\n' "$PM_TOOL_VERSION"
     printf '部署根：%s\n' "$BASE"
@@ -1060,9 +1086,21 @@ cmd_menu() {
     read -r choice || return 0
     case "$choice" in
       1) cmd_status || true ;;
-      2) cmd_start all || true ;;
-      3) cmd_stop all || true ;;
-      4) cmd_restart all || true ;;
+      2)
+        printf '启动哪个工程？(回车=all，1=主系统，2=AI) '
+        read -r p || return 0
+        case "$p" in ""|a|all) cmd_start all ;; 1|main) cmd_start main ;; 2|ai) cmd_start ai ;; *) warn "无效选择：$p" ;; esac
+        ;;
+      3)
+        printf '停止哪个工程？(回车=all，1=主系统，2=AI) '
+        read -r p || return 0
+        case "$p" in ""|a|all) cmd_stop all ;; 1|main) cmd_stop main ;; 2|ai) cmd_stop ai ;; *) warn "无效选择：$p" ;; esac
+        ;;
+      4)
+        printf '重启哪个工程？(回车=all，1=主系统，2=AI) '
+        read -r p || return 0
+        case "$p" in ""|a|all) cmd_restart all ;; 1|main) cmd_restart main ;; 2|ai) cmd_restart ai ;; *) warn "无效选择：$p" ;; esac
+        ;;
       5)
         printf '哪个工程？(main/ai) '
         read -r p || return 0
@@ -1079,14 +1117,55 @@ cmd_menu() {
         case "$p" in main|ai) cmd_env_merge "$p" || true ;; *) warn "只能选 main 或 ai" ;; esac
         ;;
       8)
-        # v1.2.0：自动扫描 releases/ 列出可选镜像包，回车选最新；工程由包名判定；
-        # 保留 m) 手动输入路径（包放别处/重命名过的场景）。
-        if pick_tarball; then
-          printf '即将升级 %s ← %s\n' "$(proj_label "$PICKED_PROJ")" "$(basename "$PICKED")"
-          printf '确认升级？(y/回车 = 继续，其它 = 取消) '
-          read -r p || return 0
-          case "$p" in ""|y|Y|yes|YES) cmd_upgrade "$PICKED_PROJ" "$PICKED" || true ;; *) warn "已取消" ;; esac
-        fi
+        # v1.2.1：先选工程（展示当前 .env 版本 vs 最新可用包，回车 = 全部按最新升级），
+        # 单工程模式再在该工程**自己的**包列表里选（回车 = 该工程最新）——服务之间严格隔离。
+        printf '\n升级哪个工程？\n'
+        printf '  1) %-16s 当前 %s ｜ 最新包 %s\n' "$(proj_label main)" \
+          "$(env_val "$(env_file main)" "$(proj_tagkey main)" '(未设置)')" "$(latest_release_ver main)"
+        printf '  2) %-16s 当前 %s ｜ 最新包 %s\n' "$(proj_label ai)" \
+          "$(env_val "$(env_file ai)" "$(proj_tagkey ai)" '(未设置)')" "$(latest_release_ver ai)"
+        printf '  3) %-16s 两个工程都升到各自最新（main → ai 串行）\n' '全部'
+        printf '回车 = 全部按最新升级；0 = 取消。请选择：'
+        read -r up || return 0
+        case "$up" in
+          0) return 0 ;;
+          ""|3|a|all)
+            # 全部升级：各取最新包，main → ai 串行；某个工程没包就跳过并说明
+            local t1 t2
+            t1="$(list_releases main | head -n 1)"
+            t2="$(list_releases ai | head -n 1)"
+            if [ -z "$t1" ] && [ -z "$t2" ]; then
+              warn "两个工程的 releases/ 里都没有镜像包，没什么可升级的"
+              return 0
+            fi
+            printf '将按最新版本依次升级：\n'
+            [ -n "$t1" ] && printf '  · 主系统(main) ← %s\n' "$(basename "$t1")"
+            [ -n "$t2" ] && printf '  · AI(ai)       ← %s\n' "$(basename "$t2")"
+            printf '确认升级？(y/回车 = 继续，其它 = 取消) '
+            read -r p || return 0
+            case "$p" in
+              ""|y|Y|yes|YES)
+                if [ -n "$t1" ]; then cmd_upgrade main "$t1" || true; fi
+                if [ -n "$t2" ]; then cmd_upgrade ai "$t2" || true; fi
+                summary main ai || true
+                ;;
+              *) warn "已取消" ;;
+            esac
+            ;;
+          1) p2=main ;;
+          2) p2=ai ;;
+          *) p2=""; warn "只能选 1（主系统）、2（AI）或 3/回车（全部）" ;;
+        esac
+        case "$p2" in
+          main|ai)
+            if pick_tarball "$p2"; then
+              printf '即将升级 %s ← %s\n' "$(proj_label "$PICKED_PROJ")" "$(basename "$PICKED")"
+              printf '确认升级？(y/回车 = 继续，其它 = 取消) '
+              read -r p || return 0
+              case "$p" in ""|y|Y|yes|YES) cmd_upgrade "$PICKED_PROJ" "$PICKED" || true ;; *) warn "已取消" ;; esac
+            fi
+            ;;
+        esac
         ;;
       9)
         printf '哪个工程？(main/ai) '

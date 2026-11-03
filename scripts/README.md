@@ -283,7 +283,7 @@ AI 分支的前置条件与主系统不同：`dev-reload.ps1 -Project ai` 要求
   `Permission denied` —— **这不是旧版**。修一次：`chmod 755 ./pm.sh`；或始终用 `bash pm.sh <子命令>`
   （不依赖执行位，功能完全一样）。发布工具（`pm.ps1` 菜单 2 / `deploy.ps1`）上传后已自动执行
   `chmod 755 $RemoteRoot/pm.sh`。`bash pm.sh version` 会打印工具版本、路径与权限，用来确认"是不是旧版"
-  （当前工具版本 **1.2.0**；v1.2.0 起菜单 8 升级为自动扫描 releases/ 列表选包——回车选最新、序号自选、保留 m 手动输入，CLI upgrade 不变）。非 22 端口的 SSH 见 §1 速查与部署手册 §4.2（`ssh -p 522` / `scp -P 522`）。
+  （当前工具版本 **1.3.0**；v1.3.0 起菜单 8 先选工程（回车=全部按最新串行升级），单工程模式自动扫描该工程 releases/ 列表选包（回车=该工程最新），保留 m 手动输入，CLI upgrade 不变；启停/重启也加工程选择（回车=all））。非 22 端口的 SSH 见 §1 速查与部署手册 §4.2（`ssh -p 522` / `scp -P 522`）。
 - **退出码**：`0` 成功 ｜ `1` 环境缺文件 / 镜像包不存在 / 健康检查失败 ｜ `2` 子命令或参数用法错误（与 `make-release.ps1` 的约定一致）。
   `status` 是纯查看命令，退出码恒为 `0`，结论在输出里。
 - **版本解析**：main 认 `pm-images-<arch>-<版本>.tar.gz`，ai 认 `pm-ai-images-<arch>-<版本>.tar.gz`；
