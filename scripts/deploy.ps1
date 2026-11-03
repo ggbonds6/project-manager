@@ -8,6 +8,9 @@
 #   .\scripts\deploy.ps1 v3.7.5 -Server ... -SkipUpload        # 只跑远端升级与日志（包已在服务器上）
 #   .\scripts\deploy.ps1 v3.7.5 -Server ... -Tail 500         # 只打印最近 500 行日志（默认 200）
 #
+# ⚠️ 主系统与 AI 服务**不在同一台机器**时，不要用 -Project all（它只有一个 -Server）：
+#    分两次执行 -Project main 与 -Project ai，各自的 -Server 指向对应服务器。
+#
 # 前置条件：
 #   1) 已出包（.\scripts\make-release.ps1 <版本> [-Project ai]），本脚本只负责"送上去 + 跑起来"
 #   2) 开发机能免密 ssh 到服务器（Windows 自带 OpenSSH；建议配好 ~/.ssh/config 或 ssh-copy-id）
