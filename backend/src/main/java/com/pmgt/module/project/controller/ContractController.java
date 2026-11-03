@@ -12,6 +12,7 @@ import com.pmgt.module.project.entity.Project;
 import com.pmgt.module.project.mapper.ContractMapper;
 import com.pmgt.module.project.mapper.ProjectMapper;
 import com.pmgt.module.project.service.ContractLinkService;
+import com.pmgt.module.project.service.ProjectScopeService;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -43,19 +44,23 @@ public class ContractController {
     private final ProjectMapper projectMapper;
     private final ContractLinkService contractLinkService;
     private final OperationLogService operationLogService;
+    private final ProjectScopeService projectScopeService;
 
     public ContractController(ContractMapper contractMapper, ProjectMapper projectMapper,
                               ContractLinkService contractLinkService,
-                              OperationLogService operationLogService) {
+                              OperationLogService operationLogService,
+                              ProjectScopeService projectScopeService) {
         this.contractMapper = contractMapper;
         this.projectMapper = projectMapper;
         this.contractLinkService = contractLinkService;
         this.operationLogService = operationLogService;
+        this.projectScopeService = projectScopeService;
     }
 
     /** 某项目可见的合同（自身登记的多份 + 父级总项目共享的） */
     @GetMapping("/projects/{projectId}/contracts")
     public R<List<Contract>> listByProject(@PathVariable Long projectId) {
+        projectScopeService.assertCanRead(projectId);
         Project cur = projectMapper.selectById(projectId);
         if (cur == null) {
             throw new BizException(404, "项目不存在");
@@ -78,6 +83,10 @@ public class ContractController {
         Contract c = contractMapper.selectById(id);
         if (c == null) {
             throw new BizException(404, "合同不存在");
+        }
+        // 项目级数据权限：合同必须覆盖至少一个可见项目才可读
+        if (!projectScopeService.anyVisible(contractLinkService.projectIdsOfContract(id))) {
+            throw new BizException(403, "无权访问该合同（未分配到所属项目）");
         }
         return R.ok(c);
     }

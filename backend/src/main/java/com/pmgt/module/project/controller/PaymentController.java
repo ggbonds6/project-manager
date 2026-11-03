@@ -13,6 +13,7 @@ import com.pmgt.module.project.entity.Project;
 import com.pmgt.module.project.mapper.PaymentMapper;
 import com.pmgt.module.project.mapper.ProjectMapper;
 import com.pmgt.module.project.service.ContractLinkService;
+import com.pmgt.module.project.service.ProjectScopeService;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -37,14 +38,17 @@ public class PaymentController {
     private final ProjectMapper projectMapper;
     private final ContractLinkService contractLinkService;
     private final OperationLogService operationLogService;
+    private final ProjectScopeService projectScopeService;
 
     public PaymentController(PaymentMapper paymentMapper, ProjectMapper projectMapper,
                              ContractLinkService contractLinkService,
-                             OperationLogService operationLogService) {
+                             OperationLogService operationLogService,
+                             ProjectScopeService projectScopeService) {
         this.paymentMapper = paymentMapper;
         this.projectMapper = projectMapper;
         this.contractLinkService = contractLinkService;
         this.operationLogService = operationLogService;
+        this.projectScopeService = projectScopeService;
     }
 
     /**
@@ -54,6 +58,7 @@ public class PaymentController {
      */
     @GetMapping("/projects/{projectId}/payments")
     public R<List<PaymentVO>> listByProject(@PathVariable Long projectId) {
+        projectScopeService.assertCanRead(projectId);
         Project pj = projectMapper.selectById(projectId);
         if (pj == null) {
             throw new BizException(404, "项目不存在");

@@ -12,6 +12,8 @@ public class MybatisPlusConfig {
     @Bean
     public MybatisPlusInterceptor mybatisPlusInterceptor() {
         MybatisPlusInterceptor interceptor = new MybatisPlusInterceptor();
+        // 空集合 IN 兜底（崖山适配）：IN () → IN (NULL)，修 /api/dashboard 空库 500（YAS-04213）
+        interceptor.addInnerInterceptor(new EmptyInFixInterceptor());
         PaginationInnerInterceptor page = new PaginationInnerInterceptor(DbType.ORACLE);
         page.setMaxLimit(200L);
         interceptor.addInnerInterceptor(page);

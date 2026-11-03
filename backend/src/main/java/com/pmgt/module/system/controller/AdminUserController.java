@@ -8,12 +8,17 @@ import com.pmgt.common.security.AuthContext;
 import com.pmgt.common.security.RequireRole;
 import com.pmgt.common.security.Role;
 import com.pmgt.module.log.service.OperationLogService;
+import com.pmgt.module.project.entity.Project;
+import com.pmgt.module.project.mapper.ProjectMapper;
 import com.pmgt.module.system.dto.AdminUserVO;
 import com.pmgt.module.system.dto.UserCreateRequest;
 import com.pmgt.module.system.dto.UserPasswordRequest;
+import com.pmgt.module.system.dto.UserProjectAssignRequest;
 import com.pmgt.module.system.dto.UserUpdateRequest;
 import com.pmgt.module.system.entity.SysUser;
+import com.pmgt.module.system.entity.UserProject;
 import com.pmgt.module.system.mapper.SysUserMapper;
+import com.pmgt.module.system.mapper.UserProjectMapper;
 import jakarta.validation.Valid;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.util.StringUtils;
@@ -27,6 +32,15 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Collectors;
+
 @RequireRole({Role.ADMIN})
 @RestController
 @RequestMapping("/api/admin/users")
@@ -35,13 +49,19 @@ public class AdminUserController {
     private final SysUserMapper userMapper;
     private final PasswordEncoder passwordEncoder;
     private final OperationLogService operationLogService;
+    private final UserProjectMapper userProjectMapper;
+    private final ProjectMapper projectMapper;
 
     public AdminUserController(SysUserMapper userMapper,
                                PasswordEncoder passwordEncoder,
-                               OperationLogService operationLogService) {
+                               OperationLogService operationLogService,
+                               UserProjectMapper userProjectMapper,
+                               ProjectMapper projectMapper) {
         this.userMapper = userMapper;
         this.passwordEncoder = passwordEncoder;
         this.operationLogService = operationLogService;
+        this.userProjectMapper = userProjectMapper;
+        this.projectMapper = projectMapper;
     }
 
     @GetMapping
@@ -141,5 +161,75 @@ public class AdminUserController {
         userMapper.deleteById(id);
         operationLogService.log("USER", id, "USER_DELETE", "删除用户 " + exist.getAccount());
         return R.ok();
+    }
+
+    // ==================== 项目数据权限分配（V16 user_project） ====================
+
+    /** 查询用户被分配的项目 id 集合（前端「分配项目」弹窗回显用）。 */
+    @GetMapping("/{id}/projects")
+    public R<List<Long>> projects(@PathVariable Long id) {
+        requireUser(id);
+        return R.ok(userProjectMapper.selectList(new LambdaQueryWrapper<UserProject>()
+                        .eq(UserProject::getUserId, id))
+                .stream().map(UserProject::getProjectId).sorted().toList());
+    }
+
+    /**
+     * 「分配项目」弹窗的项目树数据（全量、含子项目；轻量只取三个字段）。
+     * 路径与 /{id}/projects 不冲突：Spring 精确字面量优先于路径变量。
+     */
+    @GetMapping("/project-options")
+    public R<List<Map<String, Object>>> projectOptions() {
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (Project p : projectMapper.selectList(new LambdaQueryWrapper<Project>()
+                .select(Project::getId, Project::getName, Project::getParentId, Project::getType)
+                .orderByAsc(Project::getId))) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("id", p.getId());
+            row.put("name", p.getName());
+            row.put("parentId", p.getParentId());
+            row.put("type", p.getType());
+            rows.add(row);
+        }
+        return R.ok(rows);
+    }
+
+    /**
+     * 全量覆盖式保存用户的项目分配（传空数组 = 清空，该用户将看不到任何项目）。
+     * 只接受真实存在的项目 id；去重后写入。
+     */
+    @PutMapping("/{id}/projects")
+    public R<Void> assignProjects(@PathVariable Long id, @Valid @RequestBody UserProjectAssignRequest req) {
+        requireUser(id);
+        List<Long> ids = req.getProjectIds() == null ? List.of()
+                : req.getProjectIds().stream().filter(Objects::nonNull).distinct().toList();
+        if (!ids.isEmpty()) {
+            // 校验项目存在性：注意 in() 空集合会生成 IN ()，上面已经用 isEmpty 短路
+            Set<Long> existing = projectMapper.selectList(new LambdaQueryWrapper<Project>()
+                            .select(Project::getId).in(Project::getId, ids))
+                    .stream().map(Project::getId).collect(Collectors.toSet());
+            Set<Long> unknown = ids.stream().filter(i -> !existing.contains(i)).collect(Collectors.toCollection(LinkedHashSet::new));
+            if (!unknown.isEmpty()) {
+                throw new BizException(400, "项目不存在: " + unknown);
+            }
+        }
+        userProjectMapper.deleteByUserId(id);
+        for (Long projectId : ids) {
+            UserProject up = new UserProject();
+            up.setUserId(id);
+            up.setProjectId(projectId);
+            userProjectMapper.insert(up);
+        }
+        operationLogService.log("USER", id, "USER_PROJECT",
+                "分配项目权限：" + ids.size() + " 个（user=" + id + "）");
+        return R.ok();
+    }
+
+    private SysUser requireUser(Long id) {
+        SysUser u = userMapper.selectById(id);
+        if (u == null) {
+            throw new BizException(404, "用户不存在");
+        }
+        return u;
     }
 }

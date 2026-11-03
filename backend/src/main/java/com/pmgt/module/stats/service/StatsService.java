@@ -42,17 +42,20 @@ public class StatsService {
     private final PaymentMapper paymentMapper;
     private final ContractMapper contractMapper;
     private final ContractLinkService contractLinkService;
+    private final com.pmgt.module.project.service.ProjectScopeService projectScopeService;
 
     public StatsService(ProjectMapper projectMapper,
                         ProjectPhaseMapper phaseMapper,
                         PaymentMapper paymentMapper,
                         ContractMapper contractMapper,
-                        ContractLinkService contractLinkService) {
+                        ContractLinkService contractLinkService,
+                        com.pmgt.module.project.service.ProjectScopeService projectScopeService) {
         this.projectMapper = projectMapper;
         this.phaseMapper = phaseMapper;
         this.paymentMapper = paymentMapper;
         this.contractMapper = contractMapper;
         this.contractLinkService = contractLinkService;
+        this.projectScopeService = projectScopeService;
     }
 
     // ==================== 概览卡 ====================
@@ -184,8 +187,10 @@ public class StatsService {
         Set<Long> leafIds = leaves.stream().map(Project::getId).collect(Collectors.toSet());
         Map<Long, String> nameOf = projects.stream().collect(Collectors.toMap(Project::getId, Project::getName, (a, b) -> a));
 
-        // 我的待办（进行中且指派给我，仅核算单元）
-        List<Map<String, Object>> myTodos = phaseMapper.selectList(new LambdaQueryWrapper<ProjectPhase>()
+        // 我的待办（进行中且指派给我，仅核算单元）；无可见核算单元时直接短路（空库/未分配），
+        // 不再发查询——否则 MyBatis-Plus 生成 `project_id IN ()`，崖山报 YAS-04213（2026-11-03 现场）
+        List<Map<String, Object>> myTodos = leafIds.isEmpty() ? List.of()
+                : phaseMapper.selectList(new LambdaQueryWrapper<ProjectPhase>()
                         .eq(ProjectPhase::getManagerUserId, userId)
                         .in(ProjectPhase::getProjectId, leafIds)
                         .eq(ProjectPhase::getStatus, "IN_PROGRESS")
@@ -290,6 +295,14 @@ public class StatsService {
                 }
                 qw.in(Project::getId, q.getProjectIds());
             }
+        }
+        // 项目级数据权限（V16）：非 ADMIN 只统计被分配项目（含子孙）范围。
+        Set<Long> scopeIds = projectScopeService.visibleProjectIds();
+        if (scopeIds != null) {
+            if (scopeIds.isEmpty()) {
+                return List.of();
+            }
+            qw.in(Project::getId, scopeIds);
         }
         return projectMapper.selectList(qw.orderByAsc(Project::getId));
     }

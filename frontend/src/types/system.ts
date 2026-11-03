@@ -10,6 +10,14 @@ export interface AdminUser {
   createTime?: string | null;
 }
 
+/** 「分配项目」弹窗的项目树节点（轻量：仅 id/name/parentId/type） */
+export interface ProjectOption {
+  id: number;
+  name: string;
+  parentId?: number | null;
+  type?: string;
+}
+
 export interface DeptRow {
   id: number;
   parentId: number;

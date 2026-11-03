@@ -72,6 +72,7 @@ public class ProjectService {
     private final OperationLogService operationLogService;
     private final ProjectMetricsService metrics;
     private final ObjectMapper objectMapper;
+    private final ProjectScopeService projectScopeService;
 
     public ProjectService(ProjectMapper projectMapper,
                           ProjectOverviewMapper overviewMapper,
@@ -85,7 +86,8 @@ public class ProjectService {
                           SysUserMapper userMapper,
                           OperationLogService operationLogService,
                           ProjectMetricsService metrics,
-                          ObjectMapper objectMapper) {
+                          ObjectMapper objectMapper,
+                          ProjectScopeService projectScopeService) {
         this.projectMapper = projectMapper;
         this.overviewMapper = overviewMapper;
         this.phaseMapper = phaseMapper;
@@ -99,6 +101,7 @@ public class ProjectService {
         this.operationLogService = operationLogService;
         this.metrics = metrics;
         this.objectMapper = objectMapper;
+        this.projectScopeService = projectScopeService;
     }
 
     // ==================== 查询 ====================
@@ -150,6 +153,12 @@ public class ProjectService {
         } else {
             // 列表默认只展示顶层项目（子项目经父项目展开查看）
             qw.isNull(Project::getParentId);
+        }
+        // 项目级数据权限（V16）：非 ADMIN 只能看到被分配项目（含子孙）范围内的数据。
+        // scopeIdsForWrapper() 空分配返回 [-1L] 哨兵而不是空集合，不会生成 IN ()。
+        List<Long> scopeIds = projectScopeService.scopeIdsForWrapper();
+        if (scopeIds != null) {
+            qw.in(Project::getId, scopeIds);
         }
 
         Page<Project> p = projectMapper.selectPage(new Page<>(page, size), qw);
@@ -208,6 +217,7 @@ public class ProjectService {
     }
 
     public ProjectDetailVO detail(Long id) {
+        projectScopeService.assertCanRead(id);
         Project pj = projectMapper.selectById(id);
         if (pj == null) {
             throw new BizException(404, "项目不存在");

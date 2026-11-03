@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   Button,
@@ -6,22 +6,33 @@ import {
   Empty,
   Input,
   InputNumber,
+  Modal,
   Popconfirm,
   Select,
   Space,
+  Spin,
   Table,
   Tabs,
   Tag,
+  Tree,
   message,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { DeleteOutlined, EditOutlined, KeyOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
+import type { DataNode } from 'antd/es/tree';
+import {
+  ApartmentOutlined,
+  DeleteOutlined,
+  EditOutlined,
+  KeyOutlined,
+  PlusOutlined,
+  ReloadOutlined,
+} from '@ant-design/icons';
 import { systemApi } from '@/api/system';
 import { useFormModal } from '@/components/useFormModal';
 import FlowTemplateDesigner from '@/components/FlowTemplateDesigner';
 import { useAuth } from '@/store/auth';
 import { fmtDateTime } from '@/utils/format';
-import { AdminUser, BIZ_TYPES, DictRow, DictTypeInfo, LogRow } from '@/types/system';
+import { AdminUser, BIZ_TYPES, DictRow, DictTypeInfo, LogRow, ProjectOption } from '@/types/system';
 import { PageResult } from '@/types';
 
 const ROLE_OPTIONS = [
@@ -146,6 +157,8 @@ function UsersTab() {
     );
   };
 
+  const [assignTarget, setAssignTarget] = useState<AdminUser | null>(null);
+
   const columns: ColumnsType<AdminUser> = [
     { title: '账号', dataIndex: 'account', width: 150 },
     { title: '姓名', dataIndex: 'name', width: 140 },
@@ -178,6 +191,11 @@ function UsersTab() {
           <Button size="small" type="link" icon={<KeyOutlined />} onClick={() => resetPwd(row)}>
             重置密码
           </Button>
+          {row.role !== 'ADMIN' && (
+            <Button size="small" type="link" icon={<ApartmentOutlined />} onClick={() => setAssignTarget(row)}>
+              分配项目
+            </Button>
+          )}
           <Popconfirm
             title={`删除用户 ${row.account}？`}
             onConfirm={async () => {
@@ -228,7 +246,113 @@ function UsersTab() {
         }}
       />
       {el}
+      <AssignProjectsModal
+        user={assignTarget}
+        onClose={() => setAssignTarget(null)}
+        onSaved={() => {
+          setAssignTarget(null);
+          load();
+        }}
+      />
     </Card>
+  );
+}
+
+/* ==================== 分配项目（用户数据权限） ==================== */
+
+/** 把平铺项目列表（含 parentId）构建成 Tree 数据源；孤儿（父被删）按顶层处理 */
+function buildProjectTree(list: ProjectOption[]): DataNode[] {
+  const nodes = new Map<number, DataNode>();
+  for (const p of list) {
+    nodes.set(p.id, { key: p.id, title: `${p.name}（${p.type === 'HW' ? '硬件' : '软件'}）` });
+  }
+  const roots: DataNode[] = [];
+  for (const p of list) {
+    const node = nodes.get(p.id)!;
+    if (p.parentId != null && nodes.has(p.parentId)) {
+      const parent = nodes.get(p.parentId)! as DataNode & { children?: DataNode[] };
+      parent.children = parent.children || [];
+      parent.children.push(node);
+    } else {
+      roots.push(node);
+    }
+  }
+  return roots;
+}
+
+function AssignProjectsModal({
+  user,
+  onClose,
+  onSaved,
+}: {
+  user: AdminUser | null;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [options, setOptions] = useState<ProjectOption[]>([]);
+  const [checked, setChecked] = useState<number[]>([]);
+
+  useEffect(() => {
+    if (!user) return;
+    setLoading(true);
+    Promise.all([systemApi.projectOptions(), systemApi.userProjects(user.id)])
+      .then(([opts, ids]) => {
+        setOptions(opts);
+        setChecked(ids);
+      })
+      .finally(() => setLoading(false));
+  }, [user]);
+
+  const treeData = useMemo(() => buildProjectTree(options), [options]);
+
+  const save = async () => {
+    if (!user) return;
+    setSaving(true);
+    try {
+      await systemApi.assignUserProjects(user.id, checked);
+      message.success(checked.length ? `已分配 ${checked.length} 个项目` : '已清空分配');
+      onSaved();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Modal
+      title={`分配项目：${user?.name || ''}（${user?.account || ''}）`}
+      open={!!user}
+      onCancel={onClose}
+      onOk={save}
+      okText="保存"
+      confirmLoading={saving}
+      width={520}
+      destroyOnClose
+    >
+      <Alert
+        style={{ marginBottom: 12 }}
+        type="info"
+        showIcon
+        message="勾选父项目时子项目一并可见；不勾任何项目 = 该用户登录后看不到任何项目。管理员无需分配（全量可见）。"
+      />
+      {loading ? (
+        <div style={{ textAlign: 'center', padding: 24 }}>
+          <Spin />
+        </div>
+      ) : options.length === 0 ? (
+        <Empty description="还没有项目，请先创建项目" />
+      ) : (
+        <Tree
+          checkable
+          defaultExpandAll
+          selectable={false}
+          treeData={treeData}
+          checkedKeys={checked}
+          onCheck={(keys) => setChecked(keys as number[])}
+        />
+      )}
+    </Modal>
   );
 }
 

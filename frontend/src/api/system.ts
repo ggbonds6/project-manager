@@ -6,6 +6,7 @@ import {
   LogRow,
   PhaseTemplateRow,
   PhaseTplRow,
+  ProjectOption,
 } from '@/types/system';
 import { PageResult } from '@/types';
 
@@ -25,6 +26,18 @@ export const systemApi = {
   },
   deleteUser(id: number): Promise<void> {
     return api.del<void>(`/admin/users/${id}`);
+  },
+  /** 用户被分配的项目 id 集合（分配弹窗回显） */
+  userProjects(id: number): Promise<number[]> {
+    return api.get<number[]>(`/admin/users/${id}/projects`);
+  },
+  /** 全量覆盖式保存用户的项目分配（空数组 = 清空） */
+  assignUserProjects(id: number, projectIds: number[]): Promise<void> {
+    return api.put<void>(`/admin/users/${id}/projects`, { projectIds });
+  },
+  /** 「分配项目」弹窗的项目树数据（全量、轻量三字段） */
+  projectOptions(): Promise<ProjectOption[]> {
+    return api.get<ProjectOption[]>('/admin/users/project-options');
   },
 
   // ---------- 字典 ----------
