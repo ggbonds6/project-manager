@@ -57,7 +57,7 @@ readonly BASE MAIN_DIR AI_DIR
 
 # 部署工具自身的版本（与应用版本解耦：pm.sh 独立成包，只在脚本改动时重传）
 # 1.1.0：新增 version 自检（执行位/路径/权限），并让 usage/menu 明确给出 chmod 755 的修法
-readonly PM_TOOL_VERSION="1.1.0"
+readonly PM_TOOL_VERSION="1.2.0"
 
 # 执行位自检：Windows 打包 / scp 常把 x 位丢掉，表现为 `./pm.sh: Permission denied`。
 # `bash pm.sh ...` 不受影响，但用户敲 ./pm.sh 会失败，所以把"怎么修"直接印在 version/menu/help 里。
@@ -979,6 +979,71 @@ cmd_rollback() { # <main|ai> [--to <版本>] [--yes]
 # ============================================================
 # 8.6 交互菜单（服务器上没有构建与上传，只保留"运维动作"）
 # ============================================================
+# ── 镜像包自动发现与选择（v1.2.0）─────────────────────────────────
+# 部署根是固定布局（main/ai 的 releases/），没必要让用户手敲包路径：
+# 扫描两边的 *.tar.gz 按时间新→旧列出，回车选最新；手动输入与 CLI 传参两条口子都保留。
+
+list_releases() { # <main|ai> → 该工程 releases/ 下的镜像包（按修改时间新→旧）
+  ls -1t "$(proj_dir "$1")"/releases/*.tar.gz 2>/dev/null || true
+}
+
+# 交互选择镜像包 → 结果写入 PICKED（路径）与 PICKED_PROJ（main|ai）。
+# 返回非 0 = 用户取消/无包/输入非法。工程归属由包名自动判定，不再询问。
+pick_tarball() {
+  PICKED=""; PICKED_PROJ=""
+  local all f base proj size mt i=0 pick label
+  all="$(ls -1t "$(proj_dir main)"/releases/*.tar.gz "$(proj_dir ai)"/releases/*.tar.gz 2>/dev/null)"
+  if [ -z "$all" ]; then
+    warn "两个工程的 releases/ 里都没有镜像包（*.tar.gz）"
+    log "      镜像包应放在：$(proj_dir main)/releases/（主系统）与 $(proj_dir ai)/releases/（AI）"
+    log "      也可以用 m 手动输入任意路径。"
+    return 1
+  fi
+  printf '可用的镜像包（新 → 旧）：\n'
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    i=$((i + 1))
+    base="$(basename "$f")"
+    proj="$(tarball_project "$f")"
+    label=$(case "$proj" in main) printf '[主系统]' ;; ai) printf '[AI] ' ;; *) printf '[??]  ' ;; esac)
+    size="$(du -h "$f" 2>/dev/null | awk '{print $1}')"
+    mt="$(stat -c '%y' "$f" 2>/dev/null | cut -c1-16)"
+    printf '  %2d) %s %-44s %7s  %s\n' "$i" "$label" "$base" "$size" "$mt"
+  done <<EOF_LIST
+$all
+EOF_LIST
+  printf '直接回车 = 最新（第 1 个）；m = 手动输入路径；0 = 取消。请选择：'
+  read -r pick || return 1
+  case "$pick" in
+    ''|1) f="$(printf '%s\n' "$all" | head -n 1)" ;;
+    0) return 1 ;;
+    m|M)
+      printf '镜像包路径（工程由包名自动判定，例：%s）：' "$(upgrade_eg main)"
+      read -r f || return 1
+      [ -n "$f" ] || return 1
+      ;;
+    *[!0-9]*)
+      fail "请输入数字序号（或 m 手动输入路径）"
+      return 1
+      ;;
+    *)
+      f="$(printf '%s\n' "$all" | sed -n "${pick}p")"
+      if [ -z "$f" ]; then fail "序号超出范围：$pick"; return 1; fi
+      ;;
+  esac
+  if [ ! -f "$f" ]; then
+    fail "找不到文件：$f"
+    return 1
+  fi
+  PICKED_PROJ="$(tarball_project "$f")"
+  if [ -z "$PICKED_PROJ" ]; then
+    fail "包名无法识别工程归属（应为 pm-images-*.tar.gz 或 pm-ai-images-*.tar.gz）：$(basename "$f")"
+    return 1
+  fi
+  PICKED="$f"
+  return 0
+}
+
 cmd_menu() {
   local choice p t
   while true; do
@@ -989,7 +1054,7 @@ cmd_menu() {
     fi
     printf '  1) 状态              2) 启动              3) 停止\n'
     printf '  4) 重启              5) 日志（跟踪）      6) 预览 .env 合并\n'
-    printf '  7) 合并 .env         8) 升级（输入包）    9) 回滚\n'
+    printf '  7) 合并 .env         8) 升级（自动选包）  9) 回滚\n'
     printf ' 10) 部署历史          0) 退出\n'
     printf '请选择：'
     read -r choice || return 0
@@ -1014,11 +1079,14 @@ cmd_menu() {
         case "$p" in main|ai) cmd_env_merge "$p" || true ;; *) warn "只能选 main 或 ai" ;; esac
         ;;
       8)
-        printf '镜像包路径（例：main/releases/pm-images-aarch64-v3.7.5.tar.gz）：'
-        read -r t || return 0
-        printf '工程？(main/ai) '
-        read -r p || return 0
-        case "$p" in main|ai) cmd_upgrade "$p" "$t" || true ;; *) warn "只能选 main 或 ai" ;; esac
+        # v1.2.0：自动扫描 releases/ 列出可选镜像包，回车选最新；工程由包名判定；
+        # 保留 m) 手动输入路径（包放别处/重命名过的场景）。
+        if pick_tarball; then
+          printf '即将升级 %s ← %s\n' "$(proj_label "$PICKED_PROJ")" "$(basename "$PICKED")"
+          printf '确认升级？(y/回车 = 继续，其它 = 取消) '
+          read -r p || return 0
+          case "$p" in ""|y|Y|yes|YES) cmd_upgrade "$PICKED_PROJ" "$PICKED" || true ;; *) warn "已取消" ;; esac
+        fi
         ;;
       9)
         printf '哪个工程？(main/ai) '
