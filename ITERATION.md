@@ -14,7 +14,7 @@
 | 附件存储 | 抽象 `AttachmentStorage`：默认本地盘，可切**华为 OBS**（`app.storage.type`）；归属分四类 `PROJECT` / `PROJECT_PHASE` / `CONTRACT` / `PAYMENT` |
 | 需求基线 | `docs/政府信息化项目管理系统-设计方案.md`（设计与实现同步稿，Q1–Q15 处置状态见 §11） |
 | 脚本清单 | `scripts/README.md`（发版打包 / 演示数据 / 开发机数据库工具） |
-| 当前版本 | **v3.7.5**（2026-11-03：`code-1.11~1.19` 部署自动化——`.env` 三态合并、原子入口/菜单/回滚、工具包与应用包解耦、多台服务器 / SSH 522 端口 / `pm.sh` 执行权限自愈、版本自动检测、**工具包内可直接构建**；同批 `code-1.9/1.10` 修 H1 跨线程并打通解析流水线上报） |
+| 当前版本 | **v3.7.6**（2026-11-03：`code-1.19~1.21` 部署工具链 + 崖山空 `IN ()` 兜底 + 用户-项目数据权限 V16 + 五角色体系开放厂商/监理；`code-1.11~1.18` 部署自动化；同批 `code-1.9/1.10` 修 H1 跨线程并打通解析流水线上报） |
 | ai-backend | **`ai-1.2.5`**（2026-11-03）：Java 版 AI 能力服务（Spring Boot 3.3.5 / Java 17，**与主系统同栈**），**独立构建与部署**（默认 8100、独立镜像与发版，不动主系统）；附件解析 + 平台 OCR + 文档库/问答 + **检索链路（Embedding 召回 + Reranker 精排，向量后端可切 `local`/`opensearch`）** + **结构化引用 `citations`**（答案按 `[n]` 标注、可跳附件第 N 页）；接口 `/analyze`、`/documents`、`/upload-tasks`、`/chat`、`/admin/reindex`（全量重建索引，可中断续跑）；**发版链路与主系统对齐**（`make-release.ps1 -Project ai`，见 v3.6.2）；`code-1.6` 起切片改进默认关（`AI_CHUNK_IMPROVED=false`）；见 `ai-backend/README.md`。原 Python 版 `ai-service/` **已删除**（知识资产迁入 `ai-backend/docs/`） |
 | 仓库 | GitHub `ggbonds6/project-manager`（main 分支，全程 git 管理） |
 
