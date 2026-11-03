@@ -24,7 +24,7 @@ param(
     [ValidateSet('main', 'ai', 'all')][string]$Project = 'all',
     [string]$Server = '',
     [string]$RemoteRoot = '/home/lhim/pm',
-    [int]$Port = 22,
+    [int]$Port = 522,   # 内网 SSH 默认 522（菜单 8 可改；每台还可用 user@host:端口 单独覆盖）
     [string]$IdentityFile = '',
     [string]$Arch = 'aarch64',
     [string]$DistDir = '',
@@ -106,12 +106,16 @@ function Save-CurrentConfig {
         })
 }
 
-function Get-CurrentTarget {
-    if ([string]::IsNullOrWhiteSpace($script:Cfg.Server)) {
-        throw '还没有设置目标服务器（菜单 8 或参数 -Server）'
+# 目标可以是一台，也可以是多台（菜单 8 / -Server 用逗号分隔；每台可带 :端口 覆盖全局 -Port）
+function Get-CurrentTargets {
+    $servers = Split-PmServers $script:Cfg.Server
+    if ($servers.Count -eq 0) {
+        throw '还没有设置目标服务器（菜单 8 或参数 -Server；多台用逗号分隔）'
     }
-    return (New-PmTarget -Server $script:Cfg.Server -RemoteRoot $script:Cfg.RemoteRoot `
-            -Port $script:Cfg.Port -IdentityFile $script:Cfg.IdentityFile -Arch $script:Cfg.Arch)
+    return @($servers | ForEach-Object {
+        New-PmTarget -Server $_ -RemoteRoot $script:Cfg.RemoteRoot `
+            -Port $script:Cfg.Port -IdentityFile $script:Cfg.IdentityFile -Arch $script:Cfg.Arch
+    })
 }
 
 # 主系统与 AI 是两条独立版本线（v3.x / v1.x），不能共用一个版本参数
@@ -142,36 +146,67 @@ function Do-Build {
 }
 
 function Do-Upload {
-    Invoke-PmUpload -Target (Get-CurrentTarget) -Versions (Get-VersionMap) -Project $script:Cfg.Project
+    $map = Get-VersionMap
+    foreach ($t in (Get-CurrentTargets)) { Invoke-PmUpload -Target $t -Versions $map -Project $script:Cfg.Project }
 }
 
 function Do-Deploy {
-    Invoke-PmDeploy -Target (Get-CurrentTarget) -Versions (Get-VersionMap) -Project $script:Cfg.Project
+    $map = Get-VersionMap
+    foreach ($t in (Get-CurrentTargets)) { Invoke-PmDeploy -Target $t -Versions $map -Project $script:Cfg.Project }
 }
 
 function Do-Logs([switch]$FollowNow) {
-    Show-PmLogs -Target (Get-CurrentTarget) -Project $script:Cfg.Project -Tail $Tail -Follow:$FollowNow
+    foreach ($t in (Get-CurrentTargets)) {
+        Write-PmTitle ('日志：' + $t.Server + ':' + $t.Port)
+        Show-PmLogs -Target $t -Project $script:Cfg.Project -Tail $Tail -Follow:$FollowNow
+    }
 }
 
 function Do-Status {
-    $null = Show-PmStatus -Target (Get-CurrentTarget)
+    foreach ($t in (Get-CurrentTargets)) {
+        Write-PmTitle ('状态：' + $t.Server + ':' + $t.Port)
+        $null = Show-PmStatus -Target $t
+    }
 }
 
 function Do-Doctor {
-    # 没配服务器也要能跑：先做本机检查，再给出配 SSH 的四步（不抛异常）
-    $target = $null
-    if (-not [string]::IsNullOrWhiteSpace($script:Cfg.Server)) {
-        $target = New-PmTarget -Server $script:Cfg.Server -RemoteRoot $script:Cfg.RemoteRoot `
-            -Port $script:Cfg.Port -IdentityFile $script:Cfg.IdentityFile -Arch $script:Cfg.Arch
-    }
+    # 没配服务器也要能跑：只做本机检查，再给出配 SSH 的四步（不抛异常）
+    $servers = Split-PmServers $script:Cfg.Server
     $map = @{}
     if (-not [string]::IsNullOrWhiteSpace($script:Cfg.Version)) { $map['main'] = $script:Cfg.Version }
     if (-not [string]::IsNullOrWhiteSpace($script:Cfg.AiVersion)) { $map['ai'] = $script:Cfg.AiVersion }
-    return (Test-PmEnvironment -Target $target -Versions $map)
+    if ($servers.Count -eq 0) { return (Test-PmEnvironment -Target $null -Versions $map) }
+
+    $targets = @($servers | ForEach-Object {
+        New-PmTarget -Server $_ -RemoteRoot $script:Cfg.RemoteRoot `
+            -Port $script:Cfg.Port -IdentityFile $script:Cfg.IdentityFile -Arch $script:Cfg.Arch
+    })
+    $allOk = $true
+    $first = $true
+    foreach ($t in $targets) {
+        # 本机检查只做一次，后续目标跳过本机段（SkipLocal）
+        $skip = -not $first
+        $ok = Test-PmEnvironment -Target $t -Versions $map -SkipLocal:$skip
+        $first = $false
+        if (-not $ok) { $allOk = $false }
+    }
+    return $allOk
 }
 
 function Do-Rollback {
-    $target = Get-CurrentTarget
+    # 回滚是危险动作：多台时必须先选定一台，绝不一次动两台
+    $targets = @(Get-CurrentTargets)
+    $target = $targets[0]
+    if ($targets.Count -gt 1) {
+        Write-PmTitle '选择要回滚的服务器（逐台执行，不会一次动两台）'
+        for ($i = 0; $i -lt $targets.Count; $i++) {
+            Write-PmInfo ('  ' + ($i + 1) + ') ' + $targets[$i].Server + ':' + $targets[$i].Port + '  ' + $targets[$i].RemoteRoot)
+        }
+        $allowed = @(1..$targets.Count | ForEach-Object { [string]$_ }) + @('0')
+        $pick = Read-PmChoice '输入编号（0 取消）' $allowed
+        if ($null -eq $pick -or $pick -eq '0') { Write-PmInfo '已取消'; return }
+        $target = $targets[[int]$pick - 1]
+    }
     $proj = $script:Cfg.Project
     if ($proj -eq 'all') {
         $p = Read-PmChoice '要回滚哪个工程？(main/ai)' @('main', 'ai')
@@ -181,7 +216,7 @@ function Do-Rollback {
     $null = Get-PmHistory -Target $target -Project $proj
     $ver = Read-Host '输入要回滚到的版本号（例：v3.7.3；直接回车取消）'
     if ([string]::IsNullOrWhiteSpace($ver)) { Write-PmInfo '已取消'; return }
-    Write-PmWarn ('回滚会把镜像切回 ' + $ver + '，并把 .env 恢复成该版本当时的快照（含密钥），然后重启容器')
+    Write-PmWarn ('回滚会把 ' + $target.Server + ' 的镜像切回 ' + $ver + '，并把 .env 恢复成该版本当时的快照（含密钥），然后重启容器')
     if (-not (Confirm-Pm '确认回滚？')) { Write-PmInfo '已取消'; return }
     $r = Invoke-PmRollback -Target $target -Project $proj -To $ver.Trim()
     if ($r.ExitCode -ne 0) { throw '回滚失败（看上面的输出）' }
@@ -191,10 +226,22 @@ function Do-Rollback {
 
 function Do-All {
     Do-Build
-    Do-Upload
-    Do-Deploy
-    Do-Status
-    Do-Logs
+    $map = Get-VersionMap
+    $targets = @(Get-CurrentTargets)
+    if ($targets.Count -gt 1) {
+        Write-PmInfo '多台按【逐台串行】发布：上传 → 升级 → 状态 → 日志，第一台异常可直接 Ctrl-C，后面的服务器不会被改动'
+    }
+    $i = 0
+    foreach ($t in $targets) {
+        $i++
+        if ($targets.Count -gt 1) { Write-PmTitle ('▶ 目标 ' + $i + '/' + $targets.Count + '：' + $t.Server + ':' + $t.Port) }
+        Invoke-PmUpload -Target $t -Versions $map -Project $script:Cfg.Project
+        Invoke-PmDeploy -Target $t -Versions $map -Project $script:Cfg.Project
+        Write-PmStep '状态' '服务状态'
+        $null = Show-PmStatus -Target $t
+        Write-PmStep '日志' '拉取启动日志'
+        Show-PmLogs -Target $t -Project $script:Cfg.Project -Tail $Tail
+    }
 }
 
 function Edit-Config {
@@ -206,13 +253,13 @@ function Edit-Config {
     $av = Read-Host ('AI 服务版本号 [' + $script:Cfg.AiVersion + ']')
     if (-not [string]::IsNullOrWhiteSpace($av)) { $script:Cfg.AiVersion = $av.Trim() }
 
-    $s = Read-Host ('服务器 user@host [' + $script:Cfg.Server + ']')
+    $s = Read-Host ('服务器 user@host（多台逗号分隔，可带 :端口，如 lhim@10.254.208.86:522）[' + $script:Cfg.Server + ']')
     if (-not [string]::IsNullOrWhiteSpace($s)) { $script:Cfg.Server = $s.Trim() }
 
     $r = Read-Host ('部署根 [' + $script:Cfg.RemoteRoot + ']')
     if (-not [string]::IsNullOrWhiteSpace($r)) { $script:Cfg.RemoteRoot = $r.Trim() }
 
-    $p = Read-Host ('SSH 端口 [' + $script:Cfg.Port + ']')
+    $p = Read-Host ('SSH 端口（内网常见 522；单台可在地址后写 :522 覆盖）[' + $script:Cfg.Port + ']')
     if (-not [string]::IsNullOrWhiteSpace($p)) {
         if ($p.Trim() -match '^\d+$') { $script:Cfg.Port = [int]$p.Trim() } else { Write-PmWarn '端口不是数字，已忽略' }
     }
@@ -237,7 +284,11 @@ function Edit-Config {
 function Show-Menu {
     while ($true) {
         Write-PmTitle '=== PM 发布中心（PowerShell 7）==='
-        $tgt = if ([string]::IsNullOrWhiteSpace($script:Cfg.Server)) { '（未设置，选 8 设置）' } else { $script:Cfg.Server + ':' + $script:Cfg.RemoteRoot }
+        if ([string]::IsNullOrWhiteSpace($script:Cfg.Server)) { $tgt = '（未设置，选 8 设置）' }
+        else {
+            $svrs = @(Split-PmServers $script:Cfg.Server)
+            $tgt = ($svrs -join ', ') + '  [' + $svrs.Count + ' 台]  端口 ' + $script:Cfg.Port + '  → ' + $script:Cfg.RemoteRoot
+        }
         $verMain = if ([string]::IsNullOrWhiteSpace($script:Cfg.Version)) { '（未设置）' } else { $script:Cfg.Version }
         $verAi = if ([string]::IsNullOrWhiteSpace($script:Cfg.AiVersion)) { '（未设置）' } else { $script:Cfg.AiVersion }
         Write-Host ('  目标：' + $tgt)

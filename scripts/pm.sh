@@ -56,7 +56,20 @@ AI_DIR="$BASE/ai"
 readonly BASE MAIN_DIR AI_DIR
 
 # 部署工具自身的版本（与应用版本解耦：pm.sh 独立成包，只在脚本改动时重传）
-readonly PM_TOOL_VERSION="1.0.0"
+# 1.1.0：新增 version 自检（执行位/路径/权限），并让 usage/menu 明确给出 chmod 755 的修法
+readonly PM_TOOL_VERSION="1.1.0"
+
+# 执行位自检：Windows 打包 / scp 常把 x 位丢掉，表现为 `./pm.sh: Permission denied`。
+# `bash pm.sh ...` 不受影响，但用户敲 ./pm.sh 会失败，所以把"怎么修"直接印在 version/menu/help 里。
+self_exec_hint() {
+  if [ ! -x "${BASH_SOURCE[0]}" ]; then
+    warn "当前 pm.sh 没有执行位（$(stat -c '%A %a' "${BASH_SOURCE[0]}" 2>/dev/null || echo '权限未知')）："
+    warn "  直接 ./pm.sh 会报 Permission denied；修复： chmod 755 ./pm.sh"
+    warn "  也可以始终用 bash pm.sh <子命令> 调用（不依赖执行位，功能完全一样）"
+    return 1
+  fi
+  return 0
+}
 
 readonly HEALTH_RETRIES=20   # 健康检查最多轮询次数
 readonly HEALTH_INTERVAL=3   # 轮询间隔（秒）→ 约 3s × 20 = 60s，够 JVM 冷启动
@@ -971,6 +984,9 @@ cmd_menu() {
   while true; do
     printf '\n=== PM 服务器部署入口（pm.sh %s）===\n' "$PM_TOOL_VERSION"
     printf '部署根：%s\n' "$BASE"
+    if [ ! -x "${BASH_SOURCE[0]}" ]; then
+      printf '  [!] 当前 pm.sh 没有执行位：chmod 755 ./pm.sh（用 bash pm.sh 调用不受影响）\n'
+    fi
     printf '  1) 状态              2) 启动              3) 停止\n'
     printf '  4) 重启              5) 日志（跟踪）      6) 预览 .env 合并\n'
     printf '  7) 合并 .env         8) 升级（输入包）    9) 回滚\n'
@@ -1167,8 +1183,10 @@ cmd_upgrade() { # <main|ai> <镜像包>
 usage() {
   printf 'pm.sh —— PM 主系统 + AI 能力服务 共用的服务器唯一入口（bash；工具版本 %s）\n' "$PM_TOOL_VERSION"
   printf '部署根目录 BASE = %s\n\n' "$BASE"
+  self_exec_hint || true
   cat <<'EOF'
 用法: bash pm.sh <子命令> [参数...]
+★ 若提示 Permission denied：先 chmod 755 ./pm.sh（Windows 打包/scp 常丢执行位）；用 bash pm.sh 调用不受影响。
 
 子命令:
   start   [main|ai|all]       启动（默认 all）。★先起 ai 再起 main；每步 up -d 后做健康检查
@@ -1244,7 +1262,13 @@ case "$cmd" in
   rollback) cmd_rollback "$@" ;;
   menu)     cmd_menu ;;
   upgrade) cmd_upgrade "$@" ;;
-  version|-v|--version) printf 'pm.sh %s（部署工具；主系统与 AI 能力服务共用）\n' "$PM_TOOL_VERSION" ;;
+  version|-v|--version)
+    # 一条命令自证"是不是旧版 + 为什么 ./pm.sh 跑不起来"
+    printf 'pm.sh %s（部署工具；主系统与 AI 能力服务共用）\n' "$PM_TOOL_VERSION"
+    printf '  路径：%s\n' "${BASH_SOURCE[0]}"
+    printf '  权限：%s\n' "$(stat -c '%A %a %U:%G' "${BASH_SOURCE[0]}" 2>/dev/null || echo '(stat 不可用)')"
+    self_exec_hint || true
+    ;;
   help|-h|--help) usage ;;
   *)
     # 兼容旧习惯： bash pm.sh <镜像包>  ==  bash pm.sh upgrade main <镜像包>

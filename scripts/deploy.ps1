@@ -7,6 +7,7 @@
 #
 # 用法：
 #   .\scripts\deploy.ps1 v3.7.5 -AiVersion v1.2.5 -Server lhim@10.254.208.87   # 主 + AI（两条版本线）
+#   .\scripts\deploy.ps1 v3.7.5 -AiVersion v1.2.5 -Port 522 -Server "lhim@10.254.208.86, lhim@10.254.208.87"  # 内网 522 + 多台
 #   .\scripts\deploy.ps1 -Project ai -AiVersion v1.2.5 -Server lhim@10.254.208.40
 #   .\scripts\deploy.ps1 v3.7.5 -Server ... -SkipUpload     # 包已在服务器上
 #   .\scripts\deploy.ps1 v3.7.5 -Server ... -Follow         # 发完持续跟日志
@@ -20,7 +21,7 @@ param(
     [ValidateSet('main', 'ai', 'all')][string]$Project = 'all',
     [string]$Server = '',
     [string]$RemoteRoot = '/home/lhim/pm',
-    [int]$Port = 22,
+    [int]$Port = 522,   # 内网 SSH 默认 522；显式 -Port 22 可回到标准端口
     [string]$IdentityFile = '',
     [string]$Arch = 'aarch64',
     [string]$DistDir = '',
@@ -46,7 +47,12 @@ if (-not [string]::IsNullOrWhiteSpace($DistDir)) { $env:PM_DIST_DIR = $DistDir }
 . (Join-Path $PSScriptRoot 'lib\Pm.Actions.ps1')
 
 try {
-    $target = New-PmTarget -Server $Server -RemoteRoot $RemoteRoot -Port $Port -IdentityFile $IdentityFile -Arch $Arch
+    $servers = @(Split-PmServers $Server)
+    if ($servers.Count -eq 0) { throw '缺少 -Server（形如 lhim@10.254.208.86:522；多台用逗号分隔）' }
+    # 每台可带 :端口 覆盖全局 -Port（86 用 522、87 用 22 也能一条命令同时发）
+    $targets = @($servers | ForEach-Object {
+        New-PmTarget -Server $_ -RemoteRoot $RemoteRoot -Port $Port -IdentityFile $IdentityFile -Arch $Arch
+    })
 
     # 主系统与 AI 是两条版本线：-Project all 时必须两个版本都给（否则会去找不存在的包）
     $map = @{}
@@ -59,19 +65,24 @@ try {
         $map['ai'] = $AiVersion
     }
 
-    Write-PmTitle ('PM 发布（' + $Project + '）→ ' + $Server)
-    if (-not $SkipUpload) { Invoke-PmUpload -Target $target -Versions $map -Project $Project }
-    else { Write-PmInfo '跳过上传（-SkipUpload）' }
+    Write-PmTitle ('PM 发布（' + $Project + '）→ ' + ($servers -join ', ') + '  [' + $targets.Count + ' 台]')
+    $i = 0
+    foreach ($target in $targets) {
+        $i++
+        if ($targets.Count -gt 1) { Write-PmTitle ('▶ 目标 ' + $i + '/' + $targets.Count + '：' + $target.Server + ':' + $target.Port) }
+        if (-not $SkipUpload) { Invoke-PmUpload -Target $target -Versions $map -Project $Project }
+        else { Write-PmInfo '跳过上传（-SkipUpload）' }
 
-    Invoke-PmDeploy -Target $target -Versions $map -Project $Project
+        Invoke-PmDeploy -Target $target -Versions $map -Project $Project
 
-    Write-PmStep '状态' '服务状态'
-    $null = Show-PmStatus -Target $target
+        Write-PmStep '状态' '服务状态'
+        $null = Show-PmStatus -Target $target
 
-    Write-PmStep '日志' '拉取启动日志'
-    Show-PmLogs -Target $target -Project $Project -Tail $Tail -Follow:$Follow
+        Write-PmStep '日志' '拉取启动日志'
+        Show-PmLogs -Target $target -Project $Project -Tail $Tail -Follow:$Follow
+    }
 
-    Write-PmOk ('发布完成（' + $Project + '）')
+    Write-PmOk ('发布完成（' + $Project + '，' + $targets.Count + ' 台）')
     exit 0
 }
 catch {

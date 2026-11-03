@@ -114,7 +114,9 @@
 | **菜单式发布（Windows）** | `pwsh -NoProfile -File .\scripts\pm.ps1` | PowerShell 7 | 逐项选：构建/上传/升级/日志/回滚/一键；目标与版本记在 `.workbuddy/deploy-config.json`（不含密钥） |
 | **服务器菜单 / 回滚** | `bash pm.sh menu` / `bash pm.sh rollback main --to v3.7.3` / `bash pm.sh history main` | 服务器 bash | 回滚 = 切回该版本镜像 + 恢复该版本当时的 `.env` 快照 + 重启；每次 upgrade 自动留痕 |
 | 预览 `.env` 会怎么变 | `bash pm.sh env-merge main --dry-run`（服务器） | 服务器 bash | 只打印"新增/更新/保留"，不写文件、不打印密钥 |
-| **首次配 SSH 免密**（一次） | `ssh-keygen -t ed25519` → `type ~/.ssh/id_ed25519.pub \| ssh <user>@<host> "…authorized_keys…"` → `ssh -o BatchMode=yes <user>@<host> "echo ok"` | PowerShell 7 / 客户端 | 脚本不弹密码；配完用 `pm.ps1 -Action doctor` 自检（实测 SSH/SCP/远端 docker） |
+| **首次配 SSH 免密**（一次；内网 **522** 端口） | cmd：`type "%USERPROFILE%\.ssh\id_ed25519.pub" \| ssh -p 522 <user>@<host> "…authorized_keys…"` → `ssh -p 522 -o BatchMode=yes <user>@<host> "echo ok"` | cmd / PowerShell 7 | `ssh` 用小写 `-p 522`、`scp` 用**大写 `-P 522`**；cmd 用 `%USERPROFILE%`，pwsh 用 `$env:USERPROFILE`；两台 86/87 装同一把公钥、**不用重新生成**；配完 `pm.ps1 -Action doctor -Port 522` 自检（实测 SSH/SCP/远端 docker） |
+| **服务端 `./pm.sh` 报 Permission denied** | `chmod 755 ./pm.sh`（或统一用 `bash pm.sh <子命令>`） | 服务器 bash | 不是旧版，是 Windows 打包/scp 丢了执行位；`bash pm.sh version` 可自证版本与权限；发布工具上传后已自动 `chmod 755` |
+| **多台服务器 / 端口不同** | `-Server "lhim@10.254.208.86:522, lhim@10.254.208.87:22"` 或菜单 8 逗号分隔 + `-Port 522` | PowerShell 7 | 每台可带 `:端口` 覆盖全局；发布逐台串行，回滚会先让你选一台 |
 | 服务器重启/查看 | `bash pm.sh status` / `bash pm.sh restart` / `bash pm.sh logs ai` | 服务器 bash | 也可手工 `docker compose -f main/docker-compose.yml ps`；详见 §4.1 |
 | 回滚 | `bash pm.sh upgrade main <上一版本的镜像包>`（或手改 `.env` 的 `IMAGE_TAG` → `bash pm.sh restart main`） | 服务器 bash | 镜像仍在本地则秒回滚；升级前的 `.env` 已自动备份为 `.env.bak` |
 
@@ -128,7 +130,7 @@
 | --- | --- | --- |
 | `make-release.ps1` | **一键发版**（主系统 / AI 能力服务两套发布物）：构建镜像 → `docker save` → 产出发布目录（镜像包 + compose + `.env.example` + 部署步骤） | 主系统：`.\scripts\make-release.ps1 v3.5.0`；只重建改动的一端：`.\scripts\make-release.ps1 v3.6.2 -Only backend`；镜像已存在只重打包：`$env:SKIP_BUILD='1'; .\scripts\make-release.ps1 v3.5.0`；AI 服务：`.\scripts\make-release.ps1 v1.0.0 -Project ai` |
 | `dev-reload.ps1` | **开发机一键重建**：重建镜像 + 重启 + 轮询健康检查（不产发布包） | 主系统：`.\scripts\dev-reload.ps1 all\|backend\|frontend`；AI 服务：`.\scripts\dev-reload.ps1 -Project ai` |
-| `deploy.ps1` | **一键发布上服务器**（`pm.ps1` 的快捷封装）：scp 发布包 → 远端 `pm.sh upgrade`（自动合并 `.env`、load、切 tag、健康检查）→ 打印状态 → 拉回启动日志（`-Follow` 持续跟踪） | `.\scripts\deploy.ps1 v3.7.5 -AiVersion v1.2.5 -Server lhim@10.254.208.87`；AI：`-Project ai`；跳过上传：`-SkipUpload`；端口/私钥：`-Port` / `-IdentityFile` |
+| `deploy.ps1` | **一键发布上服务器**（`pm.ps1` 的快捷封装）：scp 发布包 → 远端 `pm.sh upgrade`（自动合并 `.env`、load、切 tag、健康检查）→ 打印状态 → 拉回启动日志（`-Follow` 持续跟踪） | `.\scripts\deploy.ps1 v3.7.5 -AiVersion v1.2.5 -Port 522 -Server "lhim@10.254.208.86, lhim@10.254.208.87"`；单台：`-Server lhim@10.254.208.87`；AI：`-Project ai`；跳过上传：`-SkipUpload`；端口/私钥：`-Port` / `-IdentityFile` |
 | `pm.ps1` | **统一发布入口（菜单 + 单步）**：构建 / 上传 / 升级 / 日志 / 回滚 / 一键；要求 PowerShell 7 | `pwsh -NoProfile -File .\scripts\pm.ps1`；脚本化：`-Action all -Version v3.7.5 -AiVersion v1.2.5 -Server ...` |
 | `pm.cmd` / `deploy.cmd` | **双击入口**（推荐给不常用终端的人）：自动找 PowerShell 7 运行对应 `.ps1`，结束时 `pause`（窗口不闪退）；没装 pwsh 时给出安装命令 | 双击即可；也可 `pm.cmd -Action deploy ...`（带参数时不暂停） |
 | `lib/Pm.Tools.ps1`、`lib/Pm.Actions.ps1` | 上面两个脚本的**公共层与原子动作**（ssh/scp 安全参数、脱敏、配置、构建/上传/升级/日志/回滚）。新增动作放这里，不要在入口脚本里写第二套 | 被 `pm.ps1` / `deploy.ps1` 点源加载，不单独执行 |
@@ -277,6 +279,11 @@ AI 分支的前置条件与主系统不同：`dev-reload.ps1 -Project ai` 要求
 
 **几条实现约定（运维会踩到的点）**：
 
+- ⚠️ **执行位**：`pm.sh` 从 Windows 打包 / `scp` 上传后常丢 `x` 位（`-rw-rw-rw-`），直接 `./pm.sh` 会报
+  `Permission denied` —— **这不是旧版**。修一次：`chmod 755 ./pm.sh`；或始终用 `bash pm.sh <子命令>`
+  （不依赖执行位，功能完全一样）。发布工具（`pm.ps1` 菜单 2 / `deploy.ps1`）上传后已自动执行
+  `chmod 755 $RemoteRoot/pm.sh`。`bash pm.sh version` 会打印工具版本、路径与权限，用来确认"是不是旧版"
+  （当前工具版本 **1.1.0**）。非 22 端口的 SSH 见 §1 速查与部署手册 §4.2（`ssh -p 522` / `scp -P 522`）。
 - **退出码**：`0` 成功 ｜ `1` 环境缺文件 / 镜像包不存在 / 健康检查失败 ｜ `2` 子命令或参数用法错误（与 `make-release.ps1` 的约定一致）。
   `status` 是纯查看命令，退出码恒为 `0`，结论在输出里。
 - **版本解析**：main 认 `pm-images-<arch>-<版本>.tar.gz`，ai 认 `pm-ai-images-<arch>-<版本>.tar.gz`；

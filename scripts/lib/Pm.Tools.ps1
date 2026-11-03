@@ -93,21 +93,38 @@ function Pause-Pm {
     $null = Read-Host '按回车返回菜单'
 }
 
+# 多台服务器：菜单/参数里用逗号或分号分隔（如 "lhim@10.254.208.86, lhim@10.254.208.87"）
+function Split-PmServers([string]$Text) {
+    if ([string]::IsNullOrWhiteSpace($Text)) { return @() }
+    return @($Text -split '[,;\s]+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+}
+
 function New-PmTarget {
     param(
         [string]$Server,
         [string]$RemoteRoot = '/home/lhim/pm',
-        [int]$Port = 22,
+        [int]$Port = 522,   # 内网 SSH 是 522，不是 22；显式传 22 可回到标准端口
         [string]$IdentityFile = '',
         [string]$Arch = 'aarch64'
     )
     if ([string]::IsNullOrWhiteSpace($Server)) {
-        throw '缺少服务器地址（形如 lhim@10.254.208.87）'
+        throw '缺少服务器地址（形如 lhim@10.254.208.86:522 或 lhim@10.254.208.87）'
+    }
+    # 每台服务器可以单独带端口：'lhim@10.254.208.86:522' 覆盖全局 -Port。
+    # 这样 86 用 522、87 用 22 也能一条配置同时发布；不带端口时用全局 Port（菜单 8 / -Port）。
+    $hostPart = $Server.Trim()
+    $portPart = $Port
+    if ($hostPart -match '^(.+):(\d{1,5})$') {
+        $hostPart = $Matches[1]
+        $portPart = [int]$Matches[2]
+        if ($portPart -lt 1 -or $portPart -gt 65535) {
+            throw ("服务器 " + $Server + " 的端口不合法（1~65535）")
+        }
     }
     return [pscustomobject]@{
-        Server       = $Server
+        Server       = $hostPart
         RemoteRoot   = $RemoteRoot
-        Port         = $Port
+        Port         = $portPart
         IdentityFile = $IdentityFile
         Arch         = $Arch
     }
@@ -119,6 +136,7 @@ function Get-PmProjectList([string]$Project) {
 }
 
 function New-PmSshArgs([pscustomobject]$Target, [switch]$Tty) {
+    # ssh 用【小写 -p】；非 22 端口（内网常见 522）必须注入，否则会连默认 22 报 Connection refused
     $a = @('-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new',
         '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=30')
     if ($Tty) { $a = @('-t') + $a }
@@ -130,6 +148,7 @@ function New-PmSshArgs([pscustomobject]$Target, [switch]$Tty) {
 }
 
 function New-PmScpArgs([pscustomobject]$Target) {
+    # scp 用【大写 -P】（与 ssh 的 -p 不同，写错会连到 22 或参数被当成路径）
     $a = @('-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10')
     if ($Target.Port -ne 22) { $a += @('-P', "$($Target.Port)") }
     if (-not [string]::IsNullOrWhiteSpace($Target.IdentityFile)) {
@@ -180,15 +199,17 @@ function Get-PmSshHints([string]$Detail) {
     if ($d -match 'Permission denied \(publickey') {
         $h += '服务器上没有你的公钥：把 ~/.ssh/id_ed25519.pub 追加到服务器的 ~/.ssh/authorized_keys（目录 700、文件 600）'
         $h += '若刚生成密钥，确认 ssh-agent 已加载（ssh-add -l 能看到）或 -IdentityFile 指对了'
+        $h += '多台服务器：同一把公钥分别装到每台即可，不用重新生成密钥；装公钥时同样要带 -p 522'
     }
     if ($d -match 'Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED') {
         $h += '服务器指纹变了（重装/换机）：核对指纹后 ssh-keygen -R <host> 再重连'
     }
     if ($d -match 'Connection refused') {
-        $h += '端口不通：确认 sshd 端口（-Port）与防火墙；很多内网只放行特定网段'
+        $h += '端口不通：确认 sshd 端口与防火墙；本机内网常见 522（不是 22）——ssh 用 -p 522、scp 用 -P 522，工具在菜单 8 或 -Port 522 设置'
+        $h += '仍然连默认 22 也会报这个：先 ssh -p 522 <user>@<host> "echo ok" 确认端口'
     }
     if ($d -match 'timed out|No route to host') {
-        $h += '网络不可达：先确认 VPN/内网（ping <host>、telnet <host> 22）'
+        $h += '网络不可达：先确认 VPN/内网（ping <host>、telnet <host> 522 或实际 SSH 端口）'
     }
     if ($d -match 'Could not resolve hostname') {
         $h += '主机名解析失败：直接改用 IP'

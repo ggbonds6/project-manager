@@ -65,6 +65,16 @@ function Invoke-PmUpload {
         Write-PmWarn '未找到 dist/pm-tools，沿用服务器上已有的 pm.sh（版本可能偏旧）'
     }
 
+    # Windows 打包 / scp 常把可执行位丢掉（服务端变成 -rw-rw-rw- → ./pm.sh: Permission denied）。
+    # 工具内部一律 `bash pm.sh`，不依赖执行位；但用户直接 ./pm.sh 也应该能跑，所以上传后统一补 x。
+    $fx = Invoke-PmSsh -Target $Target -Command ("chmod 755 '" + $Target.RemoteRoot + "/pm.sh'") -Capture
+    if ($fx.ExitCode -ne 0) {
+        Write-PmWarn 'chmod 755 pm.sh 失败（不影响 bash pm.sh 调用）；可稍后在服务器手工执行'
+    }
+    else {
+        Write-PmInfo '已确保 pm.sh 可执行（chmod 755）'
+    }
+
     foreach ($p in (Get-PmProjectList $Project)) {
         $v = $Versions[$p]
         if ([string]::IsNullOrWhiteSpace($v)) { throw ('缺少 ' + $p + ' 的版本号') }
@@ -156,36 +166,40 @@ function Invoke-PmRollback {
 }
 
 function Test-PmEnvironment {
-    param([pscustomobject]$Target, [hashtable]$Versions = @{})
+    param([pscustomobject]$Target, [hashtable]$Versions = @{}, [switch]$SkipLocal)
 
     $arch = 'aarch64'
     if ($null -ne $Target) { $arch = $Target.Arch }
 
-    Write-PmTitle '本机'
-    Write-PmInfo ('PowerShell：' + $PSVersionTable.PSVersion.ToString() + '（要求 7.x）')
-    Write-PmInfo ('发布包目录：' + (Get-PmDistDir))
-    if (Test-Path -LiteralPath (Get-PmToolsScript) -PathType Leaf) {
-        Write-PmOk '部署工具就绪：dist/pm-tools/pm.sh'
-    }
-    else {
-        Write-PmWarn '部署工具缺失：dist/pm-tools/pm.sh（先执行 make-release.ps1 -Project tools）'
-    }
-    foreach ($p in @('main', 'ai')) {
-        $v = $Versions[$p]
-        if ([string]::IsNullOrWhiteSpace($v)) { continue }
-        $pkg = Resolve-PmPackage -Version $v -Project $p -Arch $arch
-        if ($pkg.Ready) { Write-PmOk ('本地包就绪：' + $p + ' ' + $v) }
-        else { Write-PmWarn ('本地包缺失：' + $p + ' ' + $v + '（' + $pkg.Dir + '）') }
+    if (-not $SkipLocal) {
+        Write-PmTitle '本机'
+        Write-PmInfo ('PowerShell：' + $PSVersionTable.PSVersion.ToString() + '（要求 7.x）')
+        Write-PmInfo ('发布包目录：' + (Get-PmDistDir))
+        if (Test-Path -LiteralPath (Get-PmToolsScript) -PathType Leaf) {
+            Write-PmOk '部署工具就绪：dist/pm-tools/pm.sh'
+        }
+        else {
+            Write-PmWarn '部署工具缺失：dist/pm-tools/pm.sh（先执行 make-release.ps1 -Project tools）'
+        }
+        foreach ($p in @('main', 'ai')) {
+            $v = $Versions[$p]
+            if ([string]::IsNullOrWhiteSpace($v)) { continue }
+            $pkg = Resolve-PmPackage -Version $v -Project $p -Arch $arch
+            if ($pkg.Ready) { Write-PmOk ('本地包就绪：' + $p + ' ' + $v) }
+            else { Write-PmWarn ('本地包缺失：' + $p + ' ' + $v + '（' + $pkg.Dir + '）') }
+        }
     }
 
     # 还没配服务器：不抛异常，直接给"从零配 SSH"的四步
     if ($null -eq $Target) {
         Write-PmWarn '还没有配置服务器，连通性检查已跳过（菜单 8 填写 user@host）'
-        Write-PmInfo '首次配 SSH 免密（只需一次，Windows 没有 ssh-copy-id）：'
+        Write-PmInfo '首次配 SSH 免密（只需一次，Windows 没有 ssh-copy-id；内网 SSH 端口是 522，不是 22）：'
         Write-PmInfo '  1) 生成密钥：      ssh-keygen -t ed25519 -C "pm-deploy"'
-        Write-PmInfo '  2) 装到服务器：    type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh <user>@<host> "mkdir -p ~/.ssh; cat >> ~/.ssh/authorized_keys; chmod 700 ~/.ssh; chmod 600 ~/.ssh/authorized_keys"'
-        Write-PmInfo '  3) 验证免密：      ssh -o BatchMode=yes <user>@<host> "echo ok"   # 必须不提示密码'
-        Write-PmInfo '  4) 回菜单 8 填：   user@host / 部署根（默认 /home/lhim/pm）/ 端口 / 私钥（可空走 ssh-agent）'
+        Write-PmInfo '  2) 装到服务器（cmd）： type "%USERPROFILE%\.ssh\id_ed25519.pub" | ssh -p 522 <user>@<host> "mkdir -p ~/.ssh; cat >> ~/.ssh/authorized_keys; chmod 700 ~/.ssh; chmod 600 ~/.ssh/authorized_keys"'
+        Write-PmInfo '     PowerShell 7 把 %USERPROFILE% 换成 $env:USERPROFILE（cmd 里不能用 $env:）'
+        Write-PmInfo '  3) 验证免密：      ssh -p 522 -o BatchMode=yes <user>@<host> "echo ok"   # 必须不提示密码'
+        Write-PmInfo '  4) 回菜单 8 填：   user@host（多台逗号分隔，可带 :端口，如 lhim@10.254.208.86:522）/ 部署根 / 端口 522 / 私钥'
+        Write-PmInfo '  多台服务器：同一把公钥分别装到每台即可，不用重新生成密钥；端口不同就在地址后带 :端口'
         Write-PmInfo '填完再按 9，会真的测 SSH、SCP 与远端 docker（不是只看配置）。'
         return $false
     }
@@ -223,6 +237,7 @@ function Test-PmEnvironment {
     $cmd = "cd '" + $Target.RemoteRoot + "' 2>/dev/null || { echo REMOTE_ROOT_MISSING; exit 3; }; " +
     "docker compose version 2>/dev/null || echo DOCKER_COMPOSE_MISSING; " +
     "bash pm.sh version 2>/dev/null || echo PM_SH_MISSING; " +
+    "test -x pm.sh && echo PM_SH_EXECUTABLE || echo PM_SH_NOT_EXECUTABLE; " +
     "df -h . | tail -1; " +
     "test -w . && echo WRITABLE || echo NOT_WRITABLE"
     $r = Invoke-PmSsh -Target $Target -Command $cmd -Capture
@@ -241,6 +256,10 @@ function Test-PmEnvironment {
     if ($text -match 'PM_SH_MISSING') {
         $remoteOk = $false
         Write-PmWarn '远端没有 pm.sh：先上传部署工具包（dist/pm-tools/pm.sh）'
+    }
+    elseif ($text -match 'PM_SH_NOT_EXECUTABLE') {
+        Write-PmWarn 'pm.sh 没有执行位：./pm.sh 会报 Permission denied；执行 chmod 755 ./pm.sh（或始终用 bash pm.sh）'
+        Write-PmInfo '  重跑一次「上传」也会自动补执行位（Invoke-PmUpload 已内建 chmod 755）'
     }
     if ($text -match 'NOT_WRITABLE') {
         $remoteOk = $false

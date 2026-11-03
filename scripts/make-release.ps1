@@ -310,29 +310,47 @@ if ($isToolsPack) {
     $readme = @"
 部署工具包（pm.sh）—— 主系统与 AI 能力服务共用的【服务器唯一入口】
 =====================================================
-本包很小，只有一份脚本。它不随应用版本走：升级应用时不用重传，pm.sh 自身改动时才重新打包上传。
+本包很小：pm.sh（服务器唯一入口）+ win/（Windows 发布端）+ 本说明。
+它不随应用版本走：升级应用时不用重传，pm.sh 自身改动时才重新打包上传。
+当前 pm.sh 工具版本：$toolVersion
+
+0) 先看这条：SSH 端口是 522，不是 22
+   · ssh 用【小写 -p 522】；scp 用【大写 -P 522】（写错就连默认 22 → Connection refused）
+   · 免密公钥：同一把 id_ed25519.pub 分别装到 86 / 87 两台即可，不用重新生成密钥
+   · 工具里：菜单 8 的「SSH 端口」填 522，或命令行 -Port 522；
+     每台端口不同就在地址后带 :端口，如 lhim@10.254.208.86:522, lhim@10.254.208.87:22
 
 1) 放到哪
-   部署根： /home/lhim/pm/pm.sh
-   （pm.sh 按【自身位置】推导部署根与两个项目目录，放到哪就管哪）
+   部署根： /home/lhim/pm/pm.sh（pm.sh 按自身位置推导部署根，放到哪就管哪）
 
 2) 首次部署顺序（重要）
-   前提：开发机已能【免密】ssh 到服务器（脚本不弹密码）：
-     ssh-keygen -t ed25519
-     type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh <user>@<host> "mkdir -p ~/.ssh; cat >> ~/.ssh/authorized_keys; chmod 700 ~/.ssh; chmod 600 ~/.ssh/authorized_keys"
-     ssh -o BatchMode=yes <user>@<host> "echo ok"        # 必须不提示密码
-   ① 先传本工具包 → /home/lhim/pm/pm.sh
-   ② 再传主系统包 main/ 与 AI 包 ai/（两个应用包都不再带 pm.sh）
-   ③ cd /home/lhim/pm && bash pm.sh menu       # 或 bash pm.sh start
+   ① 开发机配免密（只需一次，Windows 没有 ssh-copy-id）——【cmd 版，照抄即可】：
+     ssh-keygen -t ed25519 -C "pm-deploy"
+     type "%USERPROFILE%\.ssh\id_ed25519.pub" | ssh -p 522 lhim@10.254.208.86 "mkdir -p ~/.ssh; cat >> ~/.ssh/authorized_keys; chmod 700 ~/.ssh; chmod 600 ~/.ssh/authorized_keys"
+     ssh -p 522 -o BatchMode=yes lhim@10.254.208.86 "echo ok"     # 必须不提示密码
+     ★ PowerShell 7 里把 %USERPROFILE% 换成 `$env:USERPROFILE；cmd 里不能用 `$env:USERPROFILE
+     ★ 第二台把 IP 换成 10.254.208.87，再执行一次「type ... | ssh」即可，公钥是同一把
+   ② 传工具包（scp 必须 -P 522）：
+     scp -P 522 -r dist/pm-tools/pm.sh lhim@10.254.208.86:/home/lhim/pm/
+   ③ 修执行位（★不做这步，./pm.sh 会报 Permission denied）：
+     ssh -p 522 lhim@10.254.208.86 "chmod 755 /home/lhim/pm/pm.sh"
+     或在服务器上：cd /home/lhim/pm && chmod 755 ./pm.sh
+     不修也能用：bash pm.sh menu（bash 调用不依赖执行位，功能完全一样）
+   ④ 传应用包 main/ 与 ai/（两个应用包都不再带 pm.sh）：
+     scp -P 522 -r dist/pm-release-v3.7.5/main lhim@10.254.208.86:/home/lhim/pm/
+   ⑤ 自证版本与权限（一条命令，用来确认"是不是旧版"）：
+     ssh -p 522 lhim@10.254.208.86 "cd /home/lhim/pm && bash pm.sh version"
+     → 打印工具版本、路径、权限；没有执行位会直接给出 chmod 755 提示
+   ⑥ cd /home/lhim/pm && bash pm.sh menu       # 或 bash pm.sh start
 
-3) 常用命令
+3) 常用命令（服务器）
    bash pm.sh menu                              # 菜单：状态/启停/日志/env 合并/升级/回滚/历史
    bash pm.sh status | start | stop | restart
    bash pm.sh logs main|ai
    bash pm.sh env-merge main --dry-run          # 预览 .env 会怎么变（不写文件、不打印密钥）
    bash pm.sh upgrade main main/releases/pm-images-aarch64-<版本>.tar.gz
    bash pm.sh history main ; bash pm.sh rollback main --to <版本>
-   bash pm.sh version                           # 打印工具版本（当前 $toolVersion）
+   bash pm.sh version                           # 版本 + 路径 + 权限 + 执行位自检
 
 4) 为什么单独成包
    · 应用包只装应用（main/ 或 ai/），工具只有一份 —— 不会再出现"主系统包的 pm.sh 覆盖 AI 包的"；
@@ -345,10 +363,13 @@ if ($isToolsPack) {
    win/pm.ps1       菜单 + 单步（上传/升级/日志/回滚；构建需要仓库，工具包内不可用）
    win/deploy.ps1   "上传 + 升级 + 日志"的快捷封装
    win/lib/*.ps1    公共层与原子动作（不要单独执行）
-   要求 PowerShell 7（pwsh）。常用：
-     win\pm.cmd                                            # 菜单（双击也行）
-     pwsh -NoProfile -File .\win\pm.ps1 -Action doctor -Server lhim@<服务器> -Version v3.7.5 -AiVersion v1.2.5
-     win\deploy.cmd v3.7.5 -AiVersion v1.2.5 -Server lhim@<服务器>
+   要求 PowerShell 7（pwsh）。常用（内网端口 522）：
+     win\pm.cmd                                            # 菜单（双击也行），菜单 8 里端口填 522
+     pwsh -NoProfile -File .\win\pm.ps1 -Action doctor -Port 522 -Server "lhim@10.254.208.86, lhim@10.254.208.87"
+     win\deploy.cmd v3.7.5 -AiVersion v1.2.5 -Port 522 -Server "lhim@10.254.208.86, lhim@10.254.208.87"
+   ★ 多台用逗号分隔；每台端口不同就写 lhim@10.254.208.86:522, lhim@10.254.208.87:22
+   ★ 上传动作会自动执行 chmod 755 /home/lhim/pm/pm.sh，以后不用手工修执行位
+   ★ 回滚是危险动作：多台时菜单会先让你选一台，不会一次动两台
    ★为什么不直接双击 .ps1：Windows 默认把 .ps1 关联到"编辑"，右键"使用 PowerShell 运行"用的是
      Windows PowerShell 5.1（本工具要求 7）→ 打印一行提示就退出，窗口一闪而过。.cmd 解决了这两件事。
    ★发布包目录默认取"本工具包所在目录"（因为工具包就在 dist/ 下）；放在别处时用 -DistDir 指定。
@@ -356,6 +377,8 @@ if ($isToolsPack) {
 
 6) 注意
    · 服务器上只需要【一份】pm.sh；历史版本包里的 pm.sh 可以删掉，别留在子目录里误用；
+   · Windows 打包 / scp 会丢可执行位：服务端看到 -rw-rw-rw- 且 ./pm.sh 报 Permission denied 时，
+     执行 chmod 755 ./pm.sh 即可（或统一用 bash pm.sh 调用），不是脚本旧了；
    · 升级/回滚/合并 .env 的行为见 docs/部署与发布全流程手册.md §4。
 "@
     [System.IO.File]::WriteAllText((Join-Path $out '部署说明.txt'), ($readme -replace "`r`n", "`n"), [System.Text.UTF8Encoding]::new($false))
