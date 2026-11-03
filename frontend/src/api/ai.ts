@@ -22,6 +22,7 @@ import {
   AiTask,
   normalizePipelineRun,
   normalizePipelineRunDetail,
+  AiAskLogItem,
 } from '@/types/ai';
 import { PageResult } from '@/types';
 
@@ -234,6 +235,10 @@ export const aiApi = {
    *     （只认 `X-AI-Service-Token`），浏览器调它一律 401（`code-1.4` 的鉴权定案）。
    * 取消语义必须沿用现状口径：**已在跑的项会跑完，未开始的会跳过**（§4.9.2⑤）。
    */
+  /** #10 问答历史（V17）：当前用户自己的最近提问，projectId 限定时只看该项目 */
+  askLogs(params: { projectId?: number | null; size?: number }): Promise<AiAskLogItem[]> {
+    return api.get<AiAskLogItem[]>('/ai/ask-logs', params);
+  },
 };
 
 /* ==================== 引用 → 附件（跳转预览用） ==================== */
@@ -310,3 +315,4 @@ export function clearDocAttachmentCache(): void {
   docCache.clear();
   docListPromise = null;
 }
+

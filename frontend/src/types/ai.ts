@@ -650,3 +650,18 @@ export function normalizePipelineRunDetail(rawInput: unknown): AiPipelineRunDeta
     projectionNote: pickStr(raw, 'projection_note', 'projectionNote'),
   };
 }
+
+/** 问答历史条目（V17）：/api/ai/ask-logs 返回。answer 为 null 表示存量数据（只有摘要） */
+export interface AiAskLogItem {
+  id: number;
+  question: string;
+  answer?: string | null;
+  answerDigest?: string | null;
+  projectId?: number | null;
+  attachmentIds?: string | null;
+  citedCount?: number | null;
+  elapsedMs?: number | null;
+  degraded?: number | null;
+  notice?: string | null;
+  createTime?: string | null;
+}

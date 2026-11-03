@@ -5,6 +5,7 @@ import com.pmgt.common.exception.BizException;
 import com.pmgt.common.security.RequireRole;
 import com.pmgt.common.security.Role;
 import com.pmgt.module.ai.dto.AiAttachmentStatusVO;
+import com.pmgt.module.ai.dto.AiAskLogVO;
 import com.pmgt.module.ai.dto.AiChatRequest;
 import com.pmgt.module.ai.dto.AiChatResponse;
 import com.pmgt.module.ai.dto.AiDocumentVO;
@@ -144,6 +145,14 @@ public class AiController {
     @PostMapping("/chat")
     public R<AiChatResponse> chat(@Valid @RequestBody AiChatRequest request) {
         return R.ok(chatService.ask(request));
+    }
+
+    // ── #10 问答历史（V17）：当前用户自己的最近提问，倒序 ────────────
+    // projectId 限定时只看该项目下的提问（与作用域切换联动）；limit 上限 100。
+    @GetMapping("/ask-logs")
+    public R<List<AiAskLogVO>> askLogs(@RequestParam(required = false) Long projectId,
+                                       @RequestParam(defaultValue = "30") int size) {
+        return R.ok(chatService.recentAskLogs(projectId, size));
     }
 
     /**

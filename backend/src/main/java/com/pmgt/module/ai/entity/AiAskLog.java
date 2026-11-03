@@ -51,6 +51,14 @@ public class AiAskLog implements Serializable {
     private String answerDigest;
 
     /**
+     * 完整答案原文（V17）：问答历史回看用。
+     *
+     * <p>V17 之前的存量行为 {@code null}——前端按「无全文，仅摘要」兜底显示。
+     * 与 {@code answerDigest} 并存：摘要给列表快速浏览，全文给点开回看。
+     */
+    private String answer;
+
+    /**
      * 本次问答调用主系统受控查询（{@code /api/ai/query/*}）的次数（V14）。
      *
      * <p>不是从 AI 服务自报的 toolTrace 里数的，而是主系统自己的计数

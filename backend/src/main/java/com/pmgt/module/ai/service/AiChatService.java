@@ -8,6 +8,9 @@ import com.pmgt.module.ai.client.AiUnavailableException;
 import com.pmgt.module.ai.config.AiProperties;
 import com.pmgt.module.ai.dto.AiChatRequest;
 import com.pmgt.module.ai.dto.AiChatResponse;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.pmgt.module.ai.dto.AiAskLogVO;
 import com.pmgt.module.ai.entity.AiAskLog;
 import com.pmgt.module.ai.mapper.AiAskLogMapper;
 import com.pmgt.module.ai.query.AiQueryEntity;
@@ -260,8 +263,7 @@ public class AiChatService {
      * 只是引用数记 0、摘要为空。
      *
      * @param usage 本次问答的受控查询用量（§11.6）：次数 + entity 清单
-     */
-    private Long recordAskLog(AiChatRequest request, AiScopeResolver.ChatScope scope,
+     */    private Long recordAskLog(AiChatRequest request, AiScopeResolver.ChatScope scope,
                               AiChatResponse response, long elapsedMs,
                               AiQueryUsageTracker.Snapshot usage) {
         AiAskLog log = new AiAskLog();
@@ -280,6 +282,8 @@ public class AiChatService {
         log.setDegraded(response != null && response.isDegraded() ? 1 : 0);
         log.setNotice(response == null ? "问答失败" : AiJson.truncate(response.getNotice(), 500));
         log.setAnswerDigest(response == null ? null : AiJson.truncate(response.getAnswer(), DIGEST_CHARS));
+        // 完整答案（V17）：问答历史回看用。摘要给列表浏览，全文给点开回看——两者并存。
+        log.setAnswer(response == null ? null : response.getAnswer());
         // P2 留痕（V14）：这次问答用了几次系统查询、查了哪些 entity
         AiQueryUsageTracker.Snapshot used = usage == null ? AiQueryUsageTracker.Snapshot.EMPTY : usage;
         log.setBizQueryCount(used.count());
@@ -287,6 +291,26 @@ public class AiChatService {
         log.setCreateTime(LocalDateTime.now());
         askLogMapper.insert(log);
         return log.getId();
+    }
+
+    /**
+     * 问答历史（V17）：当前用户自己的最近提问，倒序。
+     *
+     * <p>只查本人：ai_ask_log 是审计数据，别人的提问含当时的范围与摘要，
+     * 全量回看应是管理员能力（走操作日志/导出），不是问答界面的一部分。
+     * {@code projectId} 限定时只看该项目下的提问（与作用域切换联动）。
+     */
+    public List<AiAskLogVO> recentAskLogs(Long projectId, int limit) {
+        Long userId = AuthContext.userId().orElse(null);
+        if (userId == null) {
+            return List.of();
+        }
+        LambdaQueryWrapper<AiAskLog> qw = new LambdaQueryWrapper<AiAskLog>()
+                .eq(AiAskLog::getUserId, userId)
+                .eq(projectId != null, AiAskLog::getProjectId, projectId)
+                .orderByDesc(AiAskLog::getId);
+        Page<AiAskLog> page = askLogMapper.selectPage(new Page<>(1, Math.max(1, Math.min(limit, 100))), qw);
+        return page.getRecords().stream().map(AiAskLogVO::from).toList();
     }
 
     /** 会话 id：P0 只回显；前端不传时给一个一次性的，便于串起同一次问答的前后端日志。 */

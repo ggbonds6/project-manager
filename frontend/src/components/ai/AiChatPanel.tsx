@@ -14,14 +14,15 @@
  *    它**不改动**上面那条点击语义（点标签仍然是打开原文），只是并排多一个入口。
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, App, Button, Collapse, Empty, Input, Space, Spin, Tag, Tooltip, Typography } from 'antd';
-import { ClearOutlined, DatabaseOutlined, SendOutlined } from '@ant-design/icons';
+import { Alert, App, Button, Collapse, Drawer, Empty, Input, Space, Spin, Tag, Tooltip, Typography } from 'antd';
+import { ClearOutlined, HistoryOutlined, ReloadOutlined, DatabaseOutlined, SendOutlined } from '@ant-design/icons';
 import ReactMarkdown from 'react-markdown';
 import { aiApi } from '@/api/ai';
 import AiScopePicker, { AiScopeState } from '@/components/ai/AiScopePicker';
 import CitationTraceDrawer from '@/components/ai/CitationTraceDrawer';
 import { useAttachmentPreview } from '@/components/ai/useAttachmentPreview';
-import { AiChatAnswer, AiCitation, AiSystemDatum } from '@/types/ai';
+import { AiAskLogItem, AiChatAnswer, AiCitation, AiSystemDatum } from '@/types/ai';
+import { fmtDateTime } from '@/utils/format';
 
 /** 会话内的一条消息（不引状态管理库，符合 §10「对话流用 useState 局部状态」） */
 export interface AiChatMessage {
@@ -71,6 +72,11 @@ export default function AiChatPanel({ scope, scopeKey, height }: Props) {
   /** 溯源抽屉：当前要溯源的那条引用（null = 关闭） */
   const [traceCitation, setTraceCitation] = useState<AiCitation | null>(null);
   const [traceOpen, setTraceOpen] = useState(false);
+  /** 问答历史（V17）：抽屉开关与数据 */
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyRows, setHistoryRows] = useState<AiAskLogItem[]>([]);
+  const [historyOpenId, setHistoryOpenId] = useState<number | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
   // 上下文切换（如从项目 A 页到项目 B 页、或用户手工改了范围）：清空会话，
@@ -160,6 +166,23 @@ export default function AiChatPanel({ scope, scopeKey, height }: Props) {
     setConversationId(null);
   };
 
+  /** 拉取问答历史（V17）：随作用域联动——限定了项目就只看该项目的提问 */
+  const loadHistory = useCallback(async () => {
+    setHistoryLoading(true);
+    try {
+      const rows = await aiApi.askLogs({ projectId: scope.projectId, size: 30 });
+      setHistoryRows(rows);
+      setHistoryOpenId(null);
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [scope.projectId]);
+
+  const openHistory = () => {
+    setHistoryOpen(true);
+    void loadHistory();
+  };
+
   /**
    * 溯源入口：打开"这一条引用是怎么来的"抽屉。
    * 与 `openCitation` 是**两个动作**——一个去原文（现状语义不变），一个看链路（新增），
@@ -188,9 +211,14 @@ export default function AiChatPanel({ scope, scopeKey, height }: Props) {
         }}
       >
         <AiScopePicker scope={scope} compact />
-        <Button size="small" icon={<ClearOutlined />} onClick={clear} disabled={sending}>
-          清空会话
-        </Button>
+        <Space size={4}>
+          <Button size="small" icon={<HistoryOutlined />} onClick={openHistory}>
+            历史
+          </Button>
+          <Button size="small" icon={<ClearOutlined />} onClick={clear} disabled={sending}>
+            清空会话
+          </Button>
+        </Space>
       </div>
 
       {/* 消息流 */}
@@ -253,6 +281,62 @@ export default function AiChatPanel({ scope, scopeKey, height }: Props) {
         open={traceOpen}
         onClose={() => setTraceOpen(false)}
       />
+
+      {/* 问答历史（V17）：当前用户自己的最近提问，点击展开完整答案 */}
+      <Drawer
+        title="问答历史"
+        open={historyOpen}
+        onClose={() => setHistoryOpen(false)}
+        width={480}
+        destroyOnClose
+        extra={
+          <Button size="small" icon={<ReloadOutlined />} onClick={() => void loadHistory()}>
+            刷新
+          </Button>
+        }
+      >
+        {historyLoading ? (
+          <div style={{ textAlign: 'center', padding: 24 }}>
+            <Spin />
+          </div>
+        ) : historyRows.length === 0 ? (
+          <Empty description="还没有提问记录" />
+        ) : (
+          <Collapse
+            ghost
+            items={historyRows.map((row) => ({
+              key: row.id,
+              label: (
+                <div>
+                  <div style={{ fontWeight: 500 }}>{row.question}</div>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {fmtDateTime(row.createTime)}
+                    {row.projectId ? ` ｜ 项目 #${row.projectId}` : ' ｜ 全部范围'}
+                    {row.citedCount ? ` ｜ ${row.citedCount} 条引用` : ''}
+                    {row.degraded ? ' ｜ 已降级' : ''}
+                  </Typography.Text>
+                </div>
+              ),
+              children: (
+                <div>
+                  {row.answer ? (
+                    <div className="ai-md">
+                      <ReactMarkdown>{row.answer}</ReactMarkdown>
+                    </div>
+                  ) : (
+                    <Typography.Text type="secondary">
+                      {(row.answerDigest || '（无答案内容）') + '（早期记录仅存摘要）'}
+                    </Typography.Text>
+                  )}
+                  {row.notice ? (
+                    <Alert style={{ marginTop: 8 }} type={row.degraded ? 'warning' : 'info'} showIcon message={row.notice} />
+                  ) : null}
+                </div>
+              ),
+            }))}
+          />
+        )}
+      </Drawer>
     </div>
   );
 }
