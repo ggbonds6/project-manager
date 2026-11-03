@@ -6,8 +6,8 @@
 #     pwsh -NoProfile -File .\scripts\pm.ps1
 #
 # 用法：
-#   .\scripts\deploy.ps1 v3.7.5 -Server lhim@10.254.208.87
-#   .\scripts\deploy.ps1 v1.2.5 -Project ai -Server lhim@10.254.208.40
+#   .\scripts\deploy.ps1 v3.7.5 -AiVersion v1.2.5 -Server lhim@10.254.208.87   # 主 + AI（两条版本线）
+#   .\scripts\deploy.ps1 -Project ai -AiVersion v1.2.5 -Server lhim@10.254.208.40
 #   .\scripts\deploy.ps1 v3.7.5 -Server ... -SkipUpload     # 包已在服务器上
 #   .\scripts\deploy.ps1 v3.7.5 -Server ... -Follow         # 发完持续跟日志
 #

@@ -467,7 +467,8 @@ AI 能力服务 $Version 服务器部署步骤（$arch，离线：只 load 不 b
    （原 .env 备份为 ai/.env.bak；包名被改过时用 VER=<版本> bash pm.sh upgrade ai <包路径> 显式指定）
    ★升级会【自动合并 .env】：新版模板新增的键自动补上；你的密钥与改过的值**不会被覆盖**。
      预览： bash pm.sh env-merge ai --dry-run        备份： ai/.env.bak.<时间戳>（保留最近 5 份）
-   ★开发机一条龙（上传→合并→升级→状态→拉日志）： .\scripts\deploy.ps1 <新版本> -Project ai -Server lhim@<AI服务器>
+   ★开发机一条龙（上传→合并→升级→状态→拉日志）： .\scripts\deploy.ps1 -Project ai -AiVersion <新版本> -Server lhim@<AI服务器>
+     （或菜单： pwsh -NoProfile -File .\scripts\pm.ps1；回滚： bash pm.sh rollback ai --to <旧版本>）
    ⚠WORK_DIR 卷（默认 ai/work，可用 AI_WORK_DIR 改）存的是文档库 / 切片 / 向量缓存：都是可重建物，
      但别误删（删了要把附件重新 OCR 一遍）；双机主系统时 AI 只集中部署一台，两边各跑会让索引各自演化（手册 §8.3）。
 
@@ -665,6 +666,7 @@ PM $Version 服务器部署步骤（$arch，离线：只 load 不 build）
    ★升级会【自动合并 .env】：新版模板新增的键自动补上；你的密钥与改过的值**不会被覆盖**。
      预览： bash pm.sh env-merge main --dry-run        备份： main/.env.bak.<时间戳>（保留最近 5 份）
    ★开发机一条龙（上传→合并→升级→状态→拉日志）： .\scripts\deploy.ps1 <新版本> -Project main -Server lhim@<服务器>
+     （或菜单： pwsh -NoProfile -File .\scripts\pm.ps1；回滚： bash pm.sh rollback main --to <旧版本>）
 
 6) 回滚（如需）
    改 main/.env 的 IMAGE_TAG 回上一版本号 → cd /home/lhim/pm && bash pm.sh restart main
