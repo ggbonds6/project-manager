@@ -139,6 +139,10 @@ function Test-PmSsh {
     }
 }
 
+function Get-PmToolsDir { return (Join-Path (Get-PmRepoRoot) 'dist\pm-tools') }
+
+function Get-PmToolsScript { return (Join-Path (Get-PmToolsDir) 'pm.sh') }
+
 function Resolve-PmPackage {
     param(
         [string]$Version,

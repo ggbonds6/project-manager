@@ -48,18 +48,32 @@ function Invoke-PmUpload {
     if ($mk.ExitCode -ne 0) { throw ('远端目录创建失败：' + $Target.RemoteRoot) }
     Write-PmInfo ('远端部署根：' + $Target.RemoteRoot)
 
+    # 部署工具（pm.sh）单独一份：有 dist/pm-tools 就上传覆盖（几十 KB，保证工具与服务端一致）；
+    # 没有就沿用服务器上已有的，但必须确认它存在——否则后面的 upgrade 一定跑不起来。
+    $tools = Get-PmToolsScript
+    if (Test-Path -LiteralPath $tools -PathType Leaf) {
+        Write-PmInfo '上传部署工具：dist/pm-tools/pm.sh'
+        $r = Invoke-PmScp -Target $Target -LocalPath $tools -Recurse
+        if ($r.ExitCode -ne 0) { throw '上传 pm.sh 失败' }
+    }
+    else {
+        $probe = Invoke-PmSsh -Target $Target -Command ("test -f '" + $Target.RemoteRoot + "/pm.sh' && echo PM_SH_OK") -Capture
+        if (($probe.Output -join "`n") -notmatch 'PM_SH_OK') {
+            throw '服务器上没有 pm.sh，本地也没有 dist/pm-tools/pm.sh：先执行 make-release.ps1 -Project tools'
+        }
+        Write-PmWarn '未找到 dist/pm-tools，沿用服务器上已有的 pm.sh（版本可能偏旧）'
+    }
+
     foreach ($p in (Get-PmProjectList $Project)) {
         $v = $Versions[$p]
         if ([string]::IsNullOrWhiteSpace($v)) { throw ('缺少 ' + $p + ' 的版本号') }
         $pkg = Resolve-PmPackage -Version $v -Project $p -Arch $Target.Arch
         if (-not $pkg.Ready) { throw ('找不到发布包：' + $pkg.TarLocal + '（先执行构建）') }
         Write-PmInfo ('上传 ' + $p + ' ' + $v + '（' + $pkg.Dir + '）')
-        $r = Invoke-PmScp -Target $Target -LocalPath (Join-Path $pkg.Dir 'pm.sh') -Recurse
-        if ($r.ExitCode -ne 0) { throw '上传 pm.sh 失败' }
         $r = Invoke-PmScp -Target $Target -LocalPath (Join-Path $pkg.Dir $p) -Recurse
         if ($r.ExitCode -ne 0) { throw ('上传 ' + $p + ' 目录失败') }
     }
-    Write-PmOk '上传完成（服务器上的 .env 与旧 releases 不会被删除）'
+    Write-PmOk '上传完成（.env 与旧 releases 不会被删除）'
 }
 
 function Invoke-PmDeploy {
@@ -144,6 +158,12 @@ function Test-PmEnvironment {
     param([pscustomobject]$Target, [hashtable]$Versions = @{})
 
     Write-PmInfo ('PowerShell：' + $PSVersionTable.PSVersion.ToString() + '（要求 7.x）')
+    if (Test-Path -LiteralPath (Get-PmToolsScript) -PathType Leaf) {
+        Write-PmOk '部署工具就绪：dist/pm-tools/pm.sh'
+    }
+    else {
+        Write-PmWarn '部署工具缺失：dist/pm-tools/pm.sh（先执行 make-release.ps1 -Project tools）'
+    }
     foreach ($p in @('main', 'ai')) {
         $v = $Versions[$p]
         if ([string]::IsNullOrWhiteSpace($v)) { continue }
@@ -160,7 +180,7 @@ function Test-PmEnvironment {
     }
     Write-PmOk ('SSH 可用：' + $Target.Server)
 
-    $r = Invoke-PmSsh -Target $Target -Command ("cd '" + $Target.RemoteRoot + "' && docker compose version && bash pm.sh help | head -1") -Capture
+    $r = Invoke-PmSsh -Target $Target -Command ("cd '" + $Target.RemoteRoot + "' && docker compose version && bash pm.sh version") -Capture
     foreach ($line in $r.Output) { Write-Host ('     ' + $line) }
     if ($r.ExitCode -ne 0) {
         Write-PmWarn '远端检查未通过：确认部署根存在、pm.sh 已上传、docker compose v2 可用'

@@ -121,6 +121,11 @@ function Get-VersionMap {
 
 # ── 菜单动作 ────────────────────────────────────────────────
 function Do-Build {
+    # 部署工具包没有镜像、秒级完成：顺手刷新，避免"应用更新了但服务器上的 pm.sh 还是旧的"
+    $make = Join-Path (Get-PmRepoRoot) 'scripts\make-release.ps1'
+    Write-PmInfo '刷新部署工具包（dist/pm-tools）'
+    & pwsh -NoProfile -File $make -Project tools
+    if ($LASTEXITCODE -ne 0) { throw '构建部署工具包失败' }
     Invoke-PmBuild -Versions (Get-VersionMap) -Project $script:Cfg.Project -Fast:$Fast
 }
 

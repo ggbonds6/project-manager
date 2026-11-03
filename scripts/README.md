@@ -18,7 +18,7 @@
 | `local/`（**已 gitignore**） | 两个**本机启动助手**（`start-project-local.cmd` / `stop-project-local.cmd`，双击可用）。⚠️ **密钥类一律放仓库外**：数据库导出与口令清单在 `E:\env\pm-local\export\` | 本机 |
 | 根目录 `start-dev.cmd` / `stop-dev.cmd` | 一键启动/停止的**通用入口**（转发到 `deploy/windows/`） | 开发机（双击即用） |
 
-> 生产服务器上**只有发布包里的 `pm.sh` + 两个运行目录**（部署根 `pm/`：`main/` = 主系统、`ai/` = AI 能力服务，
+> 生产服务器上**只有 `pm.sh` + 两个运行目录**（部署根 `pm/`：`main/` = 主系统、`ai/` = AI 能力服务，
 > 各自只要 `docker-compose.yml` + `.env`）——服务器不存源码，也不需要本目录其他任何脚本。详见 §4.1。
 
 ### 0.2 Shell 要求（**先看这条，否则会白折腾**）
@@ -103,7 +103,8 @@
 | 本地测试部署（镜像模式，前后端） | `deploy\docker\` 下按 `deploy/README.md` §2 | cmd | 本机 Docker Desktop；前端对外端口见 `.env` 的 `WEB_PORT`（本机约定 8088） |
 | 本地测试部署（AI 服务） | `docker compose -f ai-backend/docker-compose.yml up -d --build`（等价脚本：`.\scripts\dev-reload.ps1 -Project ai`） | cmd / PowerShell | 镜像 `pm-ai-backend:local`，卷 `./work:/app/work` |
 | 迭代自测（改完代码重建镜像） | 主系统：`.\scripts\dev-reload.ps1 [all\|backend\|frontend]`<br>AI 服务：`.\scripts\dev-reload.ps1 -Project ai` | PowerShell | **按需执行，不主动跑**（约定 ①） |
-| 发版打包（主系统，两个镜像都重建） | `.\scripts\make-release.ps1 v3.x.y` | PowerShell | 产出 `dist/pm-release-v3.x.y/`（镜像 + compose + `.env.example` + `pm.sh`） |
+| 发版打包（主系统，两个镜像都重建） | `.\scripts\make-release.ps1 v3.x.y` | PowerShell | 产出 `dist/pm-release-v3.x.y/`（镜像 + compose + `.env.example`；**不含 pm.sh**） |
+| 打包部署工具（独立） | `.\scripts\make-release.ps1 -Project tools` | PowerShell | 产出 `dist/pm-tools/`（pm.sh + 部署说明，无版本号；应用包不再带 pm.sh） |
 | 发版打包（主系统，**只重建改动的那一端**） | `.\scripts\make-release.ps1 v3.x.y -Only backend`<br>`.\scripts\make-release.ps1 v3.x.y -Only frontend -ReuseTag v3.x.x` | PowerShell | 没改动的那一端用 `docker tag` 复用本机已有镜像；**发布包内容与完整构建完全一致**；与 `SKIP_BUILD=1` 互斥（详见 §2.1） |
 | 发版打包（AI 能力服务，**独立发版**） | `.\scripts\make-release.ps1 v1.x.y -Project ai` | PowerShell | 产出 `dist/pm-ai-release-v1.x.y/`（AI 镜像 + compose + `.env.example` + AI 部署步骤；不含主系统的任何文件） |
 | 服务器首次部署 | `bash pm.sh start`（或按 `docs/部署与发布全流程手册.md` §3~§5 手工） | 服务器 bash | 部署根 `pm/` 下放 `pm.sh`，`main/`、`ai/` 各放 `docker-compose.yml` + `.env`；详见 §4.1 |
@@ -145,15 +146,17 @@
 
 | 命令 | 产出目录 | 内容 |
 | --- | --- | --- |
-| `make-release.ps1 <版本>` | `dist/pm-release-<版本>/` | `pm-images-<arch>-<版本>.tar.gz`（**backend + frontend 两个镜像**）、`docker-compose.yml`、`.env.example`（预填 `IMAGE_TAG`）、`pm.sh`（两个项目共用的服务器入口）、`服务器部署步骤.txt` |
-| `make-release.ps1 <版本> -Project ai` | `dist/pm-ai-release-<版本>/` | `pm-ai-images-<arch>-<版本>.tar.gz`（只有 AI 镜像）、`docker-compose.yml`（← `ai-backend/docker-compose.deploy.yml`，**包内已改名，服务器不用再 mv**）、`.env.example`（预填 `AI_IMAGE_TAG`）、`pm.sh`（同一份入口脚本）、`服务器部署步骤-ai.txt` |
+| `make-release.ps1 <版本>` | `dist/pm-release-<版本>/` | `main/` 下：`pm-images-<arch>-<版本>.tar.gz`（**backend + frontend 两个镜像**）、`docker-compose.yml`、`.env.example`（预填 `IMAGE_TAG`）、`服务器部署步骤.txt`。**不含 pm.sh**（由工具包提供） |
+| `make-release.ps1 <版本> -Project ai` | `dist/pm-ai-release-<版本>/` | `ai/` 下：`pm-ai-images-<arch>-<版本>.tar.gz`（只有 AI 镜像）、`docker-compose.yml`（← `ai-backend/docker-compose.deploy.yml`，**包内已改名，服务器不用再 mv**）、`.env.example`（预填 `AI_IMAGE_TAG`）、`服务器部署步骤-ai.txt`。**不含 pm.sh** |
+| `make-release.ps1 -Project tools` | `dist/pm-tools/` | `pm.sh`（**服务器唯一入口**）+ `部署说明.txt`；固定目录、无版本号，工具升级单独重传 |
 
 > **退出码约定**：参数非法或语义冲突 = **2**（例：`-Only` 配 `-Project ai`、`-Only` 配 `SKIP_BUILD=1`、`-ReuseTag` 没配 `-Only`、平台写法不支持）；缺文件 / 本机缺镜像 = **1**；构建失败 = 透传 docker 的退出码。
 > **`-Only` 的语义**：只省掉「没改动那一端」的构建时间，**发布包内容与默认行为完全一致**（包里仍是两个镜像、同一个 `<版本>` tag，服务器端零额外操作）。
 > 复用来的镜像会先做**架构校验**（与 `[平台]` 不一致立即报错），并打印实际来源（例：`复用镜像：pm-frontend:v3.6.1  →（docker tag）→  pm-frontend:v3.6.2`）；一个可复用的 tag 都没有时报错并提示「先完整构建一次，或用 `-ReuseTag` 指定」；且**来源校验在构建之前**完成——`-ReuseTag` 写错会立刻退出，不会白等一轮构建。
 > **AI 发布包不含**主系统的 `docker-compose.yml`/`.env.example`，也不含主系统镜像；同理主系统发布包不含 AI 镜像（见部署手册 §8）。
-> 但 **`pm.sh` 是两套发布物共用的同一个入口脚本**（内容完全一致）：它放在部署根目录 `pm/` 下，`main/`、`ai/` 是它的两个子目录，
-> 所以两套发布包会携带同一份 `pm.sh`，谁先解包先放上去都一样。**服务器上的最终布局**（`pm/main/`、`pm/ai/`，各含 `releases/`）见 §4.1。
+> **`pm.sh` 已经从应用包中剥离**，由 `dist/pm-tools/` 单独分发：服务器部署根下只保留一份，
+> 不会出现"主系统包的 pm.sh 覆盖 AI 包的"。**首次部署顺序：先传工具包 → 再传应用包**；
+> 之后应用发版不用重传工具（除非 `pm.sh` 本身改了）。**服务器上的最终布局**（`pm/main/`、`pm/ai/`，各含 `releases/`）见 §4.1。
 
 ### 2.2 演示数据
 
@@ -234,7 +237,7 @@ AI 分支的前置条件与主系统不同：`dev-reload.ps1 -Project ai` 要求
 | `deploy/windows/start-dev.cmd`、`stop-dev.cmd` | 源码模式启动/停止（本地开发）；根目录同名 `.cmd` 是通用入口 |
 | `deploy/docker/Dockerfile.backend`、`Dockerfile.frontend` | 生产镜像（构建上下文＝仓库根） |
 | `deploy/docker/docker-compose.deploy.yml` | **服务器用编排**：无 `build:` + `pull_policy: never`（发布包里改名为 `docker-compose.yml`） |
-| `scripts/pm.sh`（发布包 → 服务器部署根 `pm/` 下） | **主系统与 AI 能力服务共用的服务器唯一入口**：`start` / `stop` / `restart` / `status` / `logs` / `upgrade` / `help`（详见 §4.1） |
+| `scripts/pm.sh`（由 `dist/pm-tools/` 单独分发 → 服务器部署根 `pm/` 下） | **主系统与 AI 能力服务共用的服务器唯一入口**：`start` / `stop` / `restart` / `status` / `logs` / `env-merge` / `upgrade` / `history` / `rollback` / `menu` / `version`（详见 §4.1） |
 | `ai-backend/Dockerfile`、`ai-backend/docker-compose.yml`、`ai-backend/docker-compose.deploy.yml` | AI 服务镜像；本地编排（**含 `build:`**，上下文＝仓库根）；**服务器专用编排**（无 `build:` + `pull_policy: never`，发布包里改名为 `docker-compose.yml`）。AI 服务**独立发版**，不在主系统发布包内（出包见 §2.1 的 `-Project ai`） |
 
 ### 4.1 服务器唯一入口 `scripts/pm.sh`

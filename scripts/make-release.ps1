@@ -18,14 +18,16 @@
 #      .\scripts\make-release.ps1 v1.0.0 -Project ai linux/amd64    # 平台参数与主系统同款（第二位置参数）
 #      ★-Project ai 不认 -Only / -ReuseTag（那是主系统语义）→ 明确报错 exit 2，不会静默忽略。
 #
+#   ③ 部署工具包（-Project tools；产物 dist/pm-tools/，**不需要版本号**）：
+#      .\scripts\make-release.ps1 -Project tools                    # 只打包 pm.sh（几十 KB）
+#      ★应用包（main/ai）不再带 pm.sh；服务器部署根下只保留这一份，先传工具再传应用。
+#
 # 环境变量：
 #   SKIP_BUILD=1   跳过构建，直接打包本机已存在的同版本镜像（快速重打包）
 #   DOCKER=...     指定 docker 可执行文件（默认先查 PATH，再查 Docker Desktop 安装目录）
 #
 # 产出（主系统）：dist/pm-release-<版本>/
 #   ★按服务器布局产出「一个部署根 + 两个隔离项目」，上传后落地即符合布局（服务器上不用再 mkdir/cp/mv）：
-#   ├─ pm.sh                              ← 复制 scripts/pm.sh：服务器唯一入口
-#   │                                       （start/stop/restart/status/logs/upgrade；取代了旧的 pm-upgrade.sh）
 #   └─ main/                              ← 主系统运行目录（= 服务器 <部署根>/main）
 #       ├─ docker-compose.yml             服务器专用编排（无 build 段）
 #       ├─ .env.example                   .env 模板（IMAGE_TAG 已预填本次版本）
@@ -33,14 +35,19 @@
 #       └─ releases/pm-images-<arch>-<版本>.tar.gz     镜像包（含 pm-backend + pm-frontend）
 #
 # 产出（AI 能力服务）：dist/pm-ai-release-<版本>/
-#   ├─ pm.sh                              ← 同一份 scripts/pm.sh（两套包都带，重复上传无害）
 #   └─ ai/                                ← AI 运行目录（= 服务器 <部署根>/ai）
 #       ├─ docker-compose.yml             ← 复制 ai-backend/docker-compose.deploy.yml（包内已改名，服务器不用再 mv）
 #       ├─ .env.example                   ← 复制 ai-backend/.env.example（含 AI_IMAGE_TAG 预填）
 #       ├─ 服务器部署步骤-ai.txt           照做即可
 #       └─ releases/pm-ai-images-<arch>-<版本>.tar.gz  镜像包（只含 pm-ai-backend）
-#   ★两套包各自只含自己那一半（主系统包不含 ai/，AI 包不含 main/），但都带 pm.sh 且都落在部署根下，
-#     所以两套包可以先后上传到同一台服务器的同一个部署根，互不覆盖（见部署手册 §8）。
+#
+# 产出（部署工具）：dist/pm-tools/        ← 固定目录，不带版本号
+#   ├─ pm.sh                              ← 服务器唯一入口（start/stop/restart/status/logs/
+#   │                                       env-merge/upgrade/history/rollback/menu）
+#   └─ 部署说明.txt
+#   ★pm.sh **不再随应用包分发**：服务器部署根下只保留一份，避免 main/ai 两套包各带一份、
+#     互相覆盖；工具升级与应用升级因此解耦（工具改了就重传这几十 KB）。
+#   ★首次部署顺序：先传 dist/pm-tools/ → 再传应用包（见部署手册 §3）。
 #
 # 前置条件：Docker Desktop 已启动；构建 arm64 需先装 QEMU 模拟（只需一次）：
 #   docker run --privileged --rm tonistiigi/binfmt --install arm64
@@ -213,21 +220,90 @@ function Show-ReleaseTree([string]$Root) {
 }
 
 # ── 参数校验（一律在"动 docker"之前完成；退出码：参数非法 = 2，缺文件/缺镜像 = 1）──
-if ([string]::IsNullOrEmpty($Version)) {
+# -Project tools：只打包「部署工具」（pm.sh）。工具不按应用版本走，产物固定 dist/pm-tools/，
+# 所以它不需要版本号；两套应用包也不再各自携带 pm.sh（避免两份副本谁覆盖谁的疑问）。
+$isToolsPack = ($Project -ceq 'tools')
+
+if (-not $isToolsPack -and [string]::IsNullOrEmpty($Version)) {
     [Console]::Error.WriteLine('用法: scripts/make-release.ps1 <版本> [平台] [-Project main|ai] [-Only backend|frontend|both] [-ReuseTag <旧版本>]')
     [Console]::Error.WriteLine('  主系统（默认）：scripts/make-release.ps1 v3.6.2 [linux/arm64|linux/amd64] [-Only backend|frontend] [-ReuseTag v3.6.1]')
     [Console]::Error.WriteLine('  AI 能力服务：  scripts/make-release.ps1 v1.0.0 -Project ai [linux/arm64|linux/amd64]')
+    [Console]::Error.WriteLine('  部署工具包：   scripts/make-release.ps1 -Project tools   （产出 dist/pm-tools/，无版本号）')
     [Console]::Error.WriteLine('  跳过构建：     $env:SKIP_BUILD=''1''; scripts/make-release.ps1 v3.6.2')
     exit 1
 }
 
-if ($Project -cne 'main' -and $Project -cne 'ai') {
-    Write-Host "[FAIL] -Project 只能是 main | ai（当前：$Project）"
+if ($Project -cne 'main' -and $Project -cne 'ai' -and -not $isToolsPack) {
+    Write-Host "[FAIL] -Project 只能是 main | ai | tools（当前：$Project）"
+    exit 2
+}
+if ($isToolsPack -and ($PSBoundParameters.ContainsKey('Only') -or $PSBoundParameters.ContainsKey('ReuseTag'))) {
+    Write-Host '[FAIL] -Project tools 不支持 -Only / -ReuseTag（工具包没有镜像）'
     exit 2
 }
 if ($Only -cne 'both' -and $Only -cne 'backend' -and $Only -cne 'frontend') {
     Write-Host "[FAIL] -Only 只能是 backend | frontend | both（当前：$Only）"
     exit 2
+}
+
+# ============================================================
+# 分支 T：部署工具包（-Project tools）
+#   · 产物固定 dist/pm-tools/（不按应用版本分目录）：服务器上只需要一份 pm.sh
+#   · 内容：pm.sh + 部署说明.txt；主系统包与 AI 包都不再携带 pm.sh
+#   · 优点：工具升级与应用升级解耦；先传工具、再传应用，顺序明确，不存在"谁覆盖谁"
+# ============================================================
+if ($isToolsPack) {
+    $srcPm = Join-Path $repoRoot 'scripts\pm.sh'
+    if (-not (Test-Path -LiteralPath $srcPm -PathType Leaf)) {
+        Write-Host "[FAIL] 缺少 scripts/pm.sh，无法产出部署工具包"
+        exit 1
+    }
+    $toolVersion = 'unknown'
+    $hit = Select-String -LiteralPath $srcPm -Pattern '^readonly PM_TOOL_VERSION="([^"]+)"' | Select-Object -First 1
+    if ($hit) { $toolVersion = $hit.Matches[0].Groups[1].Value }
+
+    $out = 'dist/pm-tools'
+    if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
+    New-Item -ItemType Directory -Path $out -Force | Out-Null
+    Copy-Item -LiteralPath $srcPm -Destination (Join-Path $out 'pm.sh') -Force
+
+    $readme = @"
+部署工具包（pm.sh）—— 主系统与 AI 能力服务共用的【服务器唯一入口】
+=====================================================
+本包很小，只有一份脚本。它不随应用版本走：升级应用时不用重传，pm.sh 自身改动时才重新打包上传。
+
+1) 放到哪
+   部署根： /home/lhim/pm/pm.sh
+   （pm.sh 按【自身位置】推导部署根与两个项目目录，放到哪就管哪）
+
+2) 首次部署顺序（重要）
+   ① 先传本工具包 → /home/lhim/pm/pm.sh
+   ② 再传主系统包 main/ 与 AI 包 ai/（两个应用包都不再带 pm.sh）
+   ③ cd /home/lhim/pm && bash pm.sh menu       # 或 bash pm.sh start
+
+3) 常用命令
+   bash pm.sh menu                              # 菜单：状态/启停/日志/env 合并/升级/回滚/历史
+   bash pm.sh status | start | stop | restart
+   bash pm.sh logs main|ai
+   bash pm.sh env-merge main --dry-run          # 预览 .env 会怎么变（不写文件、不打印密钥）
+   bash pm.sh upgrade main main/releases/pm-images-aarch64-<版本>.tar.gz
+   bash pm.sh history main ; bash pm.sh rollback main --to <版本>
+   bash pm.sh version                           # 打印工具版本（当前 $toolVersion）
+
+4) 为什么单独成包
+   · 应用包只装应用（main/ 或 ai/），工具只有一份 —— 不会再出现"主系统包的 pm.sh 覆盖 AI 包的"；
+   · 工具升级与应用升级解耦：pm.sh 改了才重传（几十 KB），应用照常各自发版；
+   · 新服务器上"先工具、后应用"，顺序明确，不会出现"包解完却没有入口脚本"。
+
+5) 注意
+   · 服务器上只需要【一份】pm.sh；历史版本包里的 pm.sh 可以删掉，别留在子目录里误用；
+   · 升级/回滚/合并 .env 的行为见 docs/部署与发布全流程手册.md §4。
+"@
+    [System.IO.File]::WriteAllText((Join-Path $out '部署说明.txt'), ($readme -replace "`r`n", "`n"), [System.Text.UTF8Encoding]::new($false))
+
+    Write-Host "[OK] 已生成部署工具包：$out/（pm.sh 工具版本 $toolVersion）"
+    Show-ReleaseTree $out
+    exit 0
 }
 
 # 是否"显式"给了 -Only（-Only both 等于默认行为，不算单边复用）
@@ -363,14 +439,8 @@ if ($Project -ceq 'ai') {
     Get-Item -LiteralPath $tarGz | ForEach-Object { Write-Host ("{0,8:N1} MB  {1}" -f ($_.Length / 1MB), $_.FullName) }
 
     Write-Host '[4/5] 复制部署文件'
-    # 服务器唯一入口脚本（部署根下执行：bash pm.sh start|stop|status|logs|upgrade）：
-    # 两套发布包都带同一份 pm.sh，先传主系统包再传 AI 包时会被同名覆盖，内容相同、无害。
-    # ★守卫保留（文件不在时不中断打包），但会告警——缺了它服务器上就没有统一入口。
-    if (Test-Path -LiteralPath 'scripts/pm.sh') {
-        Copy-Item -LiteralPath 'scripts/pm.sh' -Destination $out -Force
-    } else {
-        Write-Host '[WARN] 未找到 scripts/pm.sh：发布包会缺少服务器唯一入口脚本（请确认仓库完整）'
-    }
+    # pm.sh 不在应用包里：它由「部署工具包」（-Project tools → dist/pm-tools/）单独分发，
+    # 服务器部署根下只保留一份，避免 main/ai 两套包各带一份、互相覆盖。
     # 服务器专用编排（无 build 段、pull_policy: never）：服务器运行目录里不需要任何源码
     # ★包内直接改名为 docker-compose.yml → 服务器上不需要再 mv docker-compose.deploy.yml docker-compose.yml
     Copy-Item -LiteralPath $aiComposeDeploy -Destination (Join-Path $outAi 'docker-compose.yml') -Force
@@ -398,7 +468,7 @@ AI 能力服务 $Version 服务器部署步骤（$arch，离线：只 load 不 b
 【本包已按「一个部署根 + 两个隔离项目」的布局产好：上传后落地即符合布局，服务器上不需要再 mkdir/cp/mv】
 
     /home/lhim/pm/                       ← 部署根 = pm.sh 所在目录（pm.sh 按自身位置推导，不硬编码 /home/lhim）
-     ├─ pm.sh                            ← 唯一入口：start / stop / restart / status / logs / upgrade
+     ├─ pm.sh                            ← 唯一入口（由「部署工具包」dist/pm-tools/ 提供；应用包不带）
      ├─ main/                            ← 主系统运行目录（由 dist/pm-release-<版本>/ 上传；只发 AI 时可能不存在）
      └─ ai/                              ← AI 能力服务运行目录（本包内容）
          ├─ docker-compose.yml            服务器专用编排（无 build 段、pull_policy: never）
@@ -408,14 +478,16 @@ AI 能力服务 $Version 服务器部署步骤（$arch，离线：只 load 不 b
          └─ releases/pm-ai-images-${arch}-${Version}.tar.gz
 服务器上【不需要源码】，也不在服务器上构建。
 
+0) 前置：服务器上要有 pm.sh（一次性；应用包不再携带）
+   scp -r dist/pm-tools/pm.sh lhim@<AI服务器>:/home/lhim/pm/
+   已有就跳过；确认： cd /home/lhim/pm && bash pm.sh version
+
 1) 上传（开发机执行）
    ssh lhim@<AI服务器> 'mkdir -p /home/lhim/pm'
    scp -r $out/* lhim@<AI服务器>:/home/lhim/pm/
-   ★包里的 ai/ 整体落到 /home/lhim/pm/ai/，与主系统包的 main/ 各占一个目录、【互不覆盖】；
-     pm.sh 落在 /home/lhim/pm/pm.sh（两套包带的是同一份 pm.sh，重复上传无害）。
-   ★Windows 上若 * 没被展开，分两次传即可（内容一样）：
-       scp -r $out/pm.sh lhim@<AI服务器>:/home/lhim/pm/
-       scp -r $out/ai    lhim@<AI服务器>:/home/lhim/pm/
+   ★包里的 ai/ 整体落到 /home/lhim/pm/ai/，与主系统包的 main/ 各占一个目录、【互不覆盖】。
+   ★Windows 上若 * 没被展开，直接传目录即可：
+       scp -r $out/ai lhim@<AI服务器>:/home/lhim/pm/
 
 2) 服务器配置 .env（首次；必须放在 ai/docker-compose.yml 同目录）
    cd /home/lhim/pm/ai
@@ -578,14 +650,8 @@ try {
 Get-Item -LiteralPath $tarGz | ForEach-Object { Write-Host ("{0,8:N1} MB  {1}" -f ($_.Length / 1MB), $_.FullName) }
 
 Write-Host '[4/5] 复制部署文件'
-# 服务器唯一入口脚本（部署根下执行：bash pm.sh start|stop|status|logs|upgrade）：
-# 取代了旧的 pm-upgrade.sh（已从仓库删除，不再复制）。两套发布包都带同一份 pm.sh，重复上传无害。
-# ★守卫保留（文件不在时不中断打包），但会告警——缺了它服务器上就没有统一入口。
-if (Test-Path -LiteralPath 'scripts/pm.sh') {
-    Copy-Item -LiteralPath 'scripts/pm.sh' -Destination $out -Force
-} else {
-    Write-Host '[WARN] 未找到 scripts/pm.sh：发布包会缺少服务器唯一入口脚本（请确认仓库完整）'
-}
+# pm.sh 不在应用包里：由「部署工具包」（-Project tools → dist/pm-tools/）单独分发，
+# 服务器部署根下只保留一份（取代了旧的 pm-upgrade.sh，后者已从仓库删除）。
 # 服务器专用编排（无 build 段）：服务器运行目录里不需要任何源码
 Copy-Item -LiteralPath 'deploy/docker/docker-compose.deploy.yml' -Destination (Join-Path $outMain 'docker-compose.yml') -Force
 Copy-Item -LiteralPath 'deploy/docker/.env.example' -Destination $outMain -Force
@@ -603,7 +669,7 @@ PM $Version 服务器部署步骤（$arch，离线：只 load 不 build）
 【本包已按「一个部署根 + 两个隔离项目」的布局产好：上传后落地即符合布局，服务器上不需要再 mkdir/cp/mv】
 
     /home/lhim/pm/                       ← 部署根 = pm.sh 所在目录（pm.sh 按自身位置推导，不硬编码 /home/lhim）
-     ├─ pm.sh                            ← 唯一入口：start / stop / restart / status / logs / upgrade
+     ├─ pm.sh                            ← 唯一入口（由「部署工具包」dist/pm-tools/ 提供；应用包不带）
      ├─ main/                            ← 主系统运行目录（本包内容）
      │   ├─ docker-compose.yml            服务器专用编排（无 build 段）
      │   ├─ .env.example                  .env 模板（IMAGE_TAG 已预填 $Version）
@@ -611,14 +677,16 @@ PM $Version 服务器部署步骤（$arch，离线：只 load 不 build）
      │   └─ releases/pm-images-${arch}-${Version}.tar.gz
      └─ ai/                              ← AI 能力服务运行目录（由 dist/pm-ai-release-<版本>/ 上传；没部署 AI 就没有这个目录）
 
+0) 前置：服务器上要有 pm.sh（一次性；应用包不再携带）
+   scp -r dist/pm-tools/pm.sh lhim@<服务器>:/home/lhim/pm/
+   已有就跳过；确认： cd /home/lhim/pm && bash pm.sh version
+
 1) 上传（开发机执行；两台服务器各一份）
    ssh lhim@<服务器> 'mkdir -p /home/lhim/pm'
    scp -r $out/* lhim@<服务器>:/home/lhim/pm/
-   ★包里的 main/ 整体落到 /home/lhim/pm/main/，与 AI 包的 ai/ 各占一个目录、【互不覆盖】；
-     pm.sh 落在 /home/lhim/pm/pm.sh（两套包带的是同一份 pm.sh，重复上传无害）。
-   ★Windows 上若 * 没被展开，分两次传即可（内容一样）：
-       scp -r $out/pm.sh  lhim@<服务器>:/home/lhim/pm/
-       scp -r $out/main   lhim@<服务器>:/home/lhim/pm/
+   ★包里的 main/ 整体落到 /home/lhim/pm/main/，与 AI 包的 ai/ 各占一个目录、【互不覆盖】。
+   ★Windows 上若 * 没被展开，直接传目录即可：
+       scp -r $out/main lhim@<服务器>:/home/lhim/pm/
 
 2) 服务器配置 .env（首次；放在 main/docker-compose.yml 同目录）
    cd /home/lhim/pm/main

@@ -55,6 +55,9 @@ MAIN_DIR="$BASE/main"
 AI_DIR="$BASE/ai"
 readonly BASE MAIN_DIR AI_DIR
 
+# 部署工具自身的版本（与应用版本解耦：pm.sh 独立成包，只在脚本改动时重传）
+readonly PM_TOOL_VERSION="1.0.0"
+
 readonly HEALTH_RETRIES=20   # 健康检查最多轮询次数
 readonly HEALTH_INTERVAL=3   # 轮询间隔（秒）→ 约 3s × 20 = 60s，够 JVM 冷启动
 
@@ -966,7 +969,7 @@ cmd_rollback() { # <main|ai> [--to <版本>] [--yes]
 cmd_menu() {
   local choice p t
   while true; do
-    printf '\n=== PM 服务器部署入口 ===\n'
+    printf '\n=== PM 服务器部署入口（pm.sh %s）===\n' "$PM_TOOL_VERSION"
     printf '部署根：%s\n' "$BASE"
     printf '  1) 状态              2) 启动              3) 停止\n'
     printf '  4) 重启              5) 日志（跟踪）      6) 预览 .env 合并\n'
@@ -1162,7 +1165,7 @@ cmd_upgrade() { # <main|ai> <镜像包>
 # 10. 用法说明
 # ============================================================
 usage() {
-  printf 'pm.sh —— PM 主系统 + AI 能力服务 共用的服务器唯一入口（bash）\n'
+  printf 'pm.sh —— PM 主系统 + AI 能力服务 共用的服务器唯一入口（bash；工具版本 %s）\n' "$PM_TOOL_VERSION"
   printf '部署根目录 BASE = %s\n\n' "$BASE"
   cat <<'EOF'
 用法: bash pm.sh <子命令> [参数...]
@@ -1181,6 +1184,7 @@ usage() {
   rollback <main|ai> [--to <版本>] [--yes]
                               回滚：切回该版本镜像 + 原样恢复当时的 .env + 重启（不写 --to 则交互选择）
   menu                        交互菜单（状态/启停/日志/env 合并/升级/回滚/历史）
+  version                     打印部署工具版本（与应用版本解耦）
   help                        显示本说明
   <镜像包>                    等价于 upgrade main <镜像包>（兼容旧习惯；
                               若包名是 pm-ai-images-* 则拒绝，并提示改用 upgrade ai）
@@ -1240,6 +1244,7 @@ case "$cmd" in
   rollback) cmd_rollback "$@" ;;
   menu)     cmd_menu ;;
   upgrade) cmd_upgrade "$@" ;;
+  version|-v|--version) printf 'pm.sh %s（部署工具；主系统与 AI 能力服务共用）\n' "$PM_TOOL_VERSION" ;;
   help|-h|--help) usage ;;
   *)
     # 兼容旧习惯： bash pm.sh <镜像包>  ==  bash pm.sh upgrade main <镜像包>

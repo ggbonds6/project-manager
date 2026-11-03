@@ -14,7 +14,7 @@
 | 附件存储 | 抽象 `AttachmentStorage`：默认本地盘，可切**华为 OBS**（`app.storage.type`）；归属分四类 `PROJECT` / `PROJECT_PHASE` / `CONTRACT` / `PAYMENT` |
 | 需求基线 | `docs/政府信息化项目管理系统-设计方案.md`（设计与实现同步稿，Q1–Q15 处置状态见 §11） |
 | 脚本清单 | `scripts/README.md`（发版打包 / 演示数据 / 开发机数据库工具） |
-| 当前版本 | **v3.7.5**（2026-11-03：`code-1.11/1.12` 部署自动化——`.env` 三态合并 + 一键发布 + 原子入口/菜单/回滚；同批 `code-1.9/1.10` 修 H1 跨线程并打通解析流水线上报） |
+| 当前版本 | **v3.7.5**（2026-11-03：`code-1.11~1.13` 部署自动化——`.env` 三态合并、原子入口/菜单/回滚、工具包与应用包解耦；同批 `code-1.9/1.10` 修 H1 跨线程并打通解析流水线上报） |
 | ai-backend | **`ai-1.2.5`**（2026-11-03）：Java 版 AI 能力服务（Spring Boot 3.3.5 / Java 17，**与主系统同栈**），**独立构建与部署**（默认 8100、独立镜像与发版，不动主系统）；附件解析 + 平台 OCR + 文档库/问答 + **检索链路（Embedding 召回 + Reranker 精排，向量后端可切 `local`/`opensearch`）** + **结构化引用 `citations`**（答案按 `[n]` 标注、可跳附件第 N 页）；接口 `/analyze`、`/documents`、`/upload-tasks`、`/chat`、`/admin/reindex`（全量重建索引，可中断续跑）；**发版链路与主系统对齐**（`make-release.ps1 -Project ai`，见 v3.6.2）；`code-1.6` 起切片改进默认关（`AI_CHUNK_IMPROVED=false`）；见 `ai-backend/README.md`。原 Python 版 `ai-service/` **已删除**（知识资产迁入 `ai-backend/docs/`） |
 | 仓库 | GitHub `ggbonds6/project-manager`（main 分支，全程 git 管理） |
 
@@ -91,6 +91,7 @@
 | code-1.10 | 2026-11-03 | **P1 上报链路打通：run_id 透传 + 开关固化 + 空阶段如实说明** | 主系统提交解析时带 `run-<taskId>` 与 `project_id`；AI 按主系统给的 run_id 上报五阶段/产物/终态（**没给就不上报并 WARN**，不再发注定 400 的请求）；`.env.example` 把 `AI_PIPELINE_ENABLED` 置 true 并写清令牌**双向**语义（主系统侧 fail closed）；流水线详情对"零阶段"给出三个自查点（**不伪造阶段行**）。`ai-backend` **300 例**、主系统 **265 例**全绿；本地桩端到端收到 5 阶段 + 5 产物 + 事件 + 终态，全部挂在 `/runs/run-7/` 下 | `ca10c36` |
 | code-1.11 | 2026-11-03 | **部署自动化：`.env` 三态合并 + 开发机一键发布** | `pm.sh` 新增 `env-merge` 并在 `upgrade` 时自动执行：模板新增键补齐、没改过的默认值跟随、**密钥与自定义值永不覆盖**、拓扑/存储/端口类不跟随、模板已删的键只报不删、改写前备份（留 5 份）；新增 `scripts/deploy.ps1`（scp → 远端 upgrade → status → 拉日志，`-Follow` 持续跟踪）；出包 `v3.7.5` / `v1.2.5` | `390fb2a` |
 | code-1.12 | 2026-11-03 | **部署入口重构：原子动作 + 双端菜单 + 可回滚** | 拆出 `scripts/lib/Pm.Tools.ps1`（ssh/scp 安全参数、脱敏、配置）与 `Pm.Actions.ps1`（构建/上传/升级/日志/回滚）；新增 `pm.ps1` 统一入口（**强制 PowerShell 7**、9 项菜单 + `-Action` 单步、主/AI **两条版本线**分开）；`pm.sh` 新增 `history/rollback/menu`：每次 upgrade 成功后记录**运行态 .env 快照**，回滚 = 切回该版本镜像 + 恢复当时的 .env + 重启 + 健康检查（回滚本身也可回滚）；`deploy.ps1` 退化为薄封装 | `e2d3d9e` |
+| code-1.13 | 2026-11-03 | **部署工具与应用包解耦：`pm.sh` 独立成包（`dist/pm-tools/`）** | `make-release.ps1 -Project tools` 产出**固定目录**（pm.sh + 部署说明，无版本号）；`main/`、`ai/` 应用包**不再携带 pm.sh**，服务器部署根下只保留一份，消除"两套包各带一份、后传覆盖"；`pm.sh` 新增 `PM_TOOL_VERSION` 与 `version` 子命令；`pm.ps1` 构建时顺手刷新工具包、上传时先传工具（缺失则明确报错）；手册/README/包内部署步骤同步"先工具、后应用" | `（回填）` |
 
 > 各迭代的完整交付说明见下方「各迭代明细」。
 
@@ -1810,6 +1811,18 @@
 - **验证**：`bash -n scripts/pm.sh` 通过；`bash:5` 容器回归——`history` 渲染、`rollback --to` 的候选选择/确认/快照恢复/切 tag/回滚前备份全部符合预期（用 stub docker 顶替，健康检查按预期失败）；`help` 与 `menu` 渲染正常。PowerShell 侧四个脚本经 Parser 校验无语法错；`pm.ps1 -Action doctor` 在假主机上正确报"包就绪 main v3.7.5 / ai v1.2.5 + SSH 不可用"并 **exit 1**；缺 `-AiVersion` 时给出可照做的提示；菜单可渲染并按 0 退出。
 - **未做（如实）**：没有在真实服务器上跑过菜单全流程（需目标机与免密登录）；`-Follow` 与 `-Project all` 同用时只跟 main（已提示）；`make-release.ps1` 仍为 Windows PowerShell 5.1 时代写法，本次由 `pwsh` 调用（未改写它，只验证了语法与调用参数）。
 - **提交**：`e2d3d9e`
+
+### code-1.13 — 部署工具与应用包解耦：`pm.sh` 独立成包（2026-11-03）
+
+- **起因**：`pm.sh` 之前被复制进 main 与 ai 两个应用包（内容相同）。同机部署时后传的会覆盖先传的，虽然"内容相同无害"，但存在**版本漂移**风险（只发 AI 包 → 带过去一份可能是旧的 pm.sh），也让"工具属于谁"说不清。
+- **结论**：工具与应用的**发布节奏不同**，应各自成包——工具固定目录 `dist/pm-tools/`（无版本号，改了才重传），应用包只装应用。**不做"一个总包"**：主系统 `v3.x` 与 AI `v1.x` 版本线不同，且两份镜像合计 ≈290 MB，只发一边也要传另一边，反而更慢更乱。
+- **改动**：`make-release.ps1` 新增 `-Project tools`（产物 `dist/pm-tools/{pm.sh, 部署说明.txt}`，不需要版本号，且在动 docker 之前就退出）；两个应用分支删除 pm.sh 拷贝，包内只剩 `main/` 或 `ai/`；包内「服务器部署步骤」增加第 0 步"先放 pm.sh"，并注明应用包不带。
+- **`pm.sh`**：新增 `PM_TOOL_VERSION`（当前 1.0.0）与 `version` 子命令，`help`/`menu` 标题都打印工具版本，便于判断服务器上那份是不是旧的。
+- **Windows 侧**：`pm.ps1` 的「构建」会顺手刷新工具包（秒级、无镜像）；「上传」先传 `dist/pm-tools/pm.sh`，本地没有该包时检查服务器是否已有 pm.sh，都没有则**直接报错并给出命令**（而不是等到 upgrade 时报 `pm.sh: No such file`）；`doctor` 增加"部署工具就绪"检查，并把远端 `pm.sh version` 打出来。
+- **验证**：`make-release.ps1 -Project tools` 产出 2 个文件（pm.sh 56 KB + 说明）；重打 v3.7.5 / v1.2.5 后两包根目录**只剩 `main/` / `ai/`**，包内步骤已含"先传工具"；五个 ps1 经 Parser 校验；`pm.ps1 -Action doctor` 输出"部署工具就绪 + main v3.7.5 / ai v1.2.5 包就绪 + SSH 不可用"并 exit 1。
+- **兼容**：服务器上已有的 pm.sh 不会被应用包覆盖（应用包已不带它）；老包里的 pm.sh 可留可删，只要部署根下那份是新的（`bash pm.sh version` 可核对）。
+- **未做（如实）**：没有在真机上跑"先工具后应用"的完整首次部署；`pm-tools` 不做版本目录（工具回滚靠 git 历史，不另设发布版本）。
+- **提交**：`（回填）`
 
 ## 功能完成度
 
