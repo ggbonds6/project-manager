@@ -45,4 +45,12 @@ public interface AttachmentStorage {
     default ObjectStat stat(String relKey) {
         return null;
     }
+
+    /**
+     * 删除对象（2026-11-04）：附件删除时物理文件一并删除（保留无意义）。
+     *
+     * @return true = 删除了文件；false = 对象本来就不存在
+     * @throws RuntimeException 删除失败（网络/权限）——调用方决定是否 best-effort
+     */
+    boolean delete(String relKey);
 }

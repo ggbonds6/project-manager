@@ -134,4 +134,15 @@ public class ObsAttachmentStorage implements AttachmentStorage {
             return null;
         }
     }
+
+    @Override
+    public boolean delete(String relKey) {
+        String fullKey = key(relKey);
+        try {
+            client.deleteObject(bucket, fullKey);
+            return true;
+        } catch (Exception e) {
+            throw new RuntimeException("OBS 删除附件失败[" + fullKey + "]: " + e.getMessage(), e);
+        }
+    }
 }

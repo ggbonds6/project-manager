@@ -40,6 +40,14 @@
 - **验证**：`mvn compile`（backend/ai-backend）✅；级联行为以出包部署后为准（删一个已解析附件 →
   OS 切片应减少、文档库列表不再显示）。
 - **提交**：`b3b1677`
+- **补充（用户定案：物理文件一并删除）**：附件删除 = 元数据伪删除 + **文件物理删除** + AI 产物级联清理。
+  保留已无意义（无恢复接口，删除即终态）：
+  - `AttachmentStorage` 接口新增 `delete(relKey)`；`LocalAttachmentStorage`（`Files.deleteIfExists`，
+    复用既有 `resolve` 防路径穿越）与 `ObsAttachmentStorage`（`obsClient.deleteObject`，key = prefix + relKey）各自实现；
+  - `AttachmentController.delete` 顺序：元数据伪删除 → **物理文件删除**（失败记 WARN 不阻断）→ AI 产物级联清理（best-effort）；
+  - 操作日志文案同步："删除附件「…」(元数据伪删除，文件物理删除)"。
+- **提交**：`b3b1677`
+
 
 | 项目 | 说明 |
 | --- | --- |

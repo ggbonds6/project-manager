@@ -406,7 +406,18 @@ public class AttachmentController {
         String aiDocId = att.getAiDocId();
         attachmentMapper.deleteById(id);
         operationLogService.log("PROJECT", projectIdOf(att), "ATTACH_DELETE",
-                "删除附件「" + att.getFileName() + "」(逻辑删除保留文件)");
+                "删除附件「" + att.getFileName() + "」(元数据伪删除，文件物理删除)");
+        // 物理文件删除（2026-11-04，定案）：附件删除 = 元数据伪删除 + 文件物理删除 + AI 产物级联清理。
+        // 保留已无意义（无恢复接口，删除即终态）；失败记 WARN 不阻断（行已伪删除，残留可由运维清理）。
+        try {
+            boolean removed = attachmentStorage.delete(att.getFilePath());
+            if (!removed) {
+                log.warn("[attach-delete] 附件 {} 的物理文件不存在或已删除：{}", id, att.getFilePath());
+            }
+        } catch (Exception e) {
+            log.warn("[attach-delete] 附件 {} 的物理文件删除失败（不阻断删除）：{} - {}",
+                    id, att.getFilePath(), e.getMessage());
+        }
         // ★ 级联清理 AI 侧（2026-11-04）：附件删了但解析产物（OS 切片/work 文档）不清理的话，
         //   同一份文件的新版本解析会并存两份切片——旧版本虽被作用域过滤不会召回，
         //   但文档库列表会一直显示"查不到对应附件"的孤儿文档（现场已复现）。

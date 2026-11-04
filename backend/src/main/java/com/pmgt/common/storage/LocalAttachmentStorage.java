@@ -7,6 +7,7 @@ import org.springframework.stereotype.Component;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
@@ -106,6 +107,16 @@ public class LocalAttachmentStorage implements AttachmentStorage {
         } catch (IOException e) {
             log.debug("读取附件元信息失败（ETag 将回落到 file_path+size）：{} - {}", relKey, e.getMessage());
             return null;
+        }
+    }
+
+    @Override
+    public boolean delete(String relKey) {
+        Path target = resolve(relKey);
+        try {
+            return Files.deleteIfExists(target);
+        } catch (IOException e) {
+            throw new UncheckedIOException("本地附件删除失败：" + target, e);
         }
     }
 
