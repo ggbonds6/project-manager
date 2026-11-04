@@ -60,6 +60,39 @@
     （扩 biz_query 模板 / 受限 NL2SQL / 检索自校验）→ P6 检索精调（RRF / 引用核验）→ P7 OS 生产化。
 - **验证**：mvn test（4 类 26 用例）✅、check-docs ✅。
 - **提交**：`cfc9ea5`
+- **提交**：`cfc9ea5`
+
+### code-1.28 — RAG 优化六问：可行性分析与改造方案（2026-11-04）
+
+产出 `docs/RAG优化六问可行性分析与改造方案.md`。六个问题的核心结论：
+
+1. **评估体系**：= golden dataset（30~200 条问题+答案+**引用页码标注**）+ 跑批脚本 + 指标
+   （recall@5 / MRR@10 / faithfulness / 引用准确率 / 拒答正确率）+ 回归门槛（CI 阻断）；
+   企业方案 ragas / deepeval / LangSmith；本项目 2~3 人天（标注 0.5~1 天 + 脚本 1~1.5 天 + CI 0.5 天）。
+2. **切分现状（实测 87 env）**：`AI_CHUNK_IMPROVED=false` **未开启**（legacy 500 字切分生效，表格会被截断）；
+   基线 = 同一批 QA 跑 recall@5/MRR@10/faithfulness，切 improved + force reindex 后对比，
+   **只升不降（或降 ≤2pp）** 为达标。
+3. **bbox 布局分析**：版面检测给每块 label+bbox（title/paragraph/table/figure/header/footer/seal）；
+   **实测发现平台 OCR 已返回 blocks（label+bbox），已存进 work/docs 的 PageInfo.blocks，但清洗/切分从未使用**
+   （BlockRef 缺行文本/行号映射）。补上后可做：块级表格整块（不依赖竖线）、块级页眉页脚剔除
+   （比跨页重复行更准）、行归属与阅读顺序。工作量 3~5 人天。
+4. **RRF**：**不能纯配置**——现状融合在应用层硬编码为"向量榜 + 关键词榜前 recall/2 的串行拼接"，
+   语义分与字面分量纲不同直接并列会导致向量永远优先；OS 侧 hybrid 只影响召回。
+   需改代码（融合方法 + AiSettings 加 RRF_K/权重三项）+ 基线回归，约 1~1.5 人天。
+5. **引用核验与置信度**：复用现有 `vec.rerank()`（把答案句子当 query、引用切片当候选打分），
+   **不引入新模型**；每条引用 1 次、批量 1 调用，一次问答 +0.2~0.5s，可异步；低分标"弱引用"（黄色提示），
+   全弱/空检索扩展拒答。代码 1~1.5 人天。
+6. **biz_query 现状**：主系统 `/api/ai/query/{entity}` + AI 工具 `query_business_data`（仅主系统下发通道时注册）；
+   **AI 不直连库、不生成 SQL**；entity 只有 projects/contracts/payments/stats 四个（过滤 + limit≤100 + 预定义
+   stats 口径）；留痕进 ai_ask_log。优化顺序：扩 stats 口径（每个 0.5 天）→ 扩 entity（attachments/phases/divisions）
+   → 工具描述语义层 → 检索自校验 → 受限 NL2SQL（最后评估，政府库合规风险）。
+
+- **汇总改造顺序**：A 评估体系 → B 切分+bbox → C RRF → D stats/entity 扩充 → E 引用核验 → F 自校验 → G 受限 NL2SQL（需评审）。
+- **待用户确认 4 点**：① recall@5 验收门槛（业界 0.85）；② bbox 是否本期做（文本型 PDF 为主可先跳过）；
+  ③ 弱引用标黄提示是否可接受；④ 政府库是否允许只读从库 SELECT-only 的 NL2SQL。
+- **验证**：check-docs ✅（文档类交付，无代码改动）。
+- **提交**：见下方哈希回填
+
 
 - **补充（用户定案：物理文件一并删除）**：附件删除 = 元数据伪删除 + **文件物理删除** + AI 产物级联清理。
   保留已无意义（无恢复接口，删除即终态）：
@@ -172,6 +205,7 @@
 | code-1.25 | 2026-11-03 | **问答历史回看（V17）+ 双机 AI 数据分裂清理** | ① 部署 v3.7.7/v1.2.6 后验证 docId 回填成功（新上传附件 DONE 即带 doc_id ✓）；② 问答历史：ai_ask_log 加 answer CLOB（V17）存完整答案，新接口 GET /api/ai/ask-logs（当前用户、projectId 联动、倒序 30 条），AiChatPanel 加「历史」抽屉（点击展开完整答案+引用数+降级标记）；③ 双机数据分裂清理：两台各跑一个 AI 导致 work/docs 与附件关联分裂（"出处已查不到"即点到了孤儿文档），已删 OS 中两个孤儿 doc 的 16 条切片，保留两个有效文档（概算批复↔1339、施工合同↔1340） | `9914a24` |
 | code-1.26 | 2026-11-03 | **附件删除级联清理 AI 产物 + 删除策略盘点** | 用户问「合同更新删旧传新，OS 会不会存两份导致幻觉」。结论：检索不会错（作用域按 READY 附件解析，已删附件自动排除），但旧 doc 的切片会残留、文档库会一直显示孤儿。修复：① AI 删文档时级联删 OS 切片（delete_by_query）+ 向量缓存；② 主系统删附件时级联调 AI 删文档（best-effort，按 docId 反查不到走既有孤儿清理分支）。另产出全表删除策略盘点（见明细） | `b3b1677` |
 | code-1.27 | 2026-11-04 | **删除链路测试 + 向量知识库架构评估文档（调研）** | ① 附件删除三层级联的自动化测试（AttachmentDeleteCascadeTest 6 用例 + storage.delete 用例 + 既有测试补桩，26/26 过）；② 调研 2025 企业级 RAG 生产实践（6 来源交叉），产出 docs/向量知识库架构评估与优化路线.md：五环节与问答链路逐项对照主流（骨架合规、领先点=RBAC 前置过滤/确定性清洗留痕；三大差距=无评估体系/切分 legacy/结构化问答模板覆盖有限），定义 P1~P7 优化路线（P1 评估体系最优先，P2 清洗已完成，P3 解析产物持久化，P4 切分改进，P5 Agentic 问答增强） | `cfc9ea5` |
+| code-1.28 | 2026-11-04 | **RAG 优化六问：可行性分析与改造方案（调研）** | 用户六问逐条评估：① 评估体系（golden set 30 条+跑批+回归门槛，2~3 人天，企业用 ragas/LangSmith）；② 切分实测 87 env `AI_CHUNK_IMPROVED=false` 未开启，基线=recall@5/MRR/faithfulness 前后对比；③ bbox 布局分析——**平台 OCR 已返回 blocks(label+bbox) 存在 work/docs 但清洗未用**，补块级表格/页眉剔除与行归属（3~5 人天）；④ RRF 非纯配置：现状是应用层串行拼接，需改代码+配置化（1~1.5 人天）；⑤ 引用核验复用 rerank 打分（不引新模型），+0.2~0.5s，弱引用标记；⑥ biz_query 现状 4 entity+过滤+预定义 stats，安全模型正确，优化=扩 stats 口径/扩 entity/语义层/自校验/受限 NL2SQL（最后评估） | 见下方明细 |
 
 > 各迭代的完整交付说明见下方「各迭代明细」。
 
