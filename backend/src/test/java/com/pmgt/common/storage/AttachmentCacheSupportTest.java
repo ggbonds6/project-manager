@@ -85,6 +85,11 @@ class AttachmentCacheSupportTest {
             public ObjectStat stat(String relKey) {
                 throw new IllegalStateException("OBS 挂了");
             }
+
+            @Override
+            public boolean delete(String relKey) {
+                return false;
+            }
         };
 
         // ETag 只是缓存优化：算不出来也必须能继续（回落到 file_path+size），不能把预览搞成 500

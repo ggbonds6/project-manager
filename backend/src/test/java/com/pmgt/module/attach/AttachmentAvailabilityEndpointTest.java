@@ -11,6 +11,7 @@ import com.pmgt.module.attach.entity.Attachment;
 import com.pmgt.module.attach.mapper.AttachmentMapper;
 import com.pmgt.module.attach.mapper.AttachmentUploadTaskMapper;
 import com.pmgt.module.attach.service.AttachmentAvailabilityService;
+import com.pmgt.module.ai.service.AiDocumentService;
 import com.pmgt.module.attach.service.AttachmentUploadService;
 import com.pmgt.module.log.service.OperationLogService;
 import com.pmgt.module.project.mapper.ContractMapper;
@@ -18,6 +19,7 @@ import com.pmgt.module.project.mapper.PaymentMapper;
 import com.pmgt.module.project.mapper.ProjectMapper;
 import com.pmgt.module.project.mapper.ProjectPhaseMapper;
 import com.pmgt.module.project.service.ContractLinkService;
+import com.pmgt.module.project.service.ProjectScopeService;
 import com.pmgt.module.system.mapper.SysUserMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -124,7 +126,9 @@ class AttachmentAvailabilityEndpointTest {
                 storage,
                 mock(AttachmentUploadService.class),
                 mock(AttachmentUploadTaskMapper.class),
-                availabilityService);
+                availabilityService,
+                mock(AiDocumentService.class),
+                mock(ProjectScopeService.class));
 
         mvc = MockMvcBuilders.standaloneSetup(controller)
                 .setControllerAdvice(new GlobalExceptionHandler())
@@ -390,6 +394,11 @@ class AttachmentAvailabilityEndpointTest {
             Long size = sizes.get(relKey);
             // 本地/OBS 的 stat 语义：对象不存在返回 null（不抛异常）
             return size == null ? null : new ObjectStat("etag-" + relKey, size, null);
+        }
+
+        @Override
+        public boolean delete(String relKey) {
+            throw new UnsupportedOperationException("本用例不使用删除");
         }
     }
 }

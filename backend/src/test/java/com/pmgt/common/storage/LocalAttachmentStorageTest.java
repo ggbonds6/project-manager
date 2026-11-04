@@ -29,4 +29,32 @@ class LocalAttachmentStorageTest {
         // 异常消息仍是 file_path：控制器只把异常类型换成 404 文案，用户可见行为没变
         assertEquals("2026/09/不存在.pdf", e.getMessage());
     }
+
+    @Test
+    void 删除存在的文件返回true且文件真的消失(@TempDir Path dir) throws Exception {
+        LocalAttachmentStorage storage = new LocalAttachmentStorage(dir.toString());
+        storage.save("2026/11/合同.pdf", new java.io.ByteArrayInputStream("内容".getBytes()), 6);
+
+        boolean removed = storage.delete("2026/11/合同.pdf");
+
+        org.junit.jupiter.api.Assertions.assertTrue(removed);
+        org.junit.jupiter.api.Assertions.assertThrows(FileNotFoundException.class,
+                () -> storage.open("2026/11/合同.pdf"));
+    }
+
+    @Test
+    void 删除不存在的文件返回false不报错(@TempDir Path dir) {
+        LocalAttachmentStorage storage = new LocalAttachmentStorage(dir.toString());
+
+        boolean removed = storage.delete("2026/11/不存在.pdf");
+
+        org.junit.jupiter.api.Assertions.assertFalse(removed);
+    }
+
+    @Test
+    void 删除路径穿越仍被拒绝(@TempDir Path dir) {
+        LocalAttachmentStorage storage = new LocalAttachmentStorage(dir.toString());
+
+        assertThrows(IllegalArgumentException.class, () -> storage.delete("../../etc/passwd"));
+    }
 }
