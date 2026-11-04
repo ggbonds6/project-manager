@@ -138,6 +138,37 @@
   候选 SQL 由主系统校验执行）。落地 S1~S5（S1 扩 stats 口径与工具描述、S2 混合引用、S3 扩 entity、S4 NL2SQL、S5 跨源评估题）。
 - **验证**：JSON 36 条可解析、类型统计正确；项目 66 contracts/payments 接口返回灌入数据；check-docs ✅。
 - **提交**：`c29fb0f`
+- **提交**：`c29fb0f`
+
+### code-1.31 — 清洗规则 c9~c11 + 评估链路（2026-11-04）
+
+- **调研对照（市面常见 PDF/OCR 清理规则）**：软换行合并、连字符拆词、跨页页眉页脚、纯页码行、空白/零宽、
+  表格结构、编码归一（含连字 ﬁ/ﬂ）、水印、LaTeX/OCR 标记残留、装饰分隔线、目录行。逐条对照后，
+  已有 c1~c8 覆盖前 8 类；**缺失的三类**本轮补齐：
+  - **c9 LaTeX 装饰剥离**：`$ underline{text{X}} $` → X（实测施工合同 26 处：公司名/30%/金额被包裹），
+    表格块内也处理（金额 LaTeX 就在表格里）；**刻意用字符串解析而非正则**——Java 源码里不能出现「反斜杠+u」
+    组合（javac 词法前扫描，注释与字符串都算），LaTeX 命令恰好以反斜杠开头；
+  - **c10 软连字符与连字归一**：U+00AD 删除、U+FB00~FB06（ﬀ/ﬁ/ﬂ/ﬃ/ﬄ/st）拆开——只做这两类，不做全量 NFKC；
+  - **c11 装饰分隔行清理**：整行仅 `————`/`***`/`===`/`◆◆◆` 等且长度≥3 删除；表格块内跳过（`|---|---|` 是结构）。
+- **配置语义修正**：默认规则清单原为硬编码 `c1,c2,c3,c4,c5,c6,c7`（`application.yml` 与 `AiSettings`），
+  导致**新增规则必须改配置才生效**，与 `defaultEnabled()` 的设计矛盾。已改为**默认空**——空则自动启用所有
+  `defaultEnabled` 规则；显式列出时只开列出的（c8 水印仍默认关）。87 的 `.env` 同步为显式清单
+  `c1,c2,c3,c4,c5,c6,c7,c9,c10,c11`，并把 `AI_PIPELINE_CLEAN_REV` 由 1 递增为 **2**（规则变化必须换 rev，
+  否则 reindex 幂等会复用旧结果）。
+- **评估链路（"开始跑"的前提）**：
+  - AI 新增 `POST /admin/search`（运维面，与 `/admin/reindex` 同类）：入参 `{query, docIds, topK}`，
+    返回 top-k 命中的 `doc_id/page_no/chunk_key/score/keyword_score/vector_score/is_table/text摘要`——
+    recall@5/MRR 必须看到"召回了哪些切片"，而 `/chat` 只给最终引用；
+  - 新增 `scripts/eval-run.mjs`：读 `smoke-30.json`，检索侧算 recall@5/MRR（按 `expected_pages` 比对），
+    问答侧算答案命中（answer_key 关键 token 覆盖率）/ 拒答正确 / 陷阱题正确 / 引用准确率，
+    汇总打表 + 结果落盘 `ai-backend/eval/results/run-<时间>.json`；支持 `--only-search` / `--only-answer` /
+    `--main` / `--ai` 参数（用于切分/清洗改动的前后对照）。
+- **验证**：mvn test 全量 **303 通过**（含新增 c9/c10/c11 正反例 3 条与既有 21 条清洗用例）；
+  `CleanRulesTest` 21/21、`AiSettingsBindingTest` 4/4、`TextCleanerTest` 7/7。
+- **发布物**：`dist/pm-ai-release-v1.2.8/`（124.9MB，含 v1.2.7 的删除级联 + 本轮规则与端点）。
+  **待用户确认后部署**（需重启 AI 容器 + force reindex，问答中断约 1~2 分钟）。
+- **提交**：`ed0d330`
+
 
 
 
@@ -256,6 +287,7 @@
 | code-1.28 | 2026-11-04 | **RAG 优化六问：可行性分析与改造方案（调研）** | 用户六问逐条评估：① 评估体系（golden set 30 条+跑批+回归门槛，2~3 人天，企业用 ragas/LangSmith）；② 切分实测 87 env `AI_CHUNK_IMPROVED=false` 未开启，基线=recall@5/MRR/faithfulness 前后对比；③ bbox 布局分析——**平台 OCR 已返回 blocks(label+bbox) 存在 work/docs 但清洗未用**，补块级表格/页眉剔除与行归属（3~5 人天）；④ RRF 非纯配置：现状是应用层串行拼接，需改代码+配置化（1~1.5 人天）；⑤ 引用核验复用 rerank 打分（不引新模型），+0.2~0.5s，弱引用标记；⑥ biz_query 现状 4 entity+过滤+预定义 stats，安全模型正确，优化=扩 stats 口径/扩 entity/语义层/自校验/受限 NL2SQL（最后评估） | `24d46b4` |
 | code-1.29 | 2026-11-04 | **评估体系落地：30 条真实问答测试集草案** | 基于 87 上两个已解析附件（概算批复 7 页 / 施工合同 30 页）生成 34 条（fact 8 / table 10 / clause 8 / cross_page 3 / refusal 3 / biz_query 2 待定），每条含预期文件与**页码标注**、参考要点；产出 ai-backend/eval/qa-checklist.md（人读）+ smoke-30.json（机器可读，status=draft 待确认）。门槛定稿 recall@5=0.8 / MRR@10=0.7 / faithfulness=0.9 / 拒答=0.8 / 引用准确率=0.9。四个决策：bbox 先试点、弱引用标黄、内网可开库读（仍只读 SELECT-only） | `9176801` |
 | code-1.30 | 2026-11-04 | **测试集定稿 36 条（含陷阱题）+ 附件与数据库融合问答方案** | ① 核对合同原文：四期付款 30%/40%/20%/剩余；用户所说「10% 质保金」实为 4.4 条**履约保函**（¥3,725,630）——#30 改为 trap 陷阱题，新增 #35 履约保函/#36 质保期；② 项目 66 灌入演示数据（合同 37,256,300 + 四期付款），结构化题 #33/#34 启用；③ 新增 docs/附件与数据库融合问答方案.md（语义路由/混合引用 dataRefs/跨源冲突以库为准/受限 NL2SQL 六条约束，S1~S5 路线）；④ 解析精度核查：页码完整（page_no 1~30）、内容无遗漏，但发现 26 处 LaTeX 装饰噪声（数值与公司名被 `$ \underline{\text{X}} $` 包裹）→ 提案清洗规则 c9 | `c29fb0f` |
+| code-1.31 | 2026-11-04 | **清洗规则 c9~c11 + 评估链路（/admin/search + 跑批脚本）** | 对照市面常见 PDF 清理缺陷，新增三条规则：c9 LaTeX 装饰剥离（实测合同 26 处把公司名/比例/金额包在 LaTeX 里）、c10 软连字符与连字归一（U+00AD、ﬁ/ﬂ/ffi）、c11 装饰分隔行清理；同时把默认规则清单从硬编码 c1~c7 改为空（按 defaultEnabled 自动启用，新规则免改配置）。评估链路：AI 新增 `POST /admin/search`（top-k 切片带 page_no），`scripts/eval-run.mjs` 算 recall@5/MRR/答案命中/拒答/陷阱/引用准确率并落盘；单测 32/32、全量 303 通过 | `ed0d330` |
 
 > 各迭代的完整交付说明见下方「各迭代明细」。
 
