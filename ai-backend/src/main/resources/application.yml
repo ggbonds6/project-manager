@@ -66,6 +66,12 @@ ai:
     top-k: ${RETRIEVAL_TOP_K:5}
     # local = 进程内余弦 + JSON 向量缓存（零部署、可随时回滚）；opensearch = 正式选型（真集群）。
     backend: ${VEC_BACKEND:local}
+    # 检索候选来源（无状态化 B 项）：local = 实例本地 work/docs 现算（默认，改造前行为）；
+    # os = 候选直接从 OpenSearch 拉取（多副本检索一致的前提）；auto = 跟随 backend。
+    # 生产多副本部署设 AI_RETRIEVAL_SOURCE=os；回退改回 local 即恢复改造前行为。
+    source: ${AI_RETRIEVAL_SOURCE:local}
+    # OS 驱动候选的单次问答拉取上限（候选上界，防超大作用域拖垮集群；20000 ≈ 全库两倍余量）。
+    os-candidate-limit: ${RETRIEVAL_OS_CANDIDATE_LIMIT:20000}
   # OpenSearch 向量后端（VEC_BACKEND=opensearch 时生效）。
   # ⚠️ URL 必须指向**实际作为生产的那一台**：两台机器（.110/.111）各自是**独立的单节点集群**
   #    （discovery.type: single-node，数据集不共享），**不要同时接业务**，否则同一个问题在两个后端上
@@ -73,6 +79,8 @@ ai:
   open-search:
     url: ${OPENSEARCH_URL:http://10.254.212.110:9200}
     index: ${OPENSEARCH_INDEX:pm-ai-chunks}
+    # 解析产物索引（无状态化 A 项）：页文本 + 元信息，_id = docId；没有向量字段。
+    docs-index: ${OPENSEARCH_DOCS_INDEX:pm-ai-docs}
     username: ${OPENSEARCH_USER:admin}
     # 口令**只从环境变量/.env 读**：仓库里留空，日志/异常/自检里都不出现（只报"配没配"）。
     password: ${OPENSEARCH_PASSWORD:}

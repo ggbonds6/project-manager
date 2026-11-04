@@ -126,25 +126,28 @@ class BizQueryToolRegistrationTest {
         assertEquals(BASE, namesOf(tools.schemas()));
     }
 
-    /** 传了 {@code biz_query}：第 4 个工具出现，且前三个的名字与顺序不变（老提示词的引用仍然有效）。 */
+    /** 传了 {@code biz_query}：受控查询的两个工具（受控枚举查询 + 受限 NL2SQL）出现，
+     * 且前三个的名字与顺序不变（老提示词的引用仍然有效）。 */
     @Test
     void withBizQueryTheToolIsRegistered() {
         runAgent(spec);
 
-        assertEquals(List.of("search_documents", "read_page", "calculate", "query_business_data"),
+        assertEquals(List.of("search_documents", "read_page", "calculate",
+                        "query_business_data", "query_by_sql"),
                 llm.names());
-        assertEquals(Set.of("search_documents", "read_page", "calculate", "query_business_data"),
+        assertEquals(Set.of("search_documents", "read_page", "calculate",
+                        "query_business_data", "query_by_sql"),
                 tools.toolNames(spec));
     }
 
-    /** 两个清单的差集<b>只有</b>这一个工具（别顺手把别的工具也塞进条件分支）。 */
+    /** 两个清单的差集<b>只有</b>受控查询这一族工具（别顺手把别的工具也塞进条件分支）。 */
     @Test
     void conditionalRegistrationAddsExactlyOneTool() {
         Set<String> base = new LinkedHashSet<>(namesOf(tools.schemas(null)));
         Set<String> withBiz = new LinkedHashSet<>(namesOf(tools.schemas(spec)));
 
         assertTrue(withBiz.removeAll(base));
-        assertEquals(Set.of(Tools.BIZ_QUERY_TOOL_NAME), withBiz);
+        assertEquals(Set.of(Tools.BIZ_QUERY_TOOL_NAME, Tools.SQL_QUERY_TOOL_NAME), withBiz);
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -173,7 +176,8 @@ class BizQueryToolRegistrationTest {
         @SuppressWarnings("unchecked")
         Map<String, Object> entity = (Map<String, Object>) properties.get("entity");
         assertEquals("string", entity.get("type"));
-        assertEquals(List.of("projects", "contracts", "payments", "stats"), entity.get("enum"));
+        assertEquals(List.of("projects", "contracts", "payments", "phases", "attachments", "stats"),
+                entity.get("enum"));
 
         @SuppressWarnings("unchecked")
         Map<String, Object> filters = (Map<String, Object>) properties.get("filters");

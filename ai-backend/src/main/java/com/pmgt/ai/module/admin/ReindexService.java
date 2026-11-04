@@ -10,6 +10,7 @@ import com.pmgt.ai.module.pipeline.PipelineRev;
 import com.pmgt.ai.module.retrieval.DocIndexer;
 import com.pmgt.ai.module.retrieval.OpenSearchIndex;
 import com.pmgt.ai.module.retrieval.RetrievalService;
+import com.pmgt.ai.module.store.DocRepository;
 import com.pmgt.ai.module.store.DocStore;
 import com.pmgt.ai.module.store.StoredDoc;
 import jakarta.annotation.PreDestroy;
@@ -72,6 +73,8 @@ public class ReindexService {
 
     private final AiSettings settings;
     private final DocStore docStore;
+    /** 文档库统一入口（无状态化 A 项，可为 null = 测试里的旧装配）：枚举/回源走它，null 时退回 docStore。 */
+    private final DocRepository docRepository;
     private final DocIndexer docIndexer;
     private final OpenSearchIndex openSearchIndex;
     private final PipelineGate gate;
@@ -84,24 +87,31 @@ public class ReindexService {
     });
 
     @org.springframework.beans.factory.annotation.Autowired
-    public ReindexService(AiSettings settings, DocStore docStore, DocIndexer docIndexer,
-                          OpenSearchIndex openSearchIndex, PipelineGate gate) {
+    public ReindexService(AiSettings settings, DocStore docStore, DocRepository docRepository,
+                          DocIndexer docIndexer, OpenSearchIndex openSearchIndex, PipelineGate gate) {
         this.settings = settings;
         this.docStore = docStore;
+        this.docRepository = docRepository;
         this.docIndexer = docIndexer;
         this.openSearchIndex = openSearchIndex;
         this.gate = gate;
     }
 
     /**
-     * 测试/向后兼容用的装配：<b>不接 L1 闸门</b>（{@code gate=null} ⇒ 不申请准入）。
+     * 测试/向后兼容用的装配：<b>不接 L1 闸门</b>（{@code gate=null} ⇒ 不申请准入），
+     * 也不接 OS 回源层（{@code docRepository=null} ⇒ 枚举与回源只用本地 DocStore）。
      *
-     * <p>生产路径必须走 5 参构造（带 {@link PipelineGate}）——重建也是"会调模型"的链路，
-     * 没有 L1 就会被 H1 守卫拒绝（2026-11-02 事故的第三条受害链路）。
+     * <p>生产路径必须走 6 参构造（带 {@link PipelineGate} 与 {@link DocRepository}）——
+     * 重建也是"会调模型"的链路，没有 L1 就会被 H1 守卫拒绝（2026-11-02 事故的第三条受害链路）。
      */
     public ReindexService(AiSettings settings, DocStore docStore, DocIndexer docIndexer,
+                          OpenSearchIndex openSearchIndex, PipelineGate gate) {
+        this(settings, docStore, null, docIndexer, openSearchIndex, gate);
+    }
+
+    public ReindexService(AiSettings settings, DocStore docStore, DocIndexer docIndexer,
                           OpenSearchIndex openSearchIndex) {
-        this(settings, docStore, docIndexer, openSearchIndex, null);
+        this(settings, docStore, null, docIndexer, openSearchIndex, null);
     }
 
     /** 一次重建任务的状态（对外的 {@code GET} 形状）。 */
@@ -203,10 +213,16 @@ public class ReindexService {
         boolean skipExisting = !force;
         List<String> targets = new ArrayList<>();
         if (docIds == null || docIds.isEmpty()) {
-            for (StoredDoc doc : docStore.allDocs()) {
-                targets.add(doc.getDocId());
+            // M2（无状态化）：文档枚举 OS 驱动——清单不再依赖"本实例 work/docs 有哪些文件"
+            // （某实例重启/清空 work 后仍能重建全库索引）。docRepository 未装配（测试）时回退本地。
+            if (docRepository != null) {
+                targets.addAll(docRepository.listDocIds());
+            } else {
+                for (StoredDoc doc : docStore.allDocs()) {
+                    targets.add(doc.getDocId());
+                }
+                targets.sort(Comparator.naturalOrder());
             }
-            targets.sort(Comparator.naturalOrder());
         } else {
             targets.addAll(new LinkedHashSet<>(docIds));
         }
@@ -414,7 +430,8 @@ public class ReindexService {
             return;
         }
         job.currentDocId = docId;
-        StoredDoc doc = docStore.get(docId);
+        // A 项：本地缺失时从 OS 回源（清空过 work/docs 的副本也能重建）
+        StoredDoc doc = docRepository != null ? docRepository.get(docId) : docStore.get(docId);
         if (doc == null) {
             synchronized (job) {
                 job.skippedDocs++;
@@ -431,6 +448,11 @@ public class ReindexService {
                 return;
             }
             DocIndexer.IndexOutcome outcome = docIndexer.indexDocument(doc, job.skipExisting, null);
+            // A 项的存量补写：reindex 顺手把产物写进 OS（pm-ai-docs）——
+            // 旧文档（OS 索引上线前解析的）靠这一步回填，跨实例回源才有数据可读。best-effort。
+            if (docRepository != null) {
+                docRepository.persistToOs(doc);
+            }
             synchronized (job) {
                 job.chunks += outcome.chunks();
                 job.written += outcome.written();

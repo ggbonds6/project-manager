@@ -8,6 +8,7 @@ import com.pmgt.ai.common.config.AiSettings;
 import com.pmgt.ai.common.model.ModelRegistry;
 import com.pmgt.ai.module.pipeline.PipelineRev;
 import com.pmgt.ai.module.store.DocStore;
+import com.pmgt.ai.module.store.StoredDoc;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -611,6 +612,299 @@ public class OpenSearchIndex {
     }
 
     // ══════════════════════════════════════════════════════════════
+    // 解析产物索引（pm-ai-docs，无状态化 A 项，2026-11-04）
+    // ══════════════════════════════════════════════════════════════
+
+    /**
+     * 解析产物索引名：{@code _id = docId}，存<b>页文本全文 + 元信息</b>。
+     *
+     * <p>为什么单独一个索引而不是塞进切片索引：两者生命周期与读法都不同——
+     * 切片是"检索的最小单元"（有向量、按 chunk_key 幂等），产物是"整份文档的回源来源"
+     * （read_page / 引用溯源 / reindex / 文档清单用，按 doc_id 整取）。
+     * 分开后删文档也要删两处（见 {@link #deleteStoredDoc} 与 {@link #deleteDoc} 的调用点）。
+     */
+    public String docsIndexName() {
+        String index = settings.getOpenSearch().getDocsIndex();
+        return index == null || index.isBlank() ? "pm-ai-docs" : index;
+    }
+
+    /**
+     * 产物索引 mapping（<b>没有向量字段</b>——它只负责"任意副本都能读到全文"，检索仍走切片索引）。
+     *
+     * <p>两个字段刻意 {@code enabled:false}：
+     * <ul>
+     *   <li>{@code payload}：整份 {@link StoredDoc} 序列化（含全部页文本）——只要求"存得进、取得回"，
+     *       不参与检索（检索由切片索引负责），因此不建倒排、不花 analyzer 成本；</li>
+     *   <li>{@code check_summary}：键名动态的计数对象，同样只需要原样取回。</li>
+     * </ul>
+     * 元信息字段（doc_id/filename/page_count/review_pages…）照常建索引：文档清单的排序/过滤要用。
+     */
+    public ObjectNode docsIndexDefinition() {
+        ObjectNode body = MAPPER.createObjectNode();
+        ObjectNode index = body.putObject("settings").putObject("index");
+        index.put("number_of_shards", 1);
+        index.put("number_of_replicas", 0);
+        index.put("refresh_interval", "1s");
+
+        ObjectNode properties = body.putObject("mappings").putObject("properties");
+        properties.putObject("doc_id").put("type", "keyword");
+        ObjectNode filename = properties.putObject("filename");
+        filename.put("type", "text");
+        filename.putObject("fields").putObject("kw").put("type", "keyword");
+        properties.putObject("kind").put("type", "keyword");
+        properties.putObject("provider").put("type", "keyword");
+        properties.putObject("engine").put("type", "keyword");
+        properties.putObject("image_format").put("type", "keyword");
+        properties.putObject("page_count").put("type", "integer");
+        properties.putObject("char_count").put("type", "integer");
+        properties.putObject("size_bytes").put("type", "long");
+        properties.putObject("uploaded_at").put("type", "date");
+        properties.putObject("review_pages").put("type", "integer");
+        // ── 与切片索引同一套 doc 级过滤元数据：清单按项目过滤、删除级联对账都用它 ──
+        properties.putObject("attachment_id").put("type", "keyword");
+        properties.putObject("project_id").put("type", "keyword");
+        properties.putObject("phase_code").put("type", "keyword");
+        properties.putObject("security_level").put("type", "keyword");
+        properties.putObject("doc_type").put("type", "keyword");
+        properties.putObject("source").put("type", "keyword");
+        properties.putObject("check_summary").put("type", "object").put("enabled", false);
+        properties.putObject("payload").put("type", "object").put("enabled", false);
+        return body;
+    }
+
+    /** 建产物索引（幂等；已存在原样返回）。 */
+    public void ensureDocsIndex() {
+        try {
+            send("PUT", "/" + docsIndexName(), docsIndexDefinition(), timeoutSeconds());
+        } catch (VecClient.VecException e) {
+            if (e.getMessage() != null && e.getMessage().contains("resource_already_exists_exception")) {
+                return;
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * 把一份解析产物写进 {@code pm-ai-docs}（幂等 upsert，{@code _id = docId}）。
+     *
+     * <p>元信息来自 {@link StoredDoc} 的派生值（页数/字符数/复核页）与 {@link DocMeta}
+     * （项目/附件/密级…）；调用途 {@link DocRepository#persistToOs} 的 best-effort 纪律
+     * （失败只 WARN，本地副本保留、reindex 可补写）。
+     */
+    public void putStoredDoc(StoredDoc doc, DocMeta meta) {
+        ensureDocsIndex();
+        ObjectNode body = toStoredDocDocument(doc, meta);
+        withRetry("putStoredDoc",
+                () -> send("PUT", "/" + docsIndexName() + "/_doc/" + sanitizeDocId(doc.getDocId()),
+                        body, timeoutSeconds()));
+    }
+
+    /** 产物索引文档（元信息字段照常建索引；{@code payload} 原样整存整取）。 */
+    private ObjectNode toStoredDocDocument(StoredDoc doc, DocMeta meta) {
+        ObjectNode body = MAPPER.createObjectNode();
+        body.put("doc_id", doc.getDocId());
+        body.put("filename", doc.getFilename());
+        body.put("kind", doc.getKind());
+        String provider = doc.getProvider() == null || doc.getProvider().isBlank()
+                ? doc.getEngine() : doc.getProvider();
+        body.put("provider", provider);
+        body.put("engine", doc.getEngine());
+        if (doc.getImageFormat() != null && !doc.getImageFormat().isBlank()) {
+            body.put("image_format", doc.getImageFormat());
+        }
+        body.put("page_count", doc.pageCount());
+        body.put("char_count", doc.charCount());
+        body.put("size_bytes", doc.getSizeBytes());
+        if (doc.getUploadedAt() != null && !doc.getUploadedAt().isBlank()) {
+            body.put("uploaded_at", doc.getUploadedAt());
+        }
+        for (int page : doc.reviewPages()) {
+            body.putArray("review_pages").add(page);
+        }
+        Map<String, Integer> checks = doc.checkSummary();
+        if (!checks.isEmpty()) {
+            ObjectNode summary = body.putObject("check_summary");
+            checks.forEach(summary::put);
+        }
+        if (meta != null && !meta.isEmpty()) {
+            meta.sparseMap().forEach((field, value) -> body.put(field, String.valueOf(value)));
+        }
+        body.set("payload", MAPPER.valueToTree(doc));
+        return body;
+    }
+
+    /**
+     * 按 {@code docId} 读回解析产物；不存在返回 {@code null}（调用方按"本地缺失 → OS 回源"的次序调用）。
+     *
+     * <p>用 {@code execute} 直取状态码而不是 {@code send}：404 是<b>正常返回</b>（文档不在索引里），
+     * 不能当成"向量后端不可用"抛出去。
+     */
+    public StoredDoc getStoredDoc(String docId) {
+        HttpResponse<String> response = execute("GET",
+                "/" + docsIndexName() + "/_doc/" + sanitizeDocId(docId),
+                null, "application/json", timeoutSeconds(), false);
+        if (response.statusCode() == 404) {
+            return null;
+        }
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            throw new VecClient.VecException(unavailable("读取解析产物失败（GET " + docsIndexName()
+                    + " 返回 HTTP " + response.statusCode() + "）" + snippet(response.body())));
+        }
+        try {
+            JsonNode source = MAPPER.readTree(response.body()).path("_source").path("payload");
+            if (source.isMissingNode() || source.isNull()) {
+                return null;
+            }
+            return MAPPER.treeToValue(source, StoredDoc.class);
+        } catch (VecClient.VecException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new VecClient.VecException(unavailable("解析产物反序列化失败（docId=" + docId
+                    + "）：" + e.getMessage()), e);
+        }
+    }
+
+    /**
+     * 全库文档<b>元信息</b>清单（{@code StoredDoc.meta()} 同形状，不含全文）。
+     *
+     * <p>排序：{@code uploaded_at} 倒序 + {@code doc_id} 稳定次序（与本地 {@code DocStore.list()} 一致）。
+     * 用 {@code search_after} 分页（每页 1000）而不是一次 {@code size=limit}：
+     * OpenSearch 默认 {@code max_result_window=10000}，清单超过这个量会被窗口上限拦下。
+     */
+    public List<Map<String, Object>> listStoredDocMetas(int limit) {
+        List<String> fields = List.of("doc_id", "filename", "kind", "page_count", "char_count",
+                "size_bytes", "uploaded_at", "engine", "provider", "image_format", "review_pages",
+                "check_summary");
+        List<Map<String, Object>> out = new ArrayList<>();
+        JsonNode[] searchAfter = null;
+        while (out.size() < Math.max(1, limit)) {
+            int size = Math.min(1000, Math.max(1, limit) - out.size());
+            ObjectNode body = MAPPER.createObjectNode();
+            body.put("size", size);
+            ArrayNode source = body.putArray("_source");
+            fields.forEach(source::add);
+            ArrayNode sort = body.putArray("sort");
+            sort.addObject().putObject("uploaded_at").put("order", "desc").put("missing", "_last");
+            sort.addObject().putObject("doc_id").put("order", "asc");
+            if (searchAfter != null) {
+                ArrayNode after = body.putArray("search_after");
+                for (JsonNode value : searchAfter) {
+                    after.add(value.deepCopy());
+                }
+            }
+            JsonNode response = withRetry("listStoredDocMetas",
+                    () -> send("POST", "/" + docsIndexName() + "/_search", body, timeoutSeconds()));
+            JsonNode rows = response.path("hits").path("hits");
+            if (!rows.isArray() || rows.isEmpty()) {
+                break;
+            }
+            for (JsonNode row : rows) {
+                out.add(storedDocMetaFrom(row.path("_source")));
+                searchAfter = streamSortValues(row).toArray(JsonNode[]::new);
+            }
+            if (rows.size() < size) {
+                break;
+            }
+        }
+        return out;
+    }
+
+    /** reindex 的文档枚举（OS 驱动）：全部 {@code doc_id}，升序。 */
+    public List<String> listStoredDocIds(int limit) {
+        List<String> out = new ArrayList<>();
+        JsonNode[] searchAfter = null;
+        while (out.size() < Math.max(1, limit)) {
+            int size = Math.min(1000, Math.max(1, limit) - out.size());
+            ObjectNode body = MAPPER.createObjectNode();
+            body.put("size", size);
+            body.putArray("_source").add("doc_id");
+            body.putArray("sort").addObject().putObject("doc_id").put("order", "asc");
+            if (searchAfter != null) {
+                ArrayNode after = body.putArray("search_after");
+                for (JsonNode value : searchAfter) {
+                    after.add(value.deepCopy());
+                }
+            }
+            JsonNode response = withRetry("listStoredDocIds",
+                    () -> send("POST", "/" + docsIndexName() + "/_search", body, timeoutSeconds()));
+            JsonNode rows = response.path("hits").path("hits");
+            if (!rows.isArray() || rows.isEmpty()) {
+                break;
+            }
+            for (JsonNode row : rows) {
+                out.add(row.path("_source").path("doc_id").asText(""));
+            }
+            searchAfter = streamSortValues(rows.get(rows.size() - 1)).toArray(JsonNode[]::new);
+            if (rows.size() < size) {
+                break;
+            }
+        }
+        return out;
+    }
+
+    private static List<JsonNode> streamSortValues(JsonNode row) {
+        List<JsonNode> out = new ArrayList<>();
+        for (JsonNode value : row.path("sort")) {
+            out.add(value);
+        }
+        return out;
+    }
+
+    /** OS 元信息 → {@code StoredDoc.meta()} 同形状的 Map（键名与顺序逐一对齐，前端契约不变）。 */
+    private static Map<String, Object> storedDocMetaFrom(JsonNode src) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("doc_id", src.path("doc_id").asText(""));
+        out.put("filename", src.path("filename").asText(""));
+        out.put("kind", src.path("kind").asText(""));
+        out.put("pages", src.path("page_count").asInt(0));
+        out.put("chars", src.path("char_count").asInt(0));
+        out.put("avg_confidence", null);
+        out.put("uploaded_at", src.path("uploaded_at").asText(""));
+        out.put("size_bytes", src.path("size_bytes").asLong(0));
+        out.put("engine", src.path("engine").asText(""));
+        String provider = src.path("provider").asText("");
+        String engine = src.path("engine").asText("");
+        out.put("provider", provider.isBlank() ? engine : provider);
+        out.put("image_format", src.path("image_format").asText(""));
+        List<Integer> reviewPages = new ArrayList<>();
+        for (JsonNode page : src.path("review_pages")) {
+            reviewPages.add(page.asInt());
+        }
+        out.put("review_pages", reviewPages);
+        Map<String, Integer> summary = new LinkedHashMap<>();
+        src.path("check_summary").fields().forEachRemaining(e -> summary.put(e.getKey(), e.getValue().asInt()));
+        out.put("check_summary", summary);
+        return out;
+    }
+
+    /** 删除产物索引里某个文档的整份记录（删除级联：与切片删除同点调用，均 best-effort）。 */
+    public void deleteStoredDoc(String docId) {
+        ObjectNode body = MAPPER.createObjectNode();
+        body.putObject("query").putObject("term").put("doc_id", docId);
+        withRetry("deleteStoredDoc",
+                () -> send("POST", "/" + docsIndexName() + "/_delete_by_query", body, timeoutSeconds()));
+    }
+
+    /** 产物索引文档数（自检用）。 */
+    public long docsCount() {
+        JsonNode response = withRetry("docsCount",
+                () -> send("GET", "/" + docsIndexName() + "/_count", null, timeoutSeconds()));
+        return response.path("count").asLong(0);
+    }
+
+    /**
+     * doc_id 消毒（与 {@code DocStore} 同一纪律：只放行十六进制字符）——
+     * 这里多一层是因为 docId 会拼进 URL 路径，不能靠"上层已校验"。
+     */
+    private static String sanitizeDocId(String docId) {
+        String safe = docId == null ? "" : docId.replaceAll("[^0-9a-fA-F]", "");
+        if (safe.isEmpty() || !safe.equals(docId)) {
+            throw new IllegalArgumentException("非法 doc_id（只允许十六进制字符）：" + docId);
+        }
+        return safe;
+    }
+
+    // ══════════════════════════════════════════════════════════════
     // kNN 查询
     // ══════════════════════════════════════════════════════════════
 
@@ -708,6 +1002,98 @@ public class OpenSearchIndex {
             }
         }
         return hits;
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // OS 驱动候选（无状态化 B 项，2026-11-04）
+    // ══════════════════════════════════════════════════════════════
+
+    /**
+     * 一条候选：索引里的<b>存储切片键</b> + 由 {@code _source} 还原的切片。
+     *
+     * <p>为什么键用存的而不再现算：切片键含 {@code clean_rev/chunk_rev}，如果检索实例的
+     * 版本比入库时新，现算键会整体错位——存储键是入库那一刻的事实，天然与召回命中对得上
+     * （这正是"任意副本检索结果一致"的一半；另一半是文本也来自索引而不是本地现算）。
+     */
+    public record KeyedChunk(String key, DocStore.Chunk chunk) {
+    }
+
+    /** 一次候选装载的结果：切片与键按<b>下标一一对应</b>。 */
+    public record ScopeChunks(List<DocStore.Chunk> chunks, List<String> keys) {
+    }
+
+    /**
+     * 按作用域拉取候选切片（B/M2：候选来自 OS 而不是实例本地 {@code work/docs}）。
+     *
+     * <ul>
+     *   <li><b>过滤</b>：作用域四维（doc_id / attachment_id / project_id / security_level）
+     *       下推成 {@code bool.filter} 的 terms——与 kNN 召回的 {@code filterOf} 同一套子句，
+     *       "缺失 ≠ 通配"语义一致；作用域为空 = 全库（match_all）。</li>
+     *   <li><b>上界</b>：{@code limit} 是服务端取数的硬上界（候选上界）；分页用
+     *       {@code search_after}（每页 1000），不受 {@code max_result_window} 限制。</li>
+     *   <li><b>排序</b>：{@code doc_id → page_no → chunk_key}（三个恒存在的字段，稳定全序）——
+     *       候选顺序确定，关键词打分（IDF 基线）才可复现。</li>
+     *   <li><b>切片级元数据</b>（order_in_page / parent_key / is_table / …）一并还原：
+     *       父块摘要（parentSummaryOf）与表格策略依赖它们。</li>
+     * </ul>
+     */
+    public ScopeChunks chunksOfScope(SearchScope scope, int limit) {
+        List<DocStore.Chunk> chunks = new ArrayList<>();
+        List<String> keys = new ArrayList<>();
+        int remaining = Math.max(1, limit);
+        JsonNode[] searchAfter = null;
+        while (remaining > 0) {
+            int size = Math.min(1000, remaining);
+            ObjectNode body = MAPPER.createObjectNode();
+            body.put("size", size);
+            ArrayNode source = body.putArray("_source");
+            for (String field : List.of("chunk_key", "doc_id", "filename", "page_no", "text",
+                    "order_in_page", "parent_key", "is_table", "table_rows", "section_path", "source")) {
+                source.add(field);
+            }
+            ArrayNode clauses = clausesOf(scope);
+            if (!clauses.isEmpty()) {
+                body.putObject("query").putObject("bool").set("filter", clauses);
+            }
+            ArrayNode sort = body.putArray("sort");
+            sort.addObject().putObject("doc_id").put("order", "asc");
+            sort.addObject().putObject("page_no").put("order", "asc");
+            sort.addObject().putObject("chunk_key").put("order", "asc");
+            if (searchAfter != null) {
+                ArrayNode after = body.putArray("search_after");
+                for (JsonNode value : searchAfter) {
+                    after.add(value.deepCopy());
+                }
+            }
+            JsonNode response = withRetry("chunksOfScope",
+                    () -> send("POST", "/" + indexName() + "/_search", body, timeoutSeconds()));
+            JsonNode rows = response.path("hits").path("hits");
+            if (!rows.isArray() || rows.isEmpty()) {
+                break;
+            }
+            for (JsonNode row : rows) {
+                JsonNode src = row.path("_source");
+                String key = src.path("chunk_key").asText(row.path("_id").asText(""));
+                chunks.add(new DocStore.Chunk(
+                        src.path("doc_id").asText(""),
+                        src.path("filename").asText(""),
+                        src.path("page_no").asInt(0),
+                        src.path("text").asText(""),
+                        src.path("order_in_page").asInt(0),
+                        src.path("parent_key").asText(null),
+                        src.path("is_table").asBoolean(false),
+                        src.path("table_rows").asInt(0),
+                        src.path("section_path").asText(""),
+                        src.path("source").asText("")));
+                keys.add(key);
+            }
+            remaining -= rows.size();
+            searchAfter = streamSortValues(rows.get(rows.size() - 1)).toArray(JsonNode[]::new);
+            if (rows.size() < size) {
+                break;
+            }
+        }
+        return new ScopeChunks(chunks, keys);
     }
 
     /** 作用域 → {@code bool.filter} 子句；无约束返回 {@code null}（不加 filter 节点）。 */

@@ -58,12 +58,23 @@ public class QaService {
 
     private final AiSettings settings;
     private final DocStore docStore;
+    /** 文档库统一入口（无状态化 A 项，可为 null = 测试里的旧装配）：清单读它（OS 驱动 + 本地回退）。 */
+    private final com.pmgt.ai.module.store.DocRepository docRepository;
     private final ToolAgent agent;
 
-    public QaService(AiSettings settings, DocStore docStore, ToolAgent agent) {
+    /** 生产装配：文档清单走 {@link com.pmgt.ai.module.store.DocRepository}（M2，OS 驱动）。 */
+    @org.springframework.beans.factory.annotation.Autowired
+    public QaService(AiSettings settings, DocStore docStore, ToolAgent agent,
+                     com.pmgt.ai.module.store.DocRepository docRepository) {
         this.settings = settings;
         this.docStore = docStore;
         this.agent = agent;
+        this.docRepository = docRepository;
+    }
+
+    /** 测试/向后兼容装配：不接 OS 回源层，清单只用本地 DocStore。 */
+    public QaService(AiSettings settings, DocStore docStore, ToolAgent agent) {
+        this(settings, docStore, agent, null);
     }
 
     /** 问答结果。字段对齐 Python 的 {@code QaResult}（{@code /chat} 的 {@code data} 就是 {@link #toDict()}）。 */
@@ -359,7 +370,10 @@ public class QaService {
      * </ul>
      */
     public List<Map<String, Object>> scopedDocs(List<String> docIds, SearchScope requestScope) {
-        List<Map<String, Object>> docs = docStore == null ? List.of() : docStore.list();
+        // M2（无状态化）：清单 OS 驱动（任意副本一致）；未接/失败时回落本地 DocStore
+        List<Map<String, Object>> docs = docRepository != null
+                ? docRepository.listMetas()
+                : (docStore == null ? List.of() : docStore.list());
         if (docs == null) {
             return List.of();
         }

@@ -21,6 +21,7 @@ import com.pmgt.ai.module.pipeline.PipelineRev;
 import com.pmgt.ai.module.pipeline.RunContext;
 import com.pmgt.ai.module.pipeline.StageKey;
 import com.pmgt.ai.module.retrieval.DocIndexer;
+import com.pmgt.ai.module.store.DocRepository;
 import com.pmgt.ai.module.store.DocStore;
 import com.pmgt.ai.module.store.StoredDoc;
 import io.micrometer.core.instrument.Counter;
@@ -97,6 +98,18 @@ public class UploadTaskService {
      * （它们各自也按同一份配置建一个），又保证全进程只有一个口径。
      */
     private final TextCleaner cleaner;
+
+    /**
+     * 文档库统一入口（无状态化 A 项，2026-11-04）：<b>setter 注入</b>而不用改构造签名——
+     * 单测的既有装配（手工 new、不接 OS）不该被迫感知 OS 回源层；生产路径由 Spring 注入，
+     * 测试里不设置时 {@code persistToOs} 为空操作（与"未配置集群"行为一致）。
+     */
+    private DocRepository docRepository;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setDocRepository(DocRepository docRepository) {
+        this.docRepository = docRepository;
+    }
 
     private final Map<String, UploadTask> tasks = new ConcurrentHashMap<>();
 
@@ -503,6 +516,12 @@ public class UploadTaskService {
                     doc,
                     task.getSizeBytes() > 0 ? task.getSizeBytes() : fileSize(tmp));
             task.setDocId(saved.getDocId());
+            // ── 无状态化 A 项（2026-11-04）：解析产物同步写 OS（pm-ai-docs）──
+            // best-effort（失败只 WARN）：解析花了几分钟 OCR，不能因为最后一步写 OS 失败就作废；
+            // 本地副本仍在，/admin/reindex 可补写。
+            if (docRepository != null) {
+                docRepository.persistToOs(saved);
+            }
 
             // ── CLEAN：独立清洗阶段（设计 §3.3，启用时 DONE/PARTIAL + counters + clean_diff）──
             // 注意顺序：CLEAN 在 store 之后（需要 docId 才能把前后对照全文落到 work/clean/<docId>.json），

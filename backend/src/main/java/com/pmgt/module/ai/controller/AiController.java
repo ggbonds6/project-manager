@@ -8,6 +8,7 @@ import com.pmgt.module.ai.dto.AiAttachmentStatusVO;
 import com.pmgt.module.ai.dto.AiAskLogVO;
 import com.pmgt.module.ai.dto.AiChatRequest;
 import com.pmgt.module.ai.dto.AiChatResponse;
+import com.pmgt.module.ai.dto.AiConversationVO;
 import com.pmgt.module.ai.dto.AiDocumentVO;
 import com.pmgt.module.ai.dto.AiHealthVO;
 import com.pmgt.module.ai.dto.AiPageVO;
@@ -153,6 +154,30 @@ public class AiController {
     public R<List<AiAskLogVO>> askLogs(@RequestParam(required = false) Long projectId,
                                        @RequestParam(defaultValue = "30") int size) {
         return R.ok(chatService.recentAskLogs(projectId, size));
+    }
+
+    // ── #11 会话列表（V20）：当前用户自己的会话，按最近活跃倒序 ──────
+    // projectId 限定时只看该项目下的会话；limit 上限 100。
+    @GetMapping("/conversations")
+    public R<List<AiConversationVO>> conversations(@RequestParam(required = false) Long projectId,
+                                                   @RequestParam(defaultValue = "30") int size) {
+        return R.ok(chatService.conversations(projectId, size));
+    }
+
+    // ── #12 会话明细（V20）：某会话的全部问答轮次（时间正序，含完整答案） ─
+    @GetMapping("/conversations/{conversationId}/messages")
+    public R<List<AiAskLogVO>> conversationMessages(@PathVariable String conversationId) {
+        return R.ok(chatService.conversationMessages(conversationId));
+    }
+
+    // ── #13 删除会话（V20）：把该组记录的 conversation_id 置 NULL（审计留痕保留）──
+    @DeleteMapping("/conversations/{conversationId}")
+    public R<Map<String, Object>> deleteConversation(@PathVariable String conversationId) {
+        int cleared = chatService.deleteConversation(conversationId);
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("conversationId", conversationId);
+        data.put("clearedTurns", cleared);
+        return R.ok(data);
     }
 
     /**

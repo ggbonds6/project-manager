@@ -665,3 +665,22 @@ export interface AiAskLogItem {
   notice?: string | null;
   createTime?: string | null;
 }
+
+/** 会话条目（V20）：/api/ai/conversations 返回，一行 = 一个会话 */
+export interface AiConversationItem {
+  conversationId: string;
+  /** 会话轮数（该会话内的问答记录条数） */
+  turns: number;
+  /** 最近一轮提问时间（列表排序依据） */
+  lastTime?: string | null;
+  /** 首问原文（会话标题） */
+  question?: string | null;
+  /** 首轮提问时的项目作用域（未限定为空） */
+  projectId?: number | null;
+}
+
+/** 删除会话（V20）返回：审计留痕保留，只撤会话归属 */
+export interface AiConversationDeleteResult {
+  conversationId: string;
+  clearedTurns: number;
+}

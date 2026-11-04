@@ -168,6 +168,7 @@
 | --- | --- | --- |
 | `seed-demo.mjs` | 演示数据主脚本：父子项目、每核算单元 2~5 份合同（施工主合同 / 监理 / 第三方测评 / 预算编制 / 方案评估）、主合同 5 个付款里程碑（30/40/20/7/3，含部分付款差额）、项目分工（HW/SW 模板） | `node scripts/seed-demo.mjs [baseUrl]` |
 | `seed-attachments.mjs` | 三类附件（阶段 / 合同 / 付款凭证），走真实上传接口；**故意让约 2/5 的已付款少传一类凭证**，用于验证「报销缺件提醒」 | `node scripts/seed-attachments.mjs [baseUrl]` |
+| `demo-ai-conversations.sql` | **AI 会话（V20）演示数据**：3 个带 `conversation_id` 的多轮会话（预算审计 3 轮 / 缺件核查 2 轮含失败轮次 / 降级轮次），供「历史会话」抽屉与续聊演示；幂等（先删 `conv-demo-%` 前缀再灌） | `.\scripts\db-sql.ps1 scripts/demo-ai-conversations.sql` |
 | `demo-phase-guides.sql` | 阶段说明 / 关键材料的演示文案（直接改库） | 用 `db-sql.ps1` 执行 |
 | `demo-project-overviews.sql` | 项目概览（介绍 Markdown + 功能模块清单）演示内容 | 用 `db-sql.ps1` 执行 |
 | `demo-reset.sql` | **物理**清空演示数据（解决逻辑删除导致的历史行堆积） | `.\scripts\db-sql.ps1 scripts/demo-reset.sql` |
@@ -178,6 +179,7 @@
 .\scripts\db-sql.ps1 scripts/demo-reset.sql   # ① 物理清空（可选，仅开发/演示环境）
 node scripts/seed-demo.mjs                      # ② 项目 / 合同 / 付款 / 分工
 node scripts/seed-attachments.mjs               # ③ 附件
+.\scripts\db-sql.ps1 scripts/demo-ai-conversations.sql   # ④ AI 会话演示数据（等 ② 完成后执行，project_id 取自真实项目）
 ```
 
 ⚠️ 为什么需要 ①：`seed-demo.mjs` 走接口删项目，而本系统删除一律是**逻辑删除**（`deleted = 1`，审计留痕）。

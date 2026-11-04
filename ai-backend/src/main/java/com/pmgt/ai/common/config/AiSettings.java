@@ -128,6 +128,31 @@ public class AiSettings {
 
         /** 索引后端：local（进程内余弦，零部署）| opensearch（正式选型）。 */
         private String backend = "local";
+
+        /**
+         * 检索候选来源（无状态化 B 项，2026-11-04）：
+         * <ul>
+         *   <li>{@code local}（<b>默认</b>）：候选从实例本地 {@code work/docs} 现算——
+         *       与改造前逐字节一致，作为回退口径保留；</li>
+         *   <li>{@code os}：候选直接从 OpenSearch（{@code pm-ai-chunks} 的 {@code _source}）按作用域拉取，
+         *       任意副本检索结果一致、本地文档缓存清空不影响检索——<b>多副本的前提</b>；
+         *       显式 {@code os} 但 {@code backend != opensearch} 时在检索前显式报错（不静默回退）；</li>
+         *   <li>{@code auto}：跟随 {@code backend}（=opensearch 时即 {@code os}）。</li>
+         * </ul>
+         * 上线口径：生产 {@code .env} 设 {@code AI_RETRIEVAL_SOURCE=os}；出问题时改回
+         * {@code local} 即回到改造前行为（本地副本与索引都还在，无需重建）。
+         */
+        private String source = "local";
+
+        /**
+         * OS 驱动候选的单次问答拉取上限（B 项的<b>候选上界</b>，服务端 {@code size} 语义）。
+         *
+         * <p>为什么必须显式给上界：关键词召回（2-gram + IDF）要对作用域内<b>全部</b>切片打分，
+         * 改由 OS 拉取后如果作用域无限增长（全库几万切片），一次问答的拉取体积与时延都会失控。
+         * 20000 ≈ 当前全库规模的两倍余量：正常提问取全作用域（与 local 口径等价），
+         * 超大作用域时按排序截断并打 WARN（截断的是关键词那一路的候选池，向量召回不受影响）。
+         */
+        private int osCandidateLimit = 20000;
     }
 
     /**
@@ -144,6 +169,13 @@ public class AiSettings {
         /** 生产集群地址；空值 = 未配置（{@code VEC_BACKEND=opensearch} 时会在检索前显式报错）。 */
         private String url = "http://10.254.212.110:9200";
         private String index = "pm-ai-chunks";
+        /**
+         * 解析产物索引（无状态化 A 项，2026-11-04）：{@code DocumentReader} 解析完成后
+         * 把页文本与元信息写进这里（{@code _id = docId}），读路径（{@code read_page} /
+         * 引用溯源 / reindex / 文档清单）本地缺失时从这里回源。
+         * <b>没有向量字段</b>——它只负责"任意副本都能读到全文"，检索仍走 {@link #index}。
+         */
+        private String docsIndex = "pm-ai-docs";
         /** basic auth 用户名（生产是 admin；口令见 {@link #password}）。 */
         private String username = "admin";
         /**

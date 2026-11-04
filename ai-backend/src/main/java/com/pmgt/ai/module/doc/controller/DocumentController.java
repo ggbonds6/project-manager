@@ -10,6 +10,7 @@ import com.pmgt.ai.module.doc.DocumentReader;
 import com.pmgt.ai.module.doc.DocumentText;
 import com.pmgt.ai.module.retrieval.DocMeta;
 import com.pmgt.ai.module.retrieval.DocMetaStore;
+import com.pmgt.ai.module.store.DocRepository;
 import com.pmgt.ai.module.store.DocStore;
 import com.pmgt.ai.module.store.StoredDoc;
 import lombok.RequiredArgsConstructor;
@@ -42,6 +43,8 @@ public class DocumentController {
 
     private final DocumentReader documentReader;
     private final DocStore docStore;
+    /** 文档库统一入口（无状态化 A 项）：读路径本地优先 + OS 回源，写路径解析后同步写 OS。 */
+    private final DocRepository docRepository;
     private final DocMetaStore docMetaStore;
     private final TempUploads tempUploads;
     private final PipelineGate gate;
@@ -72,6 +75,8 @@ public class DocumentController {
                         "未从文件中提取到任何文本（扫描件请确认清晰度；本地 OCR 兜底已移除，平台识别失败会如实报错）");
             }
             StoredDoc stored = docStore.save(tempUploads.originalName(file), doc, sizeOf(path));
+            // 无状态化 A 项：产物同步写 OS（best-effort），任意副本可回源
+            docRepository.persistToOs(stored);
             return ApiResponse.ok(stored.meta());
         } finally {
             if (admission != null) {
@@ -81,14 +86,15 @@ public class DocumentController {
         }
     }
 
+    /** 清单（M2，OS 驱动）：多副本一致——不再依赖本实例的 work/docs 有哪些文件。 */
     @GetMapping
     public Map<String, Object> list() {
-        return ApiResponse.ok(docStore.list());
+        return ApiResponse.ok(docRepository.listMetas());
     }
 
     @GetMapping("/{docId}")
     public Map<String, Object> get(@PathVariable String docId) {
-        StoredDoc doc = docStore.get(docId);
+        StoredDoc doc = docRepository.get(docId);
         if (doc == null) {
             throw ApiException.notFound("文档不存在");
         }
@@ -97,20 +103,22 @@ public class DocumentController {
 
     @DeleteMapping("/{docId}")
     public Map<String, Object> delete(@PathVariable String docId) {
-        if (!docStore.delete(docId)) {
+        // 无状态化 A 项：产物可能在 OS 里而本地没有（work/ 被清空的副本），两处都没有才算不存在
+        if (docRepository.get(docId) == null) {
             throw ApiException.notFound("文档不存在");
         }
+        docStore.delete(docId);
         // ★ 级联清理检索产物（2026-11-04）：只删 work/docs 会让 OS 里的切片变成"检索不到但删不掉"的孤儿
-        //   （候选集按本地文档算，OS 残留既占空间又会在文档库/重建时反复出现）。
-        //   两步都 best-effort：文档本体已删，清理失败只记日志（残留可由 delete_by_query 兜底）。
+        //   （OS 驱动候选后，残留切片仍会进候选池）。三步（产物/切片/向量缓存）都 best-effort：
+        //   文档本体已删，清理失败只记日志（残留可由 delete_by_query 兜底）。
         Map<String, Object> out = new java.util.LinkedHashMap<>();
         out.put("deleted", docId);
         try {
-            openSearchIndex.deleteDoc(docId);
-            out.put("index_chunks_deleted", true);
+            docRepository.deleteFromOs(docId);
+            out.put("index_doc_deleted", true);
         } catch (Exception e) {
-            out.put("index_chunks_deleted", false);
-            out.put("index_warning", "OS 切片清理失败（可手工 delete_by_query doc_id）："
+            out.put("index_doc_deleted", false);
+            out.put("index_doc_warning", "OS 产物删除失败（可手工 delete_by_query doc_id）："
                     + e.getMessage());
         }
         try {
@@ -140,23 +148,27 @@ public class DocumentController {
     @PutMapping("/{docId}/meta")
     public Map<String, Object> putMeta(@PathVariable String docId, @RequestBody(required = false)
                                        Map<String, Object> body) {
-        if (docStore.get(docId) == null) {
+        StoredDoc doc = docRepository.get(docId);
+        if (doc == null) {
             throw ApiException.notFound("文档不存在：" + docId);
         }
         DocMeta meta = DocMeta.fromMap(body);
         docMetaStore.put(docId, meta);
+        // 无状态化 A 项：元数据变了就重写 OS 产物（pm-ai-docs 的过滤字段随之更新，
+        // 清单按项目过滤、删除级联对账读的都是它）
+        docRepository.persistToOs(doc);
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("doc_id", docId);
         out.put("meta", meta.toMap());
-        out.put("hint", "元数据已落 work/doc-meta.json；要让索引里的切片带上它，"
-                + "请再调 POST /admin/reindex?docIds=" + docId);
+        out.put("hint", "元数据已落 work/doc-meta.json 与 OS 产物索引；"
+                + "要让切片索引里的元数据也带上它，请再调 POST /admin/reindex?docIds=" + docId);
         return ApiResponse.ok(out);
     }
 
     /** 读取已补录的元数据（没有就是空值，不编造）。 */
     @GetMapping("/{docId}/meta")
     public Map<String, Object> getMeta(@PathVariable String docId) {
-        if (docStore.get(docId) == null) {
+        if (docRepository.get(docId) == null) {
             throw ApiException.notFound("文档不存在：" + docId);
         }
         Map<String, Object> out = new LinkedHashMap<>();

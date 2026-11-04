@@ -98,6 +98,8 @@ public class Tools {
     private final SearchPort searchPort;
     private final DocStore docStore;
     private final BizQueryClient bizQueryClient;
+    /** 文档库统一入口（无状态化 A 项，可为 null = 测试旧装配）：read_page 本地缺失时从 OS 回源。 */
+    private final com.pmgt.ai.module.store.DocRepository docRepository;
 
     /**
      * 正式装配（Spring 用这个构造器）。
@@ -106,18 +108,25 @@ public class Tools {
      * （与 {@link CitationRegistry} 同一个纪律）。
      */
     @Autowired
-    public Tools(SearchPort searchPort, DocStore docStore, BizQueryClient bizQueryClient) {
+    public Tools(SearchPort searchPort, DocStore docStore, BizQueryClient bizQueryClient,
+                 com.pmgt.ai.module.store.DocRepository docRepository) {
         this.searchPort = searchPort;
         this.docStore = docStore;
         this.bizQueryClient = bizQueryClient;
+        this.docRepository = docRepository;
     }
 
     /**
-     * 只接检索与文档库的构造器：给老调用点/纯检索单测用（没有业务查询通道，
-     * 此时 {@code query_business_data} 只返回结构化错误）。
+     * 只接检索与文档库的构造器：给老调用点/纯检索单测用（没有业务查询通道、
+     * 也不接 OS 回源，read_page 只读本地）。
      */
     public Tools(SearchPort searchPort, DocStore docStore) {
-        this(searchPort, docStore, null);
+        this(searchPort, docStore, null, null);
+    }
+
+    /** 与正式装配等价但不接 OS 回源（旧调用点/单测用）。 */
+    public Tools(SearchPort searchPort, DocStore docStore, BizQueryClient bizQueryClient) {
+        this(searchPort, docStore, bizQueryClient, null);
     }
 
     /**
@@ -315,7 +324,11 @@ public class Tools {
      * @param citations 本次问答的引用注册表；{@code null} 表示不登记
      */
     public Map<String, Object> readPage(String docId, Integer pageNo, CitationRegistry citations) {
+        // 无状态化 A 项：本地缺失时从 OS 产物索引回源（清空过 work/docs 的副本也能核对原文）
         StoredDoc doc = docStore == null ? null : docStore.get(docId);
+        if (doc == null && docRepository != null) {
+            doc = docRepository.get(docId);
+        }
         if (doc == null) {
             return error("找不到文档 " + docId + "；文档清单见 system 提示词。");
         }
@@ -602,8 +615,9 @@ public class Tools {
 
     /** 幻觉实体的引导语：把合法枚举与中文含义一次说清，模型第二轮就能改对。 */
     private static String entityHint() {
-        return "合法取值只有四个：projects（项目事实，含每阶段附件数）、contracts（合同清单）、"
-                + "payments（付款记录）、stats（统计口径，kind=phase_attachment_count 可查各阶段附件数）。";
+        return "合法取值只有六个：projects（项目事实）、contracts（合同清单）、"
+                + "payments（付款记录）、phases（阶段清单）、attachments（附件清单）、"
+                + "stats（统计口径，kind=phase_attachment_count 可查各阶段附件数）。";
     }
 
     /**
@@ -761,8 +775,8 @@ public class Tools {
                         + "附件只用来解释口径与条款依据。",
                 props(
                         "entity", property("string",
-                                "要查的实体，只能是这四个之一：projects（项目）、contracts（合同）、"
-                                        + "payments（付款）、stats（统计）",
+                                "要查的实体，只能是这六个之一：projects（项目）、contracts（合同）、"
+                                        + "payments（付款）、phases（阶段）、attachments（附件）、stats（统计）",
                                 BIZ_ENTITIES),
                         "filters", property("object",
                                 "结构化过滤条件，字段随 entity 不同（见本工具描述里的清单），"

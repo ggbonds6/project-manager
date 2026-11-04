@@ -14,14 +14,22 @@
  *    它**不改动**上面那条点击语义（点标签仍然是打开原文），只是并排多一个入口。
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, App, Button, Collapse, Drawer, Empty, Input, Space, Spin, Tag, Tooltip, Typography } from 'antd';
-import { ClearOutlined, HistoryOutlined, ReloadOutlined, DatabaseOutlined, SendOutlined } from '@ant-design/icons';
+import { Alert, App, Button, Collapse, Drawer, Empty, Input, Popconfirm, Space, Spin, Tag, Tooltip, Typography } from 'antd';
+import {
+  ClearOutlined,
+  DeleteOutlined,
+  HistoryOutlined,
+  MessageOutlined,
+  ReloadOutlined,
+  DatabaseOutlined,
+  SendOutlined,
+} from '@ant-design/icons';
 import ReactMarkdown from 'react-markdown';
 import { aiApi } from '@/api/ai';
 import AiScopePicker, { AiScopeState } from '@/components/ai/AiScopePicker';
 import CitationTraceDrawer from '@/components/ai/CitationTraceDrawer';
 import { useAttachmentPreview } from '@/components/ai/useAttachmentPreview';
-import { AiAskLogItem, AiChatAnswer, AiCitation, AiSystemDatum } from '@/types/ai';
+import { AiAskLogItem, AiChatAnswer, AiCitation, AiConversationItem, AiSystemDatum } from '@/types/ai';
 import { fmtDateTime } from '@/utils/format';
 
 /** 会话内的一条消息（不引状态管理库，符合 §10「对话流用 useState 局部状态」） */
@@ -76,7 +84,10 @@ export default function AiChatPanel({ scope, scopeKey, height }: Props) {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyRows, setHistoryRows] = useState<AiAskLogItem[]>([]);
-  const [historyOpenId, setHistoryOpenId] = useState<number | null>(null);
+  /** 会话列表（V20）：抽屉开关与数据 */
+  const [convOpen, setConvOpen] = useState(false);
+  const [convLoading, setConvLoading] = useState(false);
+  const [convRows, setConvRows] = useState<AiConversationItem[]>([]);
   const listRef = useRef<HTMLDivElement | null>(null);
 
   // 上下文切换（如从项目 A 页到项目 B 页、或用户手工改了范围）：清空会话，
@@ -195,7 +206,6 @@ export default function AiChatPanel({ scope, scopeKey, height }: Props) {
     try {
       const rows = await aiApi.askLogs({ projectId: scope.projectId, size: 30 });
       setHistoryRows(rows);
-      setHistoryOpenId(null);
     } finally {
       setHistoryLoading(false);
     }
@@ -204,6 +214,62 @@ export default function AiChatPanel({ scope, scopeKey, height }: Props) {
   const openHistory = () => {
     setHistoryOpen(true);
     void loadHistory();
+  };
+
+  // ── 会话列表（V20）：列出 / 载入 / 删除 ─────────────────────────
+  const loadConversations = useCallback(async () => {
+    setConvLoading(true);
+    try {
+      const rows = await aiApi.conversations({ projectId: scope.projectId, size: 30 });
+      setConvRows(rows);
+    } finally {
+      setConvLoading(false);
+    }
+  }, [scope.projectId]);
+
+  const openConversations = () => {
+    setConvOpen(true);
+    void loadConversations();
+  };
+
+  /** 载入某个会话：按 conversationId 拉全量轮次回放，后续提问在同一会话里继续（history 由后端组装） */
+  const loadConversation = async (item: AiConversationItem) => {
+    setConvLoading(true);
+    try {
+      const rows = await aiApi.conversationMessages(item.conversationId);
+      const restored: AiChatMessage[] = [WELCOME];
+      for (const row of rows) {
+        restored.push({ id: `cu-${row.id}`, role: 'user', text: row.question });
+        restored.push({
+          id: `ca-${row.id}`,
+          role: 'ai',
+          text: row.answer || row.answerDigest || '（该记录仅存摘要，无完整答案）',
+        });
+      }
+      setMessages(restored);
+      setConversationId(item.conversationId);
+      setConvOpen(false);
+      void message.info(`已载入会话（${rows.length} 轮），继续追问会带上之前的内容`);
+    } finally {
+      setConvLoading(false);
+    }
+  };
+
+  /** 删除会话：审计留痕保留，只从列表与"继续追问"里移除 */
+  const removeConversation = async (item: AiConversationItem) => {
+    setConvLoading(true);
+    try {
+      await aiApi.deleteConversation(item.conversationId);
+      if (conversationId === item.conversationId) {
+        // 删的就是当前正在聊的会话：本地也一并清掉，避免"看似还在续聊、实际已断档"
+        setMessages([WELCOME]);
+        setConversationId(null);
+      }
+      await loadConversations();
+      void message.success('会话已删除（问答留痕保留在历史里）');
+    } finally {
+      setConvLoading(false);
+    }
   };
 
   /**
@@ -235,6 +301,9 @@ export default function AiChatPanel({ scope, scopeKey, height }: Props) {
       >
         <AiScopePicker scope={scope} compact />
         <Space size={4}>
+          <Button size="small" icon={<MessageOutlined />} onClick={openConversations}>
+            会话
+          </Button>
           <Button size="small" icon={<HistoryOutlined />} onClick={openHistory}>
             历史
           </Button>
@@ -304,6 +373,66 @@ export default function AiChatPanel({ scope, scopeKey, height }: Props) {
         open={traceOpen}
         onClose={() => setTraceOpen(false)}
       />
+
+      {/* 会话列表（V20）：载入历史会话继续追问 / 删除；history 由后端按 conversation_id 组装 */}
+      <Drawer
+        title="历史会话"
+        open={convOpen}
+        onClose={() => setConvOpen(false)}
+        width={480}
+        destroyOnClose
+        extra={
+          <Button size="small" icon={<ReloadOutlined />} onClick={() => void loadConversations()}>
+            刷新
+          </Button>
+        }
+      >
+        {convLoading ? (
+          <div style={{ textAlign: 'center', padding: 24 }}>
+            <Spin />
+          </div>
+        ) : convRows.length === 0 ? (
+          <Empty description="还没有会话（提问后自动生成）" />
+        ) : (
+          <div>
+            {convRows.map((item) => (
+              <div
+                key={item.conversationId}
+                style={{
+                  padding: '10px 4px',
+                  borderBottom: '1px solid #f0f0f0',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 8,
+                }}
+              >
+                <div
+                  style={{ flex: 1, cursor: 'pointer', minWidth: 0 }}
+                  onClick={() => void loadConversation(item)}
+                >
+                  <div style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {item.question || '（无标题会话）'}
+                  </div>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {fmtDateTime(item.lastTime)}
+                    {` ｜ ${item.turns} 轮`}
+                    {item.projectId ? ` ｜ 项目 #${item.projectId}` : ' ｜ 全部范围'}
+                    {conversationId === item.conversationId ? ' ｜ 当前会话' : ''}
+                  </Typography.Text>
+                </div>
+                <Popconfirm
+                  title="删除这个会话？"
+                  description="问答留痕保留在「历史」里，只是不能再续聊。"
+                  onConfirm={() => void removeConversation(item)}
+                >
+                  <Button size="small" type="text" danger icon={<DeleteOutlined />} />
+                </Popconfirm>
+              </div>
+            ))}
+          </div>
+        )}
+      </Drawer>
 
       {/* 问答历史（V17）：当前用户自己的最近提问，点击展开完整答案 */}
       <Drawer

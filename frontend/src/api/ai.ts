@@ -23,6 +23,8 @@ import {
   normalizePipelineRun,
   normalizePipelineRunDetail,
   AiAskLogItem,
+  AiConversationItem,
+  AiConversationDeleteResult,
 } from '@/types/ai';
 import { PageResult } from '@/types';
 
@@ -238,6 +240,25 @@ export const aiApi = {
   /** #10 问答历史（V17）：当前用户自己的最近提问，projectId 限定时只看该项目 */
   askLogs(params: { projectId?: number | null; size?: number }): Promise<AiAskLogItem[]> {
     return api.get<AiAskLogItem[]>('/ai/ask-logs', params);
+  },
+
+  /** #11 会话列表（V20）：当前用户自己的会话，按最近活跃倒序 */
+  conversations(params: { projectId?: number | null; size?: number }): Promise<AiConversationItem[]> {
+    return api.get<AiConversationItem[]>('/ai/conversations', params);
+  },
+
+  /** #12 会话明细（V20）：某会话的全部问答轮次（时间正序，含完整答案） */
+  conversationMessages(conversationId: string): Promise<AiAskLogItem[]> {
+    return api.get<AiAskLogItem[]>(
+      `/ai/conversations/${encodeURIComponent(conversationId)}/messages`,
+    );
+  },
+
+  /** #13 删除会话（V20）：审计留痕保留，只撤会话归属（列表/继续追问不可达） */
+  deleteConversation(conversationId: string): Promise<AiConversationDeleteResult> {
+    return api.del<AiConversationDeleteResult>(
+      `/ai/conversations/${encodeURIComponent(conversationId)}`,
+    );
   },
 };
 

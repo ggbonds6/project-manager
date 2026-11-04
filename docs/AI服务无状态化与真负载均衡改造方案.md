@@ -178,3 +178,19 @@ A 解析产物持久化 → B 检索 OS 驱动 → C 任务去本地 → D doc_i
 | **MS3** | 双副本上线（第二 AI 实例 + main 端实例列表）+ 40 题回归 + 跨实例验证（86 解析、87 副本能答） | 最终验收 |
 
 验证口径沿用既有体系：40 题（recall/命中/拒答/陷阱/引用）+ 跨实例用例。
+
+> **MS1 实施状态（2026-11-04，code-1.43，代码完成、待构建部署）**：
+> - 批 1A：`pm-ai-docs` 产物索引已实现（`OpenSearchIndex` 新增 docs 索引段：mapping 无向量字段、
+>   `payload` 整存整取；写 = `DocRepository.persistToOs` best-effort，接解析入库/同步上传/元数据回填/reindex 四处；
+>   读 = `DocRepository.get()` 本地优先 + OS 回源，接 `read_page`/文档详情/reindex；删除级联已扩展）。
+> - 批 1B：`chunksOfScope`（作用域下推 + 候选上界 `RETRIEVAL_OS_CANDIDATE_LIMIT=20000` + `search_after` 分页）
+>   接入 `RetrievalService.searchInScope` OS 分支（命中键 = 存储切片键、只 embed 查询本身）；
+>   回退开关 **`AI_RETRIEVAL_SOURCE`**（local=改造前行为 / os / auto）；清单与 reindex 枚举 OS 驱动（M2）。
+> - 批 2：**V20**（`ai_ask_log.conversation_id` + 索引）+ 主端从共享库组装最近 6 轮 history 传 `/chat`
+>   （会话 id 只生成一次、失败轮次不进历史、只查本人会话）+ 会话列表/明细/删除三接口
+>   （删除 = conversation_id 置 NULL 撤归属、审计留痕保留）+ 前端「会话」抽屉（载入续聊/删除）。
+>   AI 侧 history 支持既有，无需改动。
+> - **部署清单**：`.env` 新增 `AI_RETRIEVAL_SOURCE=os` / `OPENSEARCH_DOCS_INDEX=pm-ai-docs` /
+>   `RETRIEVAL_OS_CANDIDATE_LIMIT`（已进 `.env.example`）；启动跑 V20 迁移后灌
+>   `scripts/demo-ai-conversations.sql`（会话演示数据）；**存量文档跑一次 `POST /admin/reindex` 回填 `pm-ai-docs`**；
+>   回退 = `AI_RETRIEVAL_SOURCE=local`（无需重建索引/镜像）。

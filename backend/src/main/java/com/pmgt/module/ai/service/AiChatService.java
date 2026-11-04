@@ -11,6 +11,7 @@ import com.pmgt.module.ai.dto.AiChatResponse;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.pmgt.module.ai.dto.AiAskLogVO;
+import com.pmgt.module.ai.dto.AiConversationVO;
 import com.pmgt.module.ai.entity.AiAskLog;
 import com.pmgt.module.ai.mapper.AiAskLogMapper;
 import com.pmgt.module.ai.query.AiQueryEntity;
@@ -25,6 +26,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -60,6 +62,12 @@ public class AiChatService {
 
     /** 答案摘要入库长度（列宽 500，留余量）。 */
     private static final int DIGEST_CHARS = 200;
+
+    /**
+     * 随请求传给 AI 的会话历史轮数（与 AI 侧 {@code QaService.MAX_HISTORY_TURNS=6} 对齐——
+     * 那边还有一层截断，两边取同一个数，谁改了都不至于静默放大上下文）。
+     */
+    private static final int MAX_HISTORY_TURNS = 6;
 
     /** §11.2：主系统给出的 entity 清单（六个受控查询实体；2026-11-04 新增 phases/attachments）。 */
     private static final List<String> BIZ_ENTITIES = List.of(
@@ -109,6 +117,9 @@ public class AiChatService {
         if (!props.isEnabled()) {
             throw new AiUnavailableException(props.disabledReason());
         }
+        // 会话 id 只生成一次（V20 前的 bug：conversationId(request) 每调一次就 new 一个 UUID，
+        // 空答复/成功答复/留痕三处会拿到三个不同的 id）；有历史时按它从库里组装 history。
+        String convId = conversationId(request);
 
         AiScopeResolver.ChatScope scope = scopeResolver.resolveForChat(
                 request.getProjectId(), request.getAttachmentIds());
@@ -117,8 +128,8 @@ public class AiChatService {
         // 但绝不能把空 docIds 传给 AI 服务——它对空值的语义是「检索全部文档」，
         // 那等于绕开主系统的权限收口（见 AiServiceClient.chat 的注释）。
         if (scope.docIds().isEmpty()) {
-            AiChatResponse empty = emptyAnswer(request, scope);
-            empty.setLogId(recordAskLog(request, scope, empty, System.currentTimeMillis() - started,
+            AiChatResponse empty = emptyAnswer(request, scope, convId);
+            empty.setLogId(recordAskLog(request, scope, convId, empty, System.currentTimeMillis() - started,
                     AiQueryUsageTracker.Snapshot.EMPTY));
             return empty;
         }
@@ -130,14 +141,17 @@ public class AiChatService {
         }
 
         ScopeTokenService.IssuedScope issued = issueScope(scope);
+        // 会话历史（V20，无状态化的"会话共享"）：同一 conversation_id 的最近 6 轮，
+        // 由共享库组装——任何 main 实例都能组装出相同的 history（方案 §6.1）。
+        List<Map<String, Object>> history = historyOf(convId);
         Map<String, Object> data;
         AiQueryUsageTracker.Snapshot usage;
         try {
-            data = ai.chat(question, scope.docIds(), null, request.getTopK(), bizQuery(issued));
+            data = ai.chat(question, scope.docIds(), history, request.getTopK(), bizQuery(issued));
             usage = usageOf(issued, data);
         } catch (RuntimeException e) {
             // 失败也留痕：审计上「问过但失败了」同样是必须能查的事实
-            recordAskLog(request, scope, null, System.currentTimeMillis() - started, usageOf(issued, null));
+            recordAskLog(request, scope, convId, null, System.currentTimeMillis() - started, usageOf(issued, null));
             throw e;
         } finally {
             // 一次问答一枚令牌，用完即清（回调必然发生在 /chat 返回之前）
@@ -147,8 +161,8 @@ public class AiChatService {
         }
 
         long elapsedMs = System.currentTimeMillis() - started;
-        AiChatResponse response = adapter.adapt(data, attachmentsById, conversationId(request), elapsedMs);
-        response.setLogId(recordAskLog(request, scope, response, elapsedMs, usage));
+        AiChatResponse response = adapter.adapt(data, attachmentsById, convId, elapsedMs);
+        response.setLogId(recordAskLog(request, scope, convId, response, elapsedMs, usage));
         operationLogService.log("PROJECT", scope.projectId(), "AI_ASK",
                 "AI 问答：" + truncate(question, 60)
                         + "（作用域 docIds=" + scope.docIds().size() + "，引用 " + response.getCitations().size() + " 条"
@@ -244,9 +258,9 @@ public class AiChatService {
      * 用户看到「当前范围内还没有已解析的文档，请先触发解析」才是可操作的；
      * 抛错会让人以为系统坏了。
      */
-    private AiChatResponse emptyAnswer(AiChatRequest request, AiScopeResolver.ChatScope scope) {
+    private AiChatResponse emptyAnswer(AiChatRequest request, AiScopeResolver.ChatScope scope, String convId) {
         AiChatResponse out = new AiChatResponse();
-        out.setConversationId(conversationId(request));
+        out.setConversationId(convId);
         String scopeText = scope.projectId() == null
                 ? "当前作用域"
                 : "项目「" + (StringUtils.hasText(scope.projectName()) ? scope.projectName() : scope.projectId()) + "」";
@@ -264,7 +278,8 @@ public class AiChatService {
      * 只是引用数记 0、摘要为空。
      *
      * @param usage 本次问答的受控查询用量（§11.6）：次数 + entity 清单
-     */    private Long recordAskLog(AiChatRequest request, AiScopeResolver.ChatScope scope,
+     */
+    private Long recordAskLog(AiChatRequest request, AiScopeResolver.ChatScope scope, String conversationId,
                               AiChatResponse response, long elapsedMs,
                               AiQueryUsageTracker.Snapshot usage) {
         AiAskLog log = new AiAskLog();
@@ -289,6 +304,8 @@ public class AiChatService {
         AiQueryUsageTracker.Snapshot used = usage == null ? AiQueryUsageTracker.Snapshot.EMPTY : usage;
         log.setBizQueryCount(used.count());
         log.setBizEntities(used.entitiesText());
+        // 会话归属（V20）：history 组装与会话列表都按它分组；置 NULL = 移出会话（审计记录保留）
+        log.setConversationId(conversationId);
         log.setCreateTime(LocalDateTime.now());
         askLogMapper.insert(log);
         return log.getId();
@@ -314,11 +331,123 @@ public class AiChatService {
         return page.getRecords().stream().map(AiAskLogVO::from).toList();
     }
 
-    /** 会话 id：P0 只回显；前端不传时给一个一次性的，便于串起同一次问答的前后端日志。 */
+    /** 会话 id：前端不传时给一个一次性的，便于串起同一次问答的前后端日志（调用方每轮只取一次）。 */
     private String conversationId(AiChatRequest request) {
         return StringUtils.hasText(request.getConversationId())
-                ? request.getConversationId()
+                ? request.getConversationId().trim()
                 : UUID.randomUUID().toString().replace("-", "");
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // 会话（V20，MS1 批 2）：history 组装 + 会话列表/明细/删除
+    // ══════════════════════════════════════════════════════════════════
+
+    /**
+     * 从共享库组装会话历史（同一 {@code conversationId} 的最近 {@value #MAX_HISTORY_TURNS} 轮），
+     * 传给 AI 服务的 {@code history} 参数。
+     *
+     * <p>设计要点（方案 §6.1）：
+     * <ul>
+     *   <li><b>事实源是库不是实例</b>：AI 服务本身无状态（不持有会话），main 多实例下
+     *       任何节点都能从共享库里组装出相同的 history；</li>
+     *   <li><b>只回放纯文本问答对</b>（不带工具轨迹/引用）：与 AI 侧 {@code MAX_HISTORY_TURNS=6}
+     *       的既有口径一致，长对话的上下文价值递减；</li>
+     *   <li><b>失败的轮次（answer 为空）不进历史</b>：把「问答失败」回放给模型只会教它学样；</li>
+     *   <li>只查<b>本人</b>的会话：conversation_id 是前端可控的字符串，不按 user_id 收口
+     *       等于允许拿别人的问答当上下文（跨用户信息泄漏）。</li>
+     * </ul>
+     *
+     * @return 没有历史（新会话/未登录）返回 {@code null}——与"不传 history"的老契约一致
+     */
+    private List<Map<String, Object>> historyOf(String conversationId) {
+        if (!StringUtils.hasText(conversationId)) {
+            return null;
+        }
+        Long userId = AuthContext.userId().orElse(null);
+        if (userId == null) {
+            return null;
+        }
+        // 倒序取最近 N 条（1 条提问 + 1 条回答 = 1 轮），再反转成时间正序喂给模型
+        LambdaQueryWrapper<AiAskLog> qw = new LambdaQueryWrapper<AiAskLog>()
+                .eq(AiAskLog::getUserId, userId)
+                .eq(AiAskLog::getConversationId, conversationId)
+                .isNotNull(AiAskLog::getAnswer)
+                .orderByDesc(AiAskLog::getId);
+        Page<AiAskLog> page = askLogMapper.selectPage(new Page<>(1, MAX_HISTORY_TURNS * 2), qw);
+        List<AiAskLog> rows = new ArrayList<>(page.getRecords());
+        java.util.Collections.reverse(rows);
+        if (rows.isEmpty()) {
+            return null;
+        }
+        List<Map<String, Object>> history = new ArrayList<>();
+        for (AiAskLog row : rows) {
+            history.add(Map.of("role", "user", "content", row.getQuestion() == null ? "" : row.getQuestion()));
+            history.add(Map.of("role", "assistant", "content", row.getAnswer() == null ? "" : row.getAnswer()));
+        }
+        return history;
+    }
+
+    /**
+     * 会话列表：当前用户自己的会话，按最近活跃倒序（{@code projectId} 限定时只看该项目的会话）。
+     *
+     * <p>过滤在 Java 侧做而不是 SQL：会话列表量级小（每用户几十个），
+     * 没必要为它把窗口函数再复杂化一层。
+     */
+    public List<AiConversationVO> conversations(Long projectId, int limit) {
+        Long userId = AuthContext.userId().orElse(null);
+        if (userId == null) {
+            return List.of();
+        }
+        List<AiConversationVO> rows = askLogMapper.selectConversations(userId);
+        List<AiConversationVO> out = new ArrayList<>();
+        for (AiConversationVO row : rows) {
+            if (projectId != null && !projectId.equals(row.getProjectId())) {
+                continue;
+            }
+            out.add(row);
+        }
+        int capped = Math.max(1, Math.min(limit, 100));
+        return out.size() <= capped ? out : out.subList(0, capped);
+    }
+
+    /**
+     * 会话明细：该会话的全部问答轮次（时间正序，含完整答案）。
+     *
+     * <p>只查本人 + 必须有 conversation_id：前端拿不到的会话就是拿不到（越权即空）。
+     */
+    public List<AiAskLogVO> conversationMessages(String conversationId) {
+        Long userId = AuthContext.userId().orElse(null);
+        if (userId == null || !StringUtils.hasText(conversationId)) {
+            return List.of();
+        }
+        LambdaQueryWrapper<AiAskLog> qw = new LambdaQueryWrapper<AiAskLog>()
+                .eq(AiAskLog::getUserId, userId)
+                .eq(AiAskLog::getConversationId, conversationId.trim())
+                .orderByAsc(AiAskLog::getId);
+        return askLogMapper.selectList(qw).stream().map(AiAskLogVO::from).toList();
+    }
+
+    /**
+     * 删除会话：把该组记录的 {@code conversation_id} 置 NULL——
+     * 「会话归属」被撤掉（列表/继续追问都不可达），问答留痕本身保留（审计数据不改不删）。
+     *
+     * @return 清掉的轮数；会话不存在（别人的/已删的）返回 0，不报错（幂等删除）
+     */
+    public int deleteConversation(String conversationId) {
+        Long userId = AuthContext.userId().orElse(null);
+        if (userId == null || !StringUtils.hasText(conversationId)) {
+            return 0;
+        }
+        LambdaQueryWrapper<AiAskLog> qw = new LambdaQueryWrapper<AiAskLog>()
+                .eq(AiAskLog::getUserId, userId)
+                .eq(AiAskLog::getConversationId, conversationId.trim());
+        // ⚠️ MyBatis-Plus 默认忽略 null 字段，所以这里必须用 UpdateWrapper 显式 set null
+        com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<AiAskLog> uw =
+                new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<AiAskLog>()
+                        .eq(AiAskLog::getUserId, userId)
+                        .eq(AiAskLog::getConversationId, conversationId.trim())
+                        .set(AiAskLog::getConversationId, null);
+        return askLogMapper.update(null, uw);
     }
 
     private String joinIds(List<Long> ids) {

@@ -223,82 +223,117 @@ public class RetrievalService implements SearchPort {
         checkBackend();
 
         SearchScope effectiveScope = scope == null ? SearchScope.empty() : scope;
-        List<DocStore.Chunk> chunks = loadChunks(effectiveScope);
-        if (chunks.isEmpty()) {
-            return new SearchResult(0, List.of(), "none", false, effectiveScope.constrained()
-                    ? "作用域内没有可检索的切片（scope: " + effectiveScope.describe()
-                            + "）——越界即空，不退回全库（元数据缺失的文档按越界处理）"
-                    : "文档库里还没有切片（先上传并解析文档）");
-        }
+        boolean osCandidates = usesOsCandidates();
 
-        // ── 作用域硬过滤：先过滤再检索（两条后端都必须在这里收窄）──
-        if (effectiveScope.constrained()) {
-            Map<String, DocMeta> metas = docMetaStore.all();
-            List<DocStore.Chunk> inScope = new ArrayList<>(chunks.size());
-            for (DocStore.Chunk chunk : chunks) {
-                if (effectiveScope.matches(chunk.docId(),
-                        metas.getOrDefault(chunk.docId(), DocMeta.EMPTY))) {
-                    inScope.add(chunk);
-                }
-            }
-            scopeFiltered.increment(Math.max(0, chunks.size() - inScope.size()));
-            chunks = inScope;
-            if (chunks.isEmpty()) {
-                return new SearchResult(0, List.of(), "none", false,
-                        "作用域内没有可检索的切片（scope: " + effectiveScope.describe()
-                                + "；元数据缺失的文档按越界处理，见 PUT /documents/{docId}/meta）");
-            }
-        }
-
-        int k = Math.max(1, Math.min(topK != null ? topK : settings.getRetrieval().getTopK(), HARD_MAX_TOP_K));
-        int effectiveRecall = Math.max(k, recall != null ? recall : effectiveRecall());
-
-        Map<String, Double> kw = keywordScores(q, chunks);
-
+        List<DocStore.Chunk> chunks;
+        List<String> chunkKeys;
+        Map<String, Double> kw;
         Map<String, Double> vecScore = new LinkedHashMap<>();
         boolean vectorsUsed = false;
         String note = "";
-        try {
-            if (usesOpenSearch()) {
-                // ── 在线路由：向量召回交给 OpenSearch kNN（索引里找；缺失的切片幂等 upsert 进去）──
-                vecScore.putAll(recallByOpenSearch(chunks, q, effectiveRecall, effectiveScope));
-                vectorsUsed = !vecScore.isEmpty();
-                // 这条路径已接线，但**未实测**（集群部署后要按《OpenSearch部署与接入.md》做 top-k 一致性验证）：
-                // 把话写进 note，别让使用者以为是验证过的能力
-                note = "OpenSearch 路由已接线（**未实测**：未对真集群跑过 top-k 一致性验证，" 
-                        + "口径见 docs/OpenSearch部署与接入.md 步骤 19）";
-                if (settings.getOpenSearch().isHybrid()) {
-                    note = note + "；hybrid（BM25+kNN）已开启";
-                }
-            } else {
-                // ── local：进程内余弦 + workDir/vectors 缓存 ──
-                Map<String, float[]> vectors = embedChunksForQuery(chunks);
-                List<float[]> queryVectors = vec.embedTexts(List.of(q), null);
-                if (!queryVectors.isEmpty()) {
-                    float[] queryVector = queryVectors.get(0);
-                    for (DocStore.Chunk chunk : chunks) {
-                        float[] vector = vectors.get(chunkKey(chunk));
-                        if (vector != null) {
-                            vecScore.put(chunkKey(chunk), vec.cosine(queryVector, vector));
-                        }
+        int k = Math.max(1, Math.min(topK != null ? topK : settings.getRetrieval().getTopK(), HARD_MAX_TOP_K));
+        int effectiveRecall = Math.max(k, recall != null ? recall : effectiveRecall());
+
+        if (osCandidates) {
+            // ── OS 驱动候选（无状态化 B/M2，2026-11-04）：候选直接来自 OpenSearch，
+            //    不再读实例本地 work/docs——任意副本检索结果一致、本地缓存清空不影响检索。──
+            int candidateLimit = Math.max(k, settings.getRetrieval().getOsCandidateLimit());
+            OpenSearchIndex.ScopeChunks loaded = openSearchIndex.chunksOfScope(effectiveScope, candidateLimit);
+            chunks = loaded.chunks();
+            chunkKeys = loaded.keys();
+            if (chunks.isEmpty()) {
+                return new SearchResult(0, List.of(), "none", false, effectiveScope.constrained()
+                        ? "作用域内没有可检索的切片（scope: " + effectiveScope.describe()
+                                + "）——越界即空，不退回全库（元数据缺失的文档按越界处理）"
+                        : "索引里还没有切片（先上传并解析文档；存量可跑 POST /admin/reindex 补写）");
+            }
+            if (chunks.size() >= candidateLimit) {
+                log.warn("OS 候选达到上界 {}（作用域更大，关键词那一路的候选池被截断；向量召回不受影响）",
+                        candidateLimit);
+            }
+            // 作用域过滤已在 chunksOfScope 的 bool.filter 下推完成（与 kNN 的 filterOf 同一套子句、
+            // 同一"缺失 ≠ 通配"语义），不再走本地 DocMetaStore 过滤。
+            kw = keywordScores(q, chunks, chunkKeys);
+            vecScore.putAll(recallByOsCandidates(q, effectiveRecall, effectiveScope));
+            vectorsUsed = !vecScore.isEmpty();
+            note = "候选与召回均由 OpenSearch 驱动（无状态检索：不依赖实例本地文档）";
+            if (settings.getOpenSearch().isHybrid()) {
+                note = note + "；hybrid（BM25+kNN）已开启";
+            }
+        } else {
+            // ── 本地候选（改造前行为逐字保留：AI_RETRIEVAL_SOURCE=local 的回退口径）──
+            chunks = loadChunks(effectiveScope);
+            if (chunks.isEmpty()) {
+                return new SearchResult(0, List.of(), "none", false, effectiveScope.constrained()
+                        ? "作用域内没有可检索的切片（scope: " + effectiveScope.describe()
+                                + "）——越界即空，不退回全库（元数据缺失的文档按越界处理）"
+                        : "文档库里还没有切片（先上传并解析文档）");
+            }
+
+            // ── 作用域硬过滤：先过滤再检索（两条后端都必须在这里收窄）──
+            if (effectiveScope.constrained()) {
+                Map<String, DocMeta> metas = docMetaStore.all();
+                List<DocStore.Chunk> inScope = new ArrayList<>(chunks.size());
+                for (DocStore.Chunk chunk : chunks) {
+                    if (effectiveScope.matches(chunk.docId(),
+                            metas.getOrDefault(chunk.docId(), DocMeta.EMPTY))) {
+                        inScope.add(chunk);
                     }
                 }
-                vectorsUsed = !vecScore.isEmpty();
+                scopeFiltered.increment(Math.max(0, chunks.size() - inScope.size()));
+                chunks = inScope;
+                if (chunks.isEmpty()) {
+                    return new SearchResult(0, List.of(), "none", false,
+                            "作用域内没有可检索的切片（scope: " + effectiveScope.describe()
+                                    + "；元数据缺失的文档按越界处理，见 PUT /documents/{docId}/meta）");
+                }
             }
-        } catch (VecClient.VecException e) {
-            // ⚠️ 降级边界：local 路径上的向量服务不可用 → 降级为关键词检索（note 写明原因）。
-            // **但 opensearch 路径上的失败不降级**：集群不可达时退回"进程内算"正是最危险的那种
-            // 静默降级（"以为在用集群"），必须显式抛给使用者；而且目标集群里可能已经有几十万切片，
-            // 关键词那一路根本召回不全，给出部分结果比报错更容易误导。
-            if (usesOpenSearch()) {
-                throw e;
+
+            chunkKeys = chunks.stream().map(RetrievalService::chunkKey).toList();
+            kw = keywordScores(q, chunks, chunkKeys);
+
+            try {
+                if (usesOpenSearch()) {
+                    // ── 在线路由：向量召回交给 OpenSearch kNN（索引里找；缺失的切片幂等 upsert 进去）──
+                    vecScore.putAll(recallByOpenSearch(chunks, q, effectiveRecall, effectiveScope));
+                    vectorsUsed = !vecScore.isEmpty();
+                    // 这条路径已接线，但**未实测**（集群部署后要按《OpenSearch部署与接入.md》做 top-k 一致性验证）：
+                    // 把话写进 note，别让使用者以为是验证过的能力
+                    note = "OpenSearch 路由已接线（**未实测**：未对真集群跑过 top-k 一致性验证，"
+                            + "口径见 docs/OpenSearch部署与接入.md 步骤 19）";
+                    if (settings.getOpenSearch().isHybrid()) {
+                        note = note + "；hybrid（BM25+kNN）已开启";
+                    }
+                } else {
+                    // ── local：进程内余弦 + workDir/vectors 缓存 ──
+                    Map<String, float[]> vectors = embedChunksForQuery(chunks);
+                    List<float[]> queryVectors = vec.embedTexts(List.of(q), null);
+                    if (!queryVectors.isEmpty()) {
+                        float[] queryVector = queryVectors.get(0);
+                        for (DocStore.Chunk chunk : chunks) {
+                            float[] vector = vectors.get(chunkKey(chunk));
+                            if (vector != null) {
+                                vecScore.put(chunkKey(chunk), vec.cosine(queryVector, vector));
+                            }
+                        }
+                    }
+                    vectorsUsed = !vecScore.isEmpty();
+                }
+            } catch (VecClient.VecException e) {
+                // ⚠️ 降级边界：local 路径上的向量服务不可用 → 降级为关键词检索（note 写明原因）。
+                // **但 opensearch 路径上的失败不降级**：集群不可达时退回"进程内算"正是最危险的那种
+                // 静默降级（"以为在用集群"），必须显式抛给使用者；而且目标集群里可能已经有几十万切片，
+                // 关键词那一路根本召回不全，给出部分结果比报错更容易误导。
+                if (usesOpenSearch()) {
+                    throw e;
+                }
+                note = "向量服务不可用（" + e.getMessage() + "），本次仅用关键词召回";
             }
-            note = "向量服务不可用（" + e.getMessage() + "），本次仅用关键词召回";
         }
 
         Map<String, DocStore.Chunk> byKey = new LinkedHashMap<>();
-        for (DocStore.Chunk chunk : chunks) {
-            byKey.putIfAbsent(chunkKey(chunk), chunk);
+        for (int i = 0; i < chunks.size() && i < chunkKeys.size(); i++) {
+            byKey.putIfAbsent(chunkKeys.get(i), chunks.get(i));
         }
 
         // 融合：向量榜（语义）在前，关键词榜（字面）补齐，去重靠 LinkedHashSet 的插入顺序
@@ -523,6 +558,72 @@ public class RetrievalService implements SearchPort {
     }
 
     // ══════════════════════════════════════════════════════════════
+    // OS 驱动候选（无状态化 B 项，2026-11-04）
+    // ══════════════════════════════════════════════════════════════
+
+    /**
+     * 检索候选是否由 OpenSearch 驱动：
+     * <ul>
+     *   <li>{@code os}：显式开启（此时 {@code VEC_BACKEND} 必须 = opensearch，否则显式报错——
+     *       候选来自索引就必须以它为召回后端，混搭等于"候选在集群、向量在本地"，两套事实）；</li>
+     *   <li>{@code local}：显式回退（改造前行为逐字保留）；</li>
+     *   <li>{@code auto} / 空：跟随 {@code VEC_BACKEND}（=opensearch 即 os）。</li>
+     * </ul>
+     */
+    private boolean usesOsCandidates() {
+        String source = settings.getRetrieval().getSource();
+        String mode = source == null || source.isBlank() ? "auto" : source.strip().toLowerCase();
+        if ("os".equals(mode)) {
+            if (!usesOpenSearch()) {
+                throw new VecClient.VecException(
+                        "AI_RETRIEVAL_SOURCE=os 但 VEC_BACKEND=" + settings.getRetrieval().getBackend()
+                                + "（候选来自 OpenSearch 就必须以它为召回后端）；"
+                                + "要么把 VEC_BACKEND 设为 opensearch，要么把 AI_RETRIEVAL_SOURCE 改回 local");
+            }
+            return true;
+        }
+        if ("local".equals(mode)) {
+            return false;
+        }
+        if (!"auto".equals(mode)) {
+            log.warn("未知的 AI_RETRIEVAL_SOURCE={}，按 auto 处理（跟随 VEC_BACKEND）", source);
+        }
+        return usesOpenSearch();
+    }
+
+    /**
+     * OS 驱动候选下的向量召回：<b>只 embed 查询本身</b>，kNN（与可选的 BM25 融合）全在索引上完成。
+     *
+     * <p>与 {@link #recallByOpenSearch}（本地候选路径）的三点不同：
+     * <ol>
+     *   <li><b>不为候选补算/补写向量</b>——候选本身就是索引里的切片，向量在入库（DocIndexer）
+     *       时就该写好；查询侧的懒补算在"候选 = 索引内容"的世界里没有意义（缺向量 = 缺切片，
+     *       那是入库的失败，要靠 reindex 修，而不是每次提问偷偷补）；</li>
+     *   <li><b>命中键 = 索引里的存储键</b>——不需要 byKey 回填，也不存在"本地没有 → 命中被丢弃"
+     *       的数据隔离问题；</li>
+     *   <li><b>查询向量只编码一次</b>——旧路径会先把整批候选 embed 一遍（一次问答 = 全库向量
+     *       重算）正是 B 项要消灭的开销。</li>
+     * </ol>
+     */
+    private Map<String, Double> recallByOsCandidates(String query, int recall, SearchScope scope) {
+        List<float[]> queryVectors = vec.embedTexts(List.of(query), null);
+        if (queryVectors.isEmpty()) {
+            throw new VecClient.VecException("查询向量返回为空，无法执行 kNN 检索");
+        }
+        float[] queryVector = queryVectors.get(0);
+        if (!indexEnsured) {
+            openSearchIndex.ensureIndexOnce(queryVector.length);
+            indexEnsured = true;
+        }
+        List<OpenSearchIndex.SearchHit> hits = openSearchIndex.search(queryVector, query, recall, scope);
+        Map<String, Double> out = new LinkedHashMap<>();
+        for (OpenSearchIndex.SearchHit hit : hits) {
+            out.putIfAbsent(hit.chunkKey(), hit.score());
+        }
+        return out;
+    }
+
+    // ══════════════════════════════════════════════════════════════
     // 后端守卫
     // ══════════════════════════════════════════════════════════════
 
@@ -697,6 +798,9 @@ public class RetrievalService implements SearchPort {
     /**
      * 关键词打分（简化版 BM25），返回 {@code {切片键: 分数}}。
      *
+     * <p>{@code keys} 与 {@code chunks} <b>下标一一对应</b>：OS 驱动候选时传索引里的存储切片键
+     * （版本漂移时现算键会与索引错位），本地候选传现算键（{@link #chunkKey}）。
+     *
      * <ul>
      *   <li>完整查询命中 → 高权重（12 分）；</li>
      *   <li>单个检索项命中 → 基础分 + 词频加成（{@code 1 + min(count,5)*0.25}）；</li>
@@ -706,7 +810,7 @@ public class RetrievalService implements SearchPort {
      *
      * <p>查询与切片文本都先 {@link #fold(String)}：这样"半角查询"能命中文档里的全角写法，反之亦然。
      */
-    Map<String, Double> keywordScores(String query, List<DocStore.Chunk> chunks) {
+    Map<String, Double> keywordScores(String query, List<DocStore.Chunk> chunks, List<String> keys) {
         List<String> terms = queryTerms(query);
         String raw = fold(query).strip().toLowerCase();
         if (terms.isEmpty() && raw.isEmpty()) {
@@ -728,7 +832,8 @@ public class RetrievalService implements SearchPort {
         int n = chunks.size();
 
         Map<String, Double> scores = new LinkedHashMap<>();
-        for (DocStore.Chunk chunk : chunks) {
+        for (int i = 0; i < chunks.size(); i++) {
+            DocStore.Chunk chunk = chunks.get(i);
             String low = fold(chunk.text()).toLowerCase();
             double score = 0.0;
             if (!raw.isEmpty() && low.contains(raw)) {
@@ -743,7 +848,7 @@ public class RetrievalService implements SearchPort {
                 score += idf * (1 + Math.min(count, 5) * 0.25);
             }
             if (score > 0) {
-                scores.put(chunkKey(chunk), score);
+                scores.put(i < keys.size() ? keys.get(i) : chunkKey(chunk), score);
             }
         }
         return scores;

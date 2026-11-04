@@ -77,6 +77,15 @@ public class AiAskLog implements Serializable {
      */
     private String bizEntities;
 
+    /**
+     * 会话 id（V20）：同一会话的多轮问答共用一个 id，history 由后端按它从库里组装
+     * （无状态化：AI 侧不持有会话状态，任何 main 实例都能组装出相同的 history）。
+     *
+     * <p>存量行为 {@code null}（V20 之前的问答不属于任何会话）；
+     * 「删除会话」= 把该组记录的 conversation_id 置 NULL（审计留痕不删，只撤会话归属）。
+     */
+    private String conversationId;
+
     /** 提问时间。 */
     private LocalDateTime createTime;
 }
