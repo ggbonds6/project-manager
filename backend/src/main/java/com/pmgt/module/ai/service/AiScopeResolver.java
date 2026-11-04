@@ -188,6 +188,13 @@ public class AiScopeResolver {
                 .stream().map(Payment::getId).toList();
         Set<Long> contractIds = visibleContractIds(projectId);
 
+        // 2026-11-04：按冗余 project_id 收附件（本项目 + 直接子项目）——间接归属（bizType+bizId）可能悬空，
+        // 冗余列是附件与项目的直接事实，两者并存命中任一即可。
+        List<Long> subTree = new ArrayList<>(List.of(projectId));
+        subTree.addAll(projectMapper.selectList(new LambdaQueryWrapper<Project>()
+                        .eq(Project::getParentId, projectId))
+                .stream().map(Project::getId).toList());
+        qw.or(o -> o.in(Attachment::getProjectId, subTree));
         qw.and(w -> {
             w.eq(Attachment::getBizType, "PROJECT").eq(Attachment::getBizId, projectId);
             if (!phaseIds.isEmpty()) {

@@ -19,6 +19,8 @@ public class Attachment implements Serializable {
     @TableId(type = IdType.AUTO)
     private Long id;
 
+    /** 最终归属项目（冗余列）：上传时按 bizType 解析写入；NULL=归属悬空（异常，须标红）。 */
+    private Long projectId;
     private String bizType;
     private Long bizId;
     private String attachType;
