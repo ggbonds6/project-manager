@@ -19,18 +19,8 @@ class ScopeSqlPrintTest {
         LambdaQueryWrapper<Attachment> qw = new LambdaQueryWrapper<Attachment>()
                 .orderByDesc(Attachment::getUploadTime)
                 .orderByDesc(Attachment::getId);
-        // 与 AiScopeResolver.listByProject 中新增的 or 分支一致
-        qw.or(o -> o.in(Attachment::getProjectId, subTree));
-        // 与既有四类归属一致
-        qw.and(w -> {
-            w.eq(Attachment::getBizType, "PROJECT").eq(Attachment::getBizId, projectId);
-            w.or(o -> o.eq(Attachment::getBizType, "PROJECT_PHASE").in(Attachment::getBizId, List.of(593L)));
-            w.or(o -> o.eq(Attachment::getBizType, "PAYMENT").in(Attachment::getBizId, List.of(271L, 272L)));
-            w.or(o -> o.eq(Attachment::getBizType, "CONTRACT").in(Attachment::getBizId, List.of(105L)));
-        });
-
-        System.out.println("=== WHERE 片段 ===");
-        System.out.println(qw.getSqlSegment());
+        // 与简化后的 AiScopeResolver.listByProject 一致：只按 project_id（含直接子项目）
+        qw.in(Attachment::getProjectId, List.of(66L));
         System.out.println("=== 参数 ===");
         System.out.println(qw.getParamNameValuePairs());
     }
