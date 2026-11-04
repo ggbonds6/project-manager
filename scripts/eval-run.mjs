@@ -35,7 +35,8 @@ const AI = arg('--ai', 'http://10.254.208.87:8100');
 const ACCOUNT = arg('--account', 'admin');
 const PASSWORD = arg('--password', '123456');
 const ONLY_SEARCH = argv.includes('--only-search');
-const REJUDGE = arg('--rejudge', '');   // 传入已有 results 文件路径 → 离线重判
+const REJUDGE = arg('--rejudge', '');
+const ONLY_IDS = (arg('--ids', '') || '').split(',').map((x) => Number(x.trim())).filter((x) => x > 0);   // 传入已有 results 文件路径 → 离线重判
 const ONLY_ANSWER = argv.includes('--only-answer');
 const TOPK = Number(arg('--topk', '5'));
 const CONCURRENCY = Math.max(1, Number(arg('--concurrency', '4')));
@@ -163,7 +164,8 @@ async function pool(items, limit, fn) {
 /** 离线重判：读已有 run-*.json，用当前判分口径重算（不调用任何接口）。 */
 function rejudge(file) {
   const run = JSON.parse(fs.readFileSync(file, 'utf8'));
-  const enabled = spec.cases.filter((c) => c.enabled !== false);
+  let enabled = spec.cases.filter((c) => c.enabled !== false);
+  if (ONLY_IDS.length) enabled = enabled.filter((c) => ONLY_IDS.includes(c.id));
   let answerN = 0, answerHitN = 0, refusalN = 0, refusalOkN = 0, trapN = 0, trapOkN = 0;
   let searchN = 0, searchHit = 0, mrrSum = 0, citeN = 0, citeOkN = 0;
   const failed = [];
@@ -208,7 +210,8 @@ function rejudge(file) {
 
 async function main() {
   const token = await login();
-  const enabled = spec.cases.filter((c) => c.enabled !== false);
+  let enabled = spec.cases.filter((c) => c.enabled !== false);
+  if (ONLY_IDS.length) enabled = enabled.filter((c) => ONLY_IDS.includes(c.id));
   console.log(`登录成功：${MAIN} ｜ AI=${AI} ｜ 题数=${enabled.length} ｜ topK=${TOPK} ｜ 并发=${CONCURRENCY}`);
   const t0 = Date.now();
   const rows = new Array(enabled.length);
