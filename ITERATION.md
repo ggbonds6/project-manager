@@ -195,6 +195,32 @@
   否则新旧切片版本错乱——C0 落地时需把代码常量设为 2 并同步部署顺序。
 - **验证**：文档交付（未改代码）；check-docs ✅。
 - **提交**：`13a12e8`
+- **提交**：`13a12e8`
+
+### code-1.33 — 清洗规则语义化命名 + env 契约类收敛（2026-11-04）
+
+- **命名整改（用户要求：严格按阿里巴巴 Java 开发规范，禁止 C1/C7 这类编号命名）**：
+  - 类名 11 个：`C1HeaderFooter`→`HeaderFooterRemovalRule`、`C2PageNumber`→`PageNumberRemovalRule`、
+    `C3Whitespace`→`WhitespaceNormalizeRule`、`C4LineMerge`→`BrokenLineMergeRule`、`C5Table`→`TableBlockMarkingRule`、
+    `C6ParagraphDedup`→`ParagraphDedupeRule`、`C7Encoding`→`EncodingNormalizeRule`、`C8Watermark`→`WatermarkRemovalRule`、
+    `C9LatexDecorate`→`LatexDecorationStripRule`、`C10Ligature`→`LigatureNormalizeRule`、`C11Decorative`→`DecorativeLineRemovalRule`；
+  - 规则 id 同步语义化（kebab-case）：`header-footer` / `page-number` / `whitespace` / `line-merge` / `table` /
+    `dedupe` / `encoding` / `watermark` / `latex` / `ligature` / `decorative`——它们会进 `rules_fired` 指标标签与
+    `clean_diff.rule` 字段，语义化后运维/审计能直接读懂；
+  - `@DisplayName` 同步（"C1 正例"→"页眉页脚 正例"）；
+  - **影响面**：历史 clean_diff 里仍是 `c1~c11`（映射表见文档 §9.2）；监控看板标签需改（已列入注意事项）。
+- **env 契约类收敛（91 → 79 项，业务零影响）**：
+  - 删除 12 个键：`AI_PIPELINE_CHUNK_KEY_FORMAT`、`AI_PIPELINE_PARSE_REV/CLEAN_REV/CHUNK_REV`、`AI_CLEAN_RULES`、
+    `OCR_SEAL`/`OCR_SEAL_MIN_PIXELS`、`OCR_PLATFORM_DPI/FORMAT/QUALITY`、`SCANNED_CHAR_THRESHOLD`、`VEC_EMBED_DIMENSIONS`；
+  - **做法**只删「绑定占位符」（yml 的 `${ENV:default}`），Java 字段与读取路径一行未改 → 行为不变；
+    默认值与线上实际值对齐（`cleanRev` 由 0 常量化为 **2**，即 87 已设的值）；
+  - 三处同步：`application.yml`（删 11 行绑定）、`ai-backend/.env.example`（删 12 行 + 顶部加"配置分层"说明）、
+    87 的 `ai/.env`（删 12 行，备份 `.env.bak-*`）；
+  - 测试更新 3 处断言（binding 默认值、stage-report 的 clean_rev、规则 id 串）→ **全量 303 通过**。
+- **后续注意事项已写入文档 §9.3**（6 条）：rev 成代码契约（改算法必须发版递增）、历史映射、看板标签、
+  C1 策略集中未做（做 NL2SQL 前必须完成）、残留键不报错但不生效、备份保留策略。
+- **提交**：`7915136`
+
 
 
 
@@ -317,6 +343,7 @@
 | code-1.30 | 2026-11-04 | **测试集定稿 36 条（含陷阱题）+ 附件与数据库融合问答方案** | ① 核对合同原文：四期付款 30%/40%/20%/剩余；用户所说「10% 质保金」实为 4.4 条**履约保函**（¥3,725,630）——#30 改为 trap 陷阱题，新增 #35 履约保函/#36 质保期；② 项目 66 灌入演示数据（合同 37,256,300 + 四期付款），结构化题 #33/#34 启用；③ 新增 docs/附件与数据库融合问答方案.md（语义路由/混合引用 dataRefs/跨源冲突以库为准/受限 NL2SQL 六条约束，S1~S5 路线）；④ 解析精度核查：页码完整（page_no 1~30）、内容无遗漏，但发现 26 处 LaTeX 装饰噪声（数值与公司名被 `$ \underline{\text{X}} $` 包裹）→ 提案清洗规则 c9 | `c29fb0f` |
 | code-1.31 | 2026-11-04 | **清洗规则 c9~c11 + 评估链路（/admin/search + 跑批脚本）** | 对照市面常见 PDF 清理缺陷，新增三条规则：c9 LaTeX 装饰剥离（实测合同 26 处把公司名/比例/金额包在 LaTeX 里）、c10 软连字符与连字归一（U+00AD、ﬁ/ﬂ/ffi）、c11 装饰分隔行清理；同时把默认规则清单从硬编码 c1~c7 改为空（按 defaultEnabled 自动启用，新规则免改配置）。评估链路：AI 新增 `POST /admin/search`（top-k 切片带 page_no），`scripts/eval-run.mjs` 算 recall@5/MRR/答案命中/拒答/陷阱/引用准确率并落盘；单测 32/32、全量 303 通过 | `ed0d330` |
 | code-1.32 | 2026-11-04 | **配置治理与环境变量收敛方案（含清洗规则设计评审）** | 用户批评：清洗规则不该靠 env（应用责任链/装饰器），env 过多。评估结论：① 规则对象 + 有序列表已是责任链等价实现（顺序即链、逐环留痕），**真正的问题是启用集合从 env 来**——规则清单是代码契约，应回 `defaultEnabled`；装饰器不适用（清洗是顺序变换非包裹增强）。② env 实测：AI 侧 **91 项**、主系统 24 项；四分：必填 15 / 可调应收敛 35 / 代码契约 10 / 内部细节外泄 10。③ 目标四层模型（L0 代码常量 → L1 凭据 → L2 策略集中文件 → L3 feature flag），env 收敛到 ~25 项。④ 给出逐项迁移清单与 C0~C4 计划，并明确"做 L4 受限 NL2SQL 前必须先完成 L0/L2 分层" | `13a12e8` |
+| code-1.33 | 2026-11-04 | **清洗规则语义化命名（阿里规范）+ env 契约类收敛 12 项** | ① 命名：11 个规则类 `C1HeaderFooter`→`HeaderFooterRemovalRule` 等，规则 id `c1~c11`→`header-footer/page-number/whitespace/line-merge/table/dedupe/encoding/watermark/latex/ligature/decorative`（配置/指标/clean_diff 同步），DisplayName 一并语义化；② env 从 **91 → 79 项**：删除 `AI_PIPELINE_CHUNK_KEY_FORMAT/PARSE_REV/CLEAN_REV/CHUNK_REV`、`AI_CLEAN_RULES`、`OCR_SEAL*`/`OCR_PLATFORM_*`/`SCANNED_CHAR_THRESHOLD`、`VEC_EMBED_DIMENSIONS`（只删绑定占位符，字段与读取路径未改，默认值=线上值；cleanRev 常量化为 2）；三处同步（yml/example/87 .env，已备份）；全量测试 **303 通过**。修改清单与 6 条后续注意事项见 `docs/配置治理与环境变量收敛方案.md` §9 | `7915136` |
 
 > 各迭代的完整交付说明见下方「各迭代明细」。
 
