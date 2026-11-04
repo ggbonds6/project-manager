@@ -252,7 +252,7 @@
 - **测试集 3 处页码修正**（核对 work/docs 实际页码）：#35 履约保函 8→**9**、#36 质保期 9→**15**、#30 陷阱题 → **9**。
 - **结论**：基线全项达标，说明"新清洗规则 + legacy 切分 + 当前检索链路"在 36 条真实问答上表现良好；
   下一步（第 3 步）开 `AI_CHUNK_IMPROVED=true` 做同一批对照，验证表格题是否进一步提升。
-- **提交**：见下方哈希回填
+- **提交**：`3072a7a`
 
 
 
@@ -378,7 +378,7 @@
 | code-1.31 | 2026-11-04 | **清洗规则 c9~c11 + 评估链路（/admin/search + 跑批脚本）** | 对照市面常见 PDF 清理缺陷，新增三条规则：c9 LaTeX 装饰剥离（实测合同 26 处把公司名/比例/金额包在 LaTeX 里）、c10 软连字符与连字归一（U+00AD、ﬁ/ﬂ/ffi）、c11 装饰分隔行清理；同时把默认规则清单从硬编码 c1~c7 改为空（按 defaultEnabled 自动启用，新规则免改配置）。评估链路：AI 新增 `POST /admin/search`（top-k 切片带 page_no），`scripts/eval-run.mjs` 算 recall@5/MRR/答案命中/拒答/陷阱/引用准确率并落盘；单测 32/32、全量 303 通过 | `ed0d330` |
 | code-1.32 | 2026-11-04 | **配置治理与环境变量收敛方案（含清洗规则设计评审）** | 用户批评：清洗规则不该靠 env（应用责任链/装饰器），env 过多。评估结论：① 规则对象 + 有序列表已是责任链等价实现（顺序即链、逐环留痕），**真正的问题是启用集合从 env 来**——规则清单是代码契约，应回 `defaultEnabled`；装饰器不适用（清洗是顺序变换非包裹增强）。② env 实测：AI 侧 **91 项**、主系统 24 项；四分：必填 15 / 可调应收敛 35 / 代码契约 10 / 内部细节外泄 10。③ 目标四层模型（L0 代码常量 → L1 凭据 → L2 策略集中文件 → L3 feature flag），env 收敛到 ~25 项。④ 给出逐项迁移清单与 C0~C4 计划，并明确"做 L4 受限 NL2SQL 前必须先完成 L0/L2 分层" | `13a12e8` |
 | code-1.33 | 2026-11-04 | **清洗规则语义化命名（阿里规范）+ env 契约类收敛 12 项** | ① 命名：11 个规则类 `C1HeaderFooter`→`HeaderFooterRemovalRule` 等，规则 id `c1~c11`→`header-footer/page-number/whitespace/line-merge/table/dedupe/encoding/watermark/latex/ligature/decorative`（配置/指标/clean_diff 同步），DisplayName 一并语义化；② env 从 **91 → 79 项**：删除 `AI_PIPELINE_CHUNK_KEY_FORMAT/PARSE_REV/CLEAN_REV/CHUNK_REV`、`AI_CLEAN_RULES`、`OCR_SEAL*`/`OCR_PLATFORM_*`/`SCANNED_CHAR_THRESHOLD`、`VEC_EMBED_DIMENSIONS`（只删绑定占位符，字段与读取路径未改，默认值=线上值；cleanRev 常量化为 2）；三处同步（yml/example/87 .env，已备份）；全量测试 **303 通过**。修改清单与 6 条后续注意事项见 `docs/配置治理与环境变量收敛方案.md` §9 | `7915136` |
-| code-1.34 | 2026-11-04 | **部署 v1.2.9/v1.2.10 + v3.7.9，评估基线达标（recall@5=1.0）** | 部署：87 的 AI v1.2.9→v1.2.10（闸门修复）、87/86 主系统 v3.7.9（V17 已执行）；force reindex（clean_rev=2）→ 48 切片、清理旧 13 条。**基线（legacy 切分 + 新清洗）：recall@5=1.000、MRR@10=0.901、答案命中=1.000、拒答=1.000、陷阱=1.000、引用准确率=1.000，全部达标、0 失败题**（`eval/results/baseline-legacy-chunking.json`）。同时改进跑批脚本（并发池/数字为主判据/`--rejudge` 离线重判/存全文答案），修正测试集 3 处页码 | 见下方明细 |
+| code-1.34 | 2026-11-04 | **部署 v1.2.9/v1.2.10 + v3.7.9，评估基线达标（recall@5=1.0）** | 部署：87 的 AI v1.2.9→v1.2.10（闸门修复）、87/86 主系统 v3.7.9（V17 已执行）；force reindex（clean_rev=2）→ 48 切片、清理旧 13 条。**基线（legacy 切分 + 新清洗）：recall@5=1.000、MRR@10=0.901、答案命中=1.000、拒答=1.000、陷阱=1.000、引用准确率=1.000，全部达标、0 失败题**（`eval/results/baseline-legacy-chunking.json`）。同时改进跑批脚本（并发池/数字为主判据/`--rejudge` 离线重判/存全文答案），修正测试集 3 处页码 | `3072a7a` |
 
 > 各迭代的完整交付说明见下方「各迭代明细」。
 
