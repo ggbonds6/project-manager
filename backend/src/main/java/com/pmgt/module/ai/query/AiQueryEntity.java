@@ -57,7 +57,8 @@ public enum AiQueryEntity {
             fields(
                     f("projectId", "整数", "项目 id；只统计该项目", null),
                     required(f("kind", "字符串", "统计口径（必填）", List.of("phase_attachment_count",
-                            "type_distribution", "year_amount")))
+                            "type_distribution", "year_amount", "contract_amount_total",
+                            "payment_progress", "project_status_count")))
             ),
             "{\"filters\":{\"projectId\":12,\"kind\":\"phase_attachment_count\"},\"limit\":20}");
 
@@ -67,6 +68,12 @@ public enum AiQueryEntity {
     public static final String KIND_TYPE_DISTRIBUTION = "type_distribution";
     /** 统计口径：年度资金。 */
     public static final String KIND_YEAR_AMOUNT = "year_amount";
+    /** 统计口径：范围内合同金额合计（2026-11-04 新增，回答"合同总额多少"类问题）。 */
+    public static final String KIND_CONTRACT_AMOUNT_TOTAL = "contract_amount_total";
+    /** 统计口径：资金执行情况（合同总额/已付/执行率，2026-11-04 新增）。 */
+    public static final String KIND_PAYMENT_PROGRESS = "payment_progress";
+    /** 统计口径：项目按状态计数（2026-11-04 新增）。 */
+    public static final String KIND_PROJECT_STATUS_COUNT = "project_status_count";
 
     private final String key;
     private final Map<String, FieldSpec> fields;

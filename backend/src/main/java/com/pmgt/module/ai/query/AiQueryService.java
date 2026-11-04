@@ -368,6 +368,9 @@ public class AiQueryService {
             case AiQueryEntity.KIND_PHASE_ATTACHMENT_COUNT -> phaseAttachmentCount(projectIds, limit);
             case AiQueryEntity.KIND_TYPE_DISTRIBUTION -> typeDistribution(projectIds, limit);
             case AiQueryEntity.KIND_YEAR_AMOUNT -> yearAmount(projectIds, limit);
+            case AiQueryEntity.KIND_CONTRACT_AMOUNT_TOTAL -> contractAmountTotal(projectIds);
+            case AiQueryEntity.KIND_PAYMENT_PROGRESS -> paymentProgress(projectIds);
+            case AiQueryEntity.KIND_PROJECT_STATUS_COUNT -> projectStatusCount(projectIds);
             default -> throw AiQueryException.badRequest(
                     "entity=stats 的 kind 取值非法：「" + kind + "」。" + AiQueryEntity.STATS.supportHint());
         };
@@ -379,6 +382,123 @@ public class AiQueryService {
      * <p>它就是"某项目某阶段有几个附件"这类问题的正解：AI 侧只看得见已入库文档，
      * 数出来永远偏小，只有回到主系统按业务归属计数才是对的。
      */
+
+    // ══════════════════════════════════════════════════════════════
+    // 2026-11-04 新增：金额与进度类口径（S1）
+    // 背景：模型回答"合同总额多少 / 付了多少 / 项目几个在建"时，
+    // 原来只能靠附件里的条文推算（易错、且与系统登记值不一致）；这三条让它可以查准。
+    // ══════════════════════════════════════════════════════════════
+
+    /** 范围内"可见合同"的 id 集合（去重；与项目详情页看到的合同口径一致）。 */
+    private java.util.Set<Long> visibleContractIds(List<Long> projectIds) {
+        java.util.Set<Long> ids = new java.util.LinkedHashSet<>();
+        for (Long pid : projectIds) {
+            ids.addAll(contractLinkService.visibleContractIds(pid));
+        }
+        return ids;
+    }
+
+    /** {@code kind=contract_amount_total}：合同金额合计 + 合同数。 */
+    private AiQueryData contractAmountTotal(List<Long> projectIds) {
+        String scopeText = scopeText(projectIds);
+        String caliber = "合同登记金额（contract.contract_amount）合计；已逻辑删除的合同不计；"
+                + "同一合同覆盖多个项目时按合同主键去重、不重复计入；金额单位：元；" + SCOPE_RESTRICT_NOTE;
+        if (projectIds.isEmpty()) {
+            return AiQueryData.of(List.of(), "元", caliber, now(), scopeText);
+        }
+        java.util.Set<Long> ids = visibleContractIds(projectIds);
+        if (ids.isEmpty()) {
+            return AiQueryData.of(List.of(), "元", caliber, now(), scopeText);
+        }
+        List<Contract> list = contractMapper.selectList(
+                new LambdaQueryWrapper<Contract>().in(Contract::getId, ids));
+        java.math.BigDecimal total = java.math.BigDecimal.ZERO;
+        for (Contract c : list) {
+            if (c.getContractAmount() != null) {
+                total = total.add(c.getContractAmount());
+            }
+        }
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("contractCount", list.size());
+        row.put("contractAmountTotal", total);
+        return AiQueryData.of(List.of(row), "元", caliber, now(), scopeText);
+    }
+
+    /** {@code kind=payment_progress}：合同总额 / 已付 / 未付 / 执行率。 */
+    private AiQueryData paymentProgress(List<Long> projectIds) {
+        String scopeText = scopeText(projectIds);
+        String caliber = "已付 = payment.paid_amount 之和（只计该项目范围内的付款节点）；"
+                + "执行率 = 已付 ÷ 合同登记金额 × 100%（合同金额为 0 或未登记时执行率为 null，不臆造）；"
+                + "未付 = 合同金额 − 已付（可为负，表示超付）；金额单位：元；" + SCOPE_RESTRICT_NOTE;
+        if (projectIds.isEmpty()) {
+            return AiQueryData.of(List.of(), "元", caliber, now(), scopeText);
+        }
+        List<Payment> pays = paymentMapper.selectList(
+                new LambdaQueryWrapper<Payment>().in(Payment::getProjectId, projectIds));
+        java.math.BigDecimal paid = java.math.BigDecimal.ZERO;
+        int unpaidNodes = 0;
+        for (Payment p : pays) {
+            if (p.getPaidAmount() != null) {
+                paid = paid.add(p.getPaidAmount());
+            }
+            if (!"PAID".equals(p.getStatus())) {
+                unpaidNodes++;
+            }
+        }
+        java.util.Set<Long> ids = visibleContractIds(projectIds);
+        java.math.BigDecimal contractTotal = java.math.BigDecimal.ZERO;
+        if (!ids.isEmpty()) {
+            for (Contract c : contractMapper.selectList(new LambdaQueryWrapper<Contract>().in(Contract::getId, ids))) {
+                if (c.getContractAmount() != null) {
+                    contractTotal = contractTotal.add(c.getContractAmount());
+                }
+            }
+        }
+        java.math.BigDecimal rate = null;
+        if (contractTotal.compareTo(java.math.BigDecimal.ZERO) > 0) {
+            rate = paid.multiply(java.math.BigDecimal.valueOf(100))
+                    .divide(contractTotal, 2, java.math.RoundingMode.HALF_UP);
+        }
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("contractAmountTotal", contractTotal);
+        row.put("paidAmountTotal", paid);
+        row.put("unpaidAmount", contractTotal.subtract(paid));
+        row.put("executionRatePercent", rate);
+        row.put("paymentNodeCount", pays.size());
+        row.put("unpaidNodeCount", unpaidNodes);
+        return AiQueryData.of(List.of(row), "元", caliber, now(), scopeText);
+    }
+
+    /** {@code kind=project_status_count}：范围内项目按状态计数（RUN 进行中 / DONE 已完结 / PAUSE 暂停 / STOP 中止）。 */
+    private AiQueryData projectStatusCount(List<Long> projectIds) {
+        String scopeText = scopeText(projectIds);
+        String caliber = "按 project.status 计数；同名口径与项目列表筛选一致；" + SCOPE_RESTRICT_NOTE;
+        if (projectIds.isEmpty()) {
+            return AiQueryData.of(List.of(), "个", caliber, now(), scopeText);
+        }
+        // 状态码 → 中文标签（模型转述时用中文，避免只回 RUN/PAUSE 这种内部码）
+        Map<String, String> labels = new LinkedHashMap<>();
+        labels.put("RUN", "进行中");
+        labels.put("DONE", "已完结");
+        labels.put("PAUSE", "暂停");
+        labels.put("STOP", "中止");
+        List<Map<String, Object>> rows = new ArrayList<>();
+        List<Project> projects = projectMapper.selectList(
+                new LambdaQueryWrapper<Project>().in(Project::getId, projectIds));
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        for (Project p : projects) {
+            counts.merge(p.getStatus() == null ? "UNKNOWN" : p.getStatus(), 1, Integer::sum);
+        }
+        for (Map.Entry<String, Integer> entry : counts.entrySet()) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("status", entry.getKey());
+            row.put("statusLabel", labels.getOrDefault(entry.getKey(), entry.getKey()));
+            row.put("count", entry.getValue());
+            rows.add(row);
+        }
+        return AiQueryData.of(rows, "个", caliber, now(), scopeText);
+    }
+
     private AiQueryData phaseAttachmentCount(List<Long> projectIds, int limit) {
         String scopeText = scopeText(projectIds);
         String caliber = "每个阶段一行（project_phase.sort_no 升序）；" + PHASE_ATTACHMENT_CALIBER

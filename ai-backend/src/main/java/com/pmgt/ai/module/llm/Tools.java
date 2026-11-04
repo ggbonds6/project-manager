@@ -708,8 +708,12 @@ public class Tools {
                         + "例 {\"projectId\":12,\"status\":\"PAID\"}"
                         + "\n- stats：聚合值——filters: projectId?、kind（必填："
                         + "phase_attachment_count＝某项目各阶段附件数、type_distribution＝项目类型分布、"
-                        + "year_amount＝按年度金额）；"
-                        + "例 {\"projectId\":12,\"kind\":\"phase_attachment_count\"}",
+                        + "year_amount＝按年度金额、**contract_amount_total＝合同金额合计（含合同数）、"
+                        + "payment_progress＝合同总额/已付款/未付/执行率、project_status_count＝项目按状态计数**）；"
+                        + "例 {\"projectId\":12,\"kind\":\"payment_progress\"}"
+                        + "\n- **判定规则**：问题涉及「合计/总额/一共多少钱/付了多少/执行率/有几个项目在建」这类"
+                        + "可由系统精确计算的值时，**先用 stats 对应 kind**，不要用附件条文自行累加或推算；"
+                        + "附件只用来解释口径与条款依据。",
                 props(
                         "entity", property("string",
                                 "要查的实体，只能是这四个之一：projects（项目）、contracts（合同）、"
