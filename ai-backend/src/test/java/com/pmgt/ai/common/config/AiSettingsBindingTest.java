@@ -101,7 +101,7 @@ class AiSettingsBindingTest {
         AiSettings settings = bound();
         AiSettings.Clean clean = settings.getClean();
         assertFalse(clean.isEnabled(), "清洗默认关（行为与接入前逐字一致）");
-        assertEquals("c1,c2,c3,c4,c5,c6,c7", clean.getRules(), "默认规则清单 = C1~C7（C8 水印默认关）");
+        assertEquals("", clean.getRules(), "默认规则清单为空 = 按规则自身 defaultEnabled 启用（新增规则自动生效）");
         assertEquals(0.5, clean.getHeaderFooterRatio());
         assertEquals(4, clean.getHeaderFooterMinChars());
         assertFalse(clean.isDedupDrop(), "段级去重默认只标记不删");

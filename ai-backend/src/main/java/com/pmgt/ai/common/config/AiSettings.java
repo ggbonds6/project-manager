@@ -479,14 +479,14 @@ public class AiSettings {
         private boolean enabled = false;
 
         /**
-         * 启用的规则清单（逗号分隔）。默认 {@code c1,c2,c3,c4,c5,c6,c7}——
+         * 启用的规则清单（逗号分隔）。**默认空**——空表示按每条规则自身的 {@code defaultEnabled()} 启用（新增规则自动生效，无需改配置）；显式列出时只开列出的——
          * 即 §3.3.2 的 C1~C7；<b>C8（水印）默认关</b>（合规风险高于收益，见文档 §3.3.2），
          * 要用就显式写成 {@code c1,...,c8} 并配置 {@link #watermarkPatterns}。
          *
          * <p>清单里出现未知规则 id 时启动期只 WARN（不静默当成"开"），规则清单本身进
          * {@code clean_rev} 的口径（改了清单就要 +1）。
          */
-        private String rules = "c1,c2,c3,c4,c5,c6,c7";
+        private String rules = "";
 
         /**
          * C1 的跨页重复阈值：同一归一化行在 <b>≥ 该比例</b> 的页出现，且位于页首/页末 2 行内 ⇒ 判为页眉/页脚。

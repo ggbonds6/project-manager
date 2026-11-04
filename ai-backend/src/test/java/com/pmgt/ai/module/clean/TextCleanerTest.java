@@ -130,12 +130,12 @@ class TextCleanerTest {
     // ══════════════════════════════════════════════════════════════
 
     @Test
-    @DisplayName("规则清单为空 ⇒ 用规则自己的默认开关（C1~C7 开、C8 关）；未知 id 不静默当成开")
+    @DisplayName("规则清单为空 ⇒ 用规则自己的默认开关（C1~C7 与 C9~C11 开、C8 关）；未知 id 不静默当成开")
     void blankRuleListFallsBackToRuleDefaults() {
         AiSettings settings = new AiSettings();
         settings.getClean().setRules("  ");
         CleanOptions options = CleanOptions.of(settings);
-        assertEquals(7, options.enabledRules().size(), options.enabledRules().toString());
+        assertEquals(10, options.enabledRules().size(), options.enabledRules().toString());
         assertTrue(options.enabledRules().contains("c1"));
         assertFalse(options.enabledRules().contains("c8"), "水印默认关");
 

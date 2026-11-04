@@ -323,4 +323,60 @@ class CleanRulesTest {
         assertTrue(after.contains("| 123 |"), "表格内的编码归一仍生效：" + after);
         assertNotEquals(0, result.stats().tableBlocks());
     }
+
+    // ══════════════════════════════════════════════════════════════
+    // C9~C11（2026-11-04 新增：LaTeX 剥离 / 连字归一 / 装饰行）
+    // ══════════════════════════════════════════════════════════════
+
+    /** 一个反斜杠。拼字符串用——源码里不能直接写「反斜杠 + u」。 */
+    private static final String BS = "\\";
+
+    @Test
+    @DisplayName("C9 正例：LaTeX 下划线/公式包裹剥离；反例：普通文本与正常数字不动")
+    void c9StripsLatexDecoration() {
+        String company = "$ " + BS + "underline{" + BS + "text{科大讯飞股份有限公司}} $";
+        assertEquals("科大讯飞股份有限公司", CleanRules.C9LatexDecorate.strip(company));
+
+        String ratio = "$ " + BS + "underline{30} $%";
+        assertEquals("30%", CleanRules.C9LatexDecorate.strip(ratio));
+
+        String amount = "$ " + BS + "underline{¥37,310,560.00} $";
+        assertEquals("¥37,310,560.00", CleanRules.C9LatexDecorate.strip(amount));
+
+        // 残留的 text{} / underline{} 命令（没有 $ 包裹）
+        assertEquals("甲方", CleanRules.C9LatexDecorate.strip(BS + "text{甲方}"));
+
+        // 反例：普通文本、真实括号不动
+        assertEquals("合同金额为 37,256,300 元（含税）。",
+                CleanRules.C9LatexDecorate.strip("合同金额为 37,256,300 元（含税）。"));
+        assertEquals("", CleanRules.C9LatexDecorate.strip(""));
+    }
+
+    @Test
+    @DisplayName("C10 正例：连字拆成普通字母、软连字符删除；反例：普通文本不动")
+    void c10NormalizesLigaturesAndSoftHyphen() {
+        assertEquals("fi fl ffi", CleanRules.C10Ligature.strip("\uFB01 \uFB02 \uFB03"));
+        assertEquals("合同金额", CleanRules.C10Ligature.strip("合同金\u00AD额"));
+        assertEquals("普通文本 123", CleanRules.C10Ligature.strip("普通文本 123"));
+        assertEquals("", CleanRules.C10Ligature.strip(""));
+    }
+
+    @Test
+    @DisplayName("C11 正例：整行装饰符号删除并留痕；反例：正文与表内分隔行不动")
+    void c11RemovesDecorativeLines() {
+        CleanResult result = clean(options -> { }, pagesOf(
+                "第一章 总则\n————\n本章规定合同的基本约定。\n***\n第二条 定义\n甲乙双方约定如下。"));
+
+        String after = result.pages().get(0).safeAfter();
+        assertFalse(after.contains("————"), "装饰分隔线应被删除：" + after);
+        assertFalse(after.contains("***"), "装饰分隔线应被删除：" + after);
+        assertTrue(after.contains("本章规定合同的基本约定"));
+        assertTrue(after.contains("第二条 定义"));
+        assertTrue(result.firedByRule().getOrDefault("c11", 0) >= 2,
+                "命中数应 ≥2：" + result.firedByRule());
+
+        // 反例：带文字的短横线组合不是装饰行
+        CleanResult body = clean(options -> { }, pagesOf("备注：见——附件一。"));
+        assertTrue(body.pages().get(0).safeAfter().contains("见——附件一"));
+    }
 }

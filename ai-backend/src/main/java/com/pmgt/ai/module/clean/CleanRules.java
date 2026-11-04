@@ -38,10 +38,13 @@ public final class CleanRules {
     /** 全部规则，顺序即应用顺序（见类注释）。 */
     public static final List<CleanRule> ALL = List.of(
             new C7Encoding(),
+            new C10Ligature(),
+            new C9LatexDecorate(),
             new C5Table(),
             new C1HeaderFooter(),
             new C2PageNumber(),
             new C8Watermark(),
+            new C11Decorative(),
             new C6ParagraphDedup(),
             new C4LineMerge(),
             new C3Whitespace());
@@ -670,6 +673,261 @@ public final class CleanRules {
                             work.remove(page, line, this);
                             break;
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // C9 LaTeX / OCR 标记剥离（2026-11-04 新增，市面常见缺陷）
+    // ══════════════════════════════════════════════════════════════
+
+    /**
+     * 剥离 OCR 常见 LaTeX 残留：{@code $ underline{text{X}} $} → {@code X}、{@code $ X $} → {@code X}、
+     * {@code text{X}} → {@code X}、{@code (...\)} / {@code \[...\]} 定界符。
+     *
+     * <p>为什么需要：平台 OCR 对"下划线填空/手写体"区域常输出 LaTeX（实测施工合同 26 处：
+     * 公司名 {@code $ underline{text{科大讯飞股份有限公司}} $}、比例 {@code $ underline{30} $%}、
+     * 金额 {@code $ underline{¥37,310,560.00} $}）。这类标记会：① 让模型对数字"解码"、易算错；
+     * ② 把 {@code underline}/{@code text} 当噪声词写进索引。
+     *
+     * <p>本场景（公文/合同）里 {@code $} 只作装饰、不承载公式语义，因此整段剥离是安全的；
+     * 表格块内<b>也</b>处理（金额 LaTeX 恰恰在表格里），不影响表格结构识别。
+     */
+    public static final class C9LatexDecorate implements CleanRule {
+
+        @Override
+        public String id() {
+            return "c9";
+        }
+
+        @Override
+        public String label() {
+            return "LaTeX 装饰剥离（下划线/公式包裹）";
+        }
+
+        @Override
+        public boolean defaultEnabled() {
+            return true;
+        }
+
+        @Override
+        public void apply(CleanWork work) {
+            for (CleanWork.Page page : cleanablePages(work)) {
+                for (CleanWork.Line line : page.lines()) {
+                    if (line.removed()) {
+                        continue;
+                    }
+                    String before = line.text();
+                    String after = strip(before);
+                    if (!after.equals(before)) {
+                        line.setText(after);
+                        work.normalize(page, line, this, before);
+                    }
+                }
+            }
+        }
+
+        /**
+         * 纯函数：供单测直接断言。
+         *
+         * <p>刻意<b>不用正则</b>：① Java 源码里不能出现「反斜杠 + 字母 u」的组合（javac 在词法前扫描，
+         * 注释与字符串都算），而 LaTeX 命令恰好以反斜杠开头；② 这种"剥离包裹"用字符串解析更直观、
+         * 也不会踩正则转义。输入形态实测只有两种：{@code $ underline{text{X}} $} 与 {@code $ underline{X} $}。
+         */
+        static String strip(String text) {
+            if (text == null || text.isEmpty()) {
+                return text == null ? "" : text;
+            }
+            String bs = String.valueOf((char) 92);   // 反斜杠（不写成字符字面量，避免源码转义问题）
+            String v = text;
+
+            // ① $ ... $ 包裹：去掉 $ 与其中的 LaTeX 命令
+            StringBuilder out = new StringBuilder();
+            int i = 0;
+            while (i < v.length()) {
+                int open = v.indexOf('$', i);
+                if (open < 0) {
+                    out.append(v, i, v.length());
+                    break;
+                }
+                int close = v.indexOf('$', open + 1);
+                if (close < 0) {
+                    out.append(v, i, v.length());
+                    break;
+                }
+                out.append(v, i, open);
+                out.append(undecorate(v.substring(open + 1, close), bs));
+                i = close + 1;
+            }
+            v = out.toString();
+
+            // ② 没有 $ 包裹的命令：text{X} / underline{X} → X
+            v = unwrap(v, bs + "underline{", bs);
+            v = unwrap(v, bs + "text{", bs);
+
+            // ③ 残留的数学模式定界符
+            v = v.replace(bs + "(", "").replace(bs + ")", "")
+                    .replace(bs + "[", "").replace(bs + "]", "");
+            return v;
+        }
+
+        /** 去掉包裹里的 LaTeX 命令与残留反斜杠（先 underline 再 text——实测是 underline 包 text）。 */
+        private static String undecorate(String inner, String bs) {
+            String v = inner;
+            v = unwrap(v, bs + "underline{", bs);
+            v = unwrap(v, bs + "text{", bs);
+            while (v.startsWith(bs)) {
+                v = v.substring(bs.length());
+            }
+            return v.strip();
+        }
+
+        /**
+         * 把 {@code head{内容}} 替换为 {@code 内容}（head 含结尾的 '{'）。
+         * 只处理<b>非嵌套</b>的一层——实测数据即为此形态；嵌套场景由 {@link #undecorate} 多调用一次收敛。
+         */
+        private static String unwrap(String text, String head, String bs) {
+            String v = text;
+            int from = 0;
+            while (true) {
+                int p = v.indexOf(head, from);
+                if (p < 0) {
+                    return v;
+                }
+                int close = v.indexOf('}', p + head.length());
+                if (close < 0) {
+                    return v;
+                }
+                v = v.substring(0, p) + v.substring(p + head.length(), close) + v.substring(close + 1);
+                from = p;
+            }
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // C10 软连字符与连字归一（2026-11-04 新增，市面常见缺陷）
+    // ══════════════════════════════════════════════════════════════
+
+    /**
+     * 软连字符（{@code U+00AD}）与连字（{@code ﬁ ﬂ ﬀ ﬃ ﬄ} 等）归一。
+     *
+     * <p>为什么需要：① 软连字符是"不可见字符"，会让"合同金额"与"合同金\u00AD额"匹配失败；
+     * ② 连字是单一字形，不同提取器输出形态不一（{@code ﬁ} vs {@code fi}），精确匹配与关键词召回都会漏。
+     * 只做这两类（不做全量 NFKC），避免改变全角标点等既有口径。
+     */
+    public static final class C10Ligature implements CleanRule {
+
+        private static final Map<Character, String> LIGATURES = new LinkedHashMap<>();
+
+        static {
+            LIGATURES.put('\uFB00', "ff");
+            LIGATURES.put('\uFB01', "fi");
+            LIGATURES.put('\uFB02', "fl");
+            LIGATURES.put('\uFB03', "ffi");
+            LIGATURES.put('\uFB04', "ffl");
+            LIGATURES.put('\uFB05', "st");
+            LIGATURES.put('\uFB06', "st");
+        }
+
+        @Override
+        public String id() {
+            return "c10";
+        }
+
+        @Override
+        public String label() {
+            return "软连字符与连字归一";
+        }
+
+        @Override
+        public boolean defaultEnabled() {
+            return true;
+        }
+
+        @Override
+        public void apply(CleanWork work) {
+            for (CleanWork.Page page : cleanablePages(work)) {
+                for (CleanWork.Line line : page.lines()) {
+                    if (line.removed()) {
+                        continue;
+                    }
+                    String before = line.text();
+                    String after = strip(before);
+                    if (!after.equals(before)) {
+                        line.setText(after);
+                        work.normalize(page, line, this, before);
+                    }
+                }
+            }
+        }
+
+        static String strip(String text) {
+            if (text == null || text.isEmpty()) {
+                return text == null ? "" : text;
+            }
+            StringBuilder sb = null;
+            for (int i = 0; i < text.length(); i++) {
+                char c = text.charAt(i);
+                String rep = c == '\u00AD' ? "" : LIGATURES.get(c);
+                if (rep == null) {
+                    if (sb != null) {
+                        sb.append(c);
+                    }
+                } else {
+                    if (sb == null) {
+                        sb = new StringBuilder(text.length() + 4);
+                        sb.append(text, 0, i);
+                    }
+                    sb.append(rep);
+                }
+            }
+            return sb == null ? text : sb.toString();
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // C11 装饰分隔行清理（2026-11-04 新增，市面常见缺陷）
+    // ══════════════════════════════════════════════════════════════
+
+    /**
+     * 整行只由装饰符号组成（{@code ————}、{@code ***}、{@code ===}、{@code ◆◆◆}）且长度 ≥3 ⇒ 整行删除。
+     *
+     * <p>与 C2（纯页码）同一类"行级噪声"：排版分隔线切片后变成无信息字符，稀释向量语义、挤占 500 字额度。
+     * 表格块内跳过（{@code ---|---|---} 是表格结构，不能删）。
+     */
+    public static final class C11Decorative implements CleanRule {
+
+        private static final Pattern DECOR =
+                Pattern.compile("^[\\s\\-—–―─═_=*~·•※□■◆◇○●#]{3,}$");
+
+        @Override
+        public String id() {
+            return "c11";
+        }
+
+        @Override
+        public String label() {
+            return "装饰分隔行清理";
+        }
+
+        @Override
+        public boolean defaultEnabled() {
+            return true;
+        }
+
+        @Override
+        public void apply(CleanWork work) {
+            for (CleanWork.Page page : cleanablePages(work)) {
+                List<CleanWork.Line> lines = page.lines();
+                for (int i = 0; i < lines.size(); i++) {
+                    CleanWork.Line line = lines.get(i);
+                    if (line.removed() || work.inTable(page, i)) {
+                        continue;
+                    }
+                    if (DECOR.matcher(line.text().strip()).matches()) {
+                        work.remove(page, line, this);
                     }
                 }
             }
