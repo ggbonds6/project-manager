@@ -47,16 +47,10 @@ ai:
     # 单个请求的页数**上限**（平台建议 ≤16）；实际批页 = min(它, ceil(页数 / 在飞上限))，
     # 所以页数少的文档会自动切成更小的批次，把并发用起来。
     batch-pages: ${OCR_BATCH_PAGES:8}
-    seal: ${OCR_SEAL:false}
-    seal-min-pixels: ${OCR_SEAL_MIN_PIXELS:400000}
-    platform-dpi: ${OCR_PLATFORM_DPI:150}
-    platform-format: ${OCR_PLATFORM_FORMAT:jpeg}
-    platform-quality: ${OCR_PLATFORM_QUALITY:85}
   vec:
     embed-model: ${VEC_EMBED_MODEL:Qwen3-VL-Embedding-8B}
     rerank-model: ${VEC_RERANK_MODEL:Qwen3-VL-Reranker-8B}
     # 0 = 不传维度（平台默认 4096；本部署不支持 MRL 降维）
-    dimensions: ${VEC_EMBED_DIMENSIONS:0}
   retrieval:
     # 召回条数 = 送进 Reranker 的候选数（每次检索 ≈ 1.5 × recall，一次问答 ≈ 2 次检索）。
     # 耗时口径：平台重排实测 24 对/s ⇒ recall=50 时 ≈75 对/次 ≈3.1s、≈6.3s/问，
@@ -189,13 +183,9 @@ ai:
     # 切片键形态（设计 §3.3.3 L1）：legacy = 三段（与接入前逐字节一致，升级不使既有索引/缓存失效）；
     # rev = d=<docId>:p=<pageNo>:h=<sha1>:c=<cleanRev>:k=<chunkRev>（规则变更即换键；切换后跑一次
     # POST /admin/reindex 统一）。解析器两种都认（兼容读）。
-    chunk-key-format: ${AI_PIPELINE_CHUNK_KEY_FORMAT:legacy}
     # 流水线版本段（设计 §3.3.3）：任一变化 ⇒ 向量缓存整体失效重算。
     # clean-rev=0 = **清洗关闭**（默认口径：CLEAN 阶段如实上报 SKIPPED，切片输入 = 解析原文）；
     # 启用清洗（ai.clean.enabled=true）时必须把它设为 ≥1，并跑一次 POST /admin/reindex?force=true。
-    parse-rev: ${AI_PIPELINE_PARSE_REV:1}
-    clean-rev: ${AI_PIPELINE_CLEAN_REV:0}
-    chunk-rev: ${AI_PIPELINE_CHUNK_REV:0}
   # ── 清洗阶段（设计 §3.3，G1/T7）──
   # 纯本地、确定性：同输入 + 同 clean_rev ⇒ 同输出（可缓存、可复算、可做前后对照）。
   # 规则只作用于**文本层与平台 OCR markdown 两路**解析结果（未知来源原样传下去）。
@@ -209,7 +199,6 @@ ai:
     #   c1 页眉/页脚（跨页重复行）  c2 纯页码行  c3 空白与不可见字符归一  c4 断行合并/连字符修复
     #   c5 表格与正文分离（**只标记**）  c6 段级去重（默认只标记）  c7 编码归一   c8 水印（默认关）
     # 留空 = 用每条规则自己的默认开关（c1~c7 开、c8 关）。⚠️ 关掉 c5 等于同时关掉"表格不被 c3/c4/c8 动"的保护。
-    rules: ${AI_CLEAN_RULES:}   # 空 = 按每条规则 defaultEnabled 启用（新规则自动生效）；显式列出则只开列出的
     # c1 的跨页阈值：同一归一化行在 ≥该比例的页出现、且位于页首/页末 2 行内 ⇒ 判为页眉/页脚。
     header-footer-ratio: ${AI_CLEAN_HEADER_FOOTER_RATIO:0.5}
     # c1 的最小行长（字符）：短行不参与页眉/页脚判定。

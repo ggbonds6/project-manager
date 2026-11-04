@@ -149,7 +149,7 @@ class UploadTaskStageReportTest {
                     .filter(r -> r.contains("/finish")).findFirst().orElseThrow();
             assertTrue(finish.contains("\"status\":\"DONE\""), finish);
             assertTrue(finish.contains("pipeline_rev"), finish);
-            assertTrue(finish.contains("\"clean_rev\":0"), finish);
+            assertTrue(finish.contains("\"clean_rev\":2"), finish);
 
             String clean = server.requests().stream()
                     .filter(r -> r.contains("/stages/CLEAN")).findFirst().orElseThrow();

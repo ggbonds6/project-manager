@@ -136,13 +136,13 @@ class TextCleanerTest {
         settings.getClean().setRules("  ");
         CleanOptions options = CleanOptions.of(settings);
         assertEquals(10, options.enabledRules().size(), options.enabledRules().toString());
-        assertTrue(options.enabledRules().contains("c1"));
-        assertFalse(options.enabledRules().contains("c8"), "水印默认关");
+        assertTrue(options.enabledRules().contains("header-footer"));
+        assertFalse(options.enabledRules().contains("watermark"), "水印默认关");
 
-        settings.getClean().setRules("c1,zz");
+        settings.getClean().setRules("header-footer,zz");
         CleanOptions withUnknown = CleanOptions.of(settings);
         assertEquals(List.of("zz"), withUnknown.unknownRules());
-        assertFalse(withUnknown.ruleEnabled(CleanRules.byId("c2")), "没列出来的规则一律不开");
+        assertFalse(withUnknown.ruleEnabled(CleanRules.byId("page-number")), "没列出来的规则一律不开");
     }
 
     @Test

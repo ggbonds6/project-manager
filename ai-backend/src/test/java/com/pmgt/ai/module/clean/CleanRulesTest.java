@@ -27,7 +27,7 @@ class CleanRulesTest {
     // ══════════════════════════════════════════════════════════════
 
     @Test
-    @DisplayName("C1 正例：每页首行重复的页眉（≥50% 页）整行剔除；反例：正文中间的同一句子不动")
+    @DisplayName("页眉页脚 正例：每页首行重复的页眉（≥50% 页）整行剔除；反例：正文中间的同一句子不动")
     void c1RemovesRepeatedHeaderButNotBodyLine() {
         CleanResult result = clean(options -> { }, pagesOf(
                 "某某项目招标文件 第 1 页\n第一章 总则\n本项目采用公开招标方式。",
@@ -37,13 +37,13 @@ class CleanRulesTest {
         assertFalse(result.pages().get(0).safeAfter().contains("某某项目招标文件"),
                 "页眉必须被剔除：" + result.pages().get(0).safeAfter());
         assertTrue(result.pages().get(1).safeAfter().contains("投标人应具备相应资质"));
-        assertTrue(result.removed().stream().anyMatch(item -> "c1".equals(item.rule())),
+        assertTrue(result.removed().stream().anyMatch(item -> "header-footer".equals(item.rule())),
                 "被删的行必须留痕（供人工复核误删）：" + result.removed());
-        assertTrue(result.firedByRule().getOrDefault("c1", 0) > 0);
+        assertTrue(result.firedByRule().getOrDefault("header-footer", 0) > 0);
     }
 
     @Test
-    @DisplayName("C1 反例：只有 2 页时 <50% 页出现（每页各不同）不删；短行（<4 字）不参与判定")
+    @DisplayName("页眉页脚 反例：只有 2 页时 <50% 页出现（每页各不同）不删；短行（<4 字）不参与判定")
     void c1DoesNotRemoveUniqueLinesOrShortLines() {
         CleanResult result = clean(options -> { }, pagesOf(
                 "第 1 页\n甲方的义务如下。",
@@ -51,7 +51,7 @@ class CleanRulesTest {
         // 两页首行都不同（归一化去数字后分别为"第页甲方的义务如下。"与"第页乙方的义务如下。"）⇒ 不该删
         assertTrue(result.pages().get(0).safeAfter().contains("甲方的义务如下"));
         assertTrue(result.pages().get(1).safeAfter().contains("乙方的义务如下"));
-        assertEquals(0, result.firedByRule().getOrDefault("c1", 0));
+        assertEquals(0, result.firedByRule().getOrDefault("header-footer", 0));
 
         CleanResult shortLines = clean(options -> { }, pagesOf("1\n正文甲", "1\n正文乙"));
         assertTrue(shortLines.pages().get(0).safeAfter().contains("正文甲"),
@@ -63,7 +63,7 @@ class CleanRulesTest {
     // ══════════════════════════════════════════════════════════════
 
     @Test
-    @DisplayName("C2 正例：四种页码写法都剔除；「共 Y 页」先抽成 total_pages 再删行")
+    @DisplayName("页码 正例：四种页码写法都剔除；「共 Y 页」先抽成 total_pages 再删行")
     void c2RemovesPageNumbersAndKeepsTotalPages() {
         CleanResult result = clean(options -> { }, pagesOf(
                 "第 3 页 共 12 页\n合同价款为一百万元。",
@@ -81,7 +81,7 @@ class CleanRulesTest {
     }
 
     @Test
-    @DisplayName("C2 反例：正文里带数字的行（含金额、条款号）一律不动")
+    @DisplayName("页码 反例：正文里带数字的行（含金额、条款号）一律不动")
     void c2KeepsTextWithNumbers() {
         String body = "合同金额为 7,982,300.00 元；3.2 付款方式见附件 2。";
         CleanResult result = clean(options -> { }, pagesOf(body + "\n上文完。"));
@@ -94,7 +94,7 @@ class CleanRulesTest {
     // ══════════════════════════════════════════════════════════════
 
     @Test
-    @DisplayName("C3 正例：零宽字符删除、全角空格折半角、连续空格压缩、连续空行压成 1 行")
+    @DisplayName("空白 正例：零宽字符删除、全角空格折半角、连续空格压缩、连续空行压成 1 行")
     void c3NormalizesWhitespace() {
         String raw = "甲方\u200B与\uFEFF乙方\u3000约定：  付款   期限为 30 日。\n\n\n\n乙方应按时付款。";
         CleanResult result = clean(options -> { }, pagesOf(raw));
@@ -105,11 +105,11 @@ class CleanRulesTest {
         assertFalse(after.contains("   "), "连续 ≥3 空格必须压缩：" + after.replace(" ", "·"));
         assertFalse(after.contains("\n\n\n"), "连续空行压成 1 行：" + after.replace("\n", "\\n"));
         assertTrue(after.contains("乙方应按时付款。"));
-        assertTrue(result.firedByRule().containsKey("c3"));
+        assertTrue(result.firedByRule().containsKey("whitespace"));
     }
 
     @Test
-    @DisplayName("C3 反例：表格块内的连续空格<b>不压缩</b>（对齐不能毁）")
+    @DisplayName("空白 反例：表格块内的连续空格<b>不压缩</b>（对齐不能毁）")
     void c3KeepsTableAlignment() {
         String table = "| 项目 |    金额 |\n| --- | --- |\n| 合计 |    100 |";
         CleanResult result = clean(options -> { }, pagesOf(table + "\n正文在下。"));
@@ -123,7 +123,7 @@ class CleanRulesTest {
     // ══════════════════════════════════════════════════════════════
 
     @Test
-    @DisplayName("C4 正例：行尾无标点则合并；英文连字符断词修复；反例：条款起始行强制断行")
+    @DisplayName("断行 正例：行尾无标点则合并；英文连字符断词修复；反例：条款起始行强制断行")
     void c4MergesWrappedLinesButBreaksClauses() {
         CleanResult result = clean(options -> { }, pagesOf(
                 "合同价款为人民\n币一百万元整。\n（一）付款方式为分期付款。\ninter-\nnational 标准。"));
@@ -136,7 +136,7 @@ class CleanRulesTest {
     }
 
     @Test
-    @DisplayName("C4 反例：行尾有句末标点不合并；空行是段落边界；表格行不参与合并")
+    @DisplayName("断行 反例：行尾有句末标点不合并；空行是段落边界；表格行不参与合并")
     void c4KeepsSentenceEndsParagraphsAndTables() {
         CleanResult result = clean(options -> { }, pagesOf(
                 "第一句已经结束。\n第二句另起。\n\n新段落第一行\n新段落第二行\n| a | b |\n| --- | --- |\n| c | d |"));
@@ -151,18 +151,18 @@ class CleanRulesTest {
     // ══════════════════════════════════════════════════════════════
 
     @Test
-    @DisplayName("C5 正例：markdown 竖线表被标记为表格块（只标记，不改写文本）")
+    @DisplayName("表格 正例：markdown 竖线表被标记为表格块（只标记，不改写文本）")
     void c5MarksPipeTable() {
         CleanResult result = clean(options -> { }, pagesOf(
                 "| 序号 | 名称 |\n| --- | --- |\n| 1 | 甲方 |\n| 2 | 乙方 |"));
         assertEquals(1, result.stats().tableBlocks());
         assertEquals(4, result.pages().get(0).tables().get(0).rows());
         assertEquals(result.pages().get(0).before().strip(), result.pages().get(0).safeAfter().strip(),
-                "C5 只标记不改写文本");
+                "表格 只标记不改写文本");
     }
 
     @Test
-    @DisplayName("C5 反例：没有竖线结构的正文（含单竖线、短横线）不判为表格")
+    @DisplayName("表格 反例：没有竖线结构的正文（含单竖线、短横线）不判为表格")
     void c5DoesNotMarkPlainText() {
         CleanResult result = clean(options -> { }, pagesOf(
                 "甲方 | 乙方 是双方简称，不是表格。\n付款方式：分期。\n验收标准：国标。"));
@@ -174,7 +174,7 @@ class CleanRulesTest {
     // ══════════════════════════════════════════════════════════════
 
     @Test
-    @DisplayName("C6 默认只标记不删：重复段落保留并记 duplicate_of；dedup-drop=true 才真删")
+    @DisplayName("段去重 默认只标记不删：重复段落保留并记 duplicate_of；dedup-drop=true 才真删")
     void c6MarksByDefaultAndDropsWhenConfigured() {
         String paragraph = "本合同一式肆份，甲乙双方各执贰份，具有同等法律效力。";
         // 重复段刻意放在"非页首/页末"位置：否则 C1 会把它当页眉删掉（那是 C1 的职责，不是 C6 的）
@@ -184,7 +184,7 @@ class CleanRulesTest {
         assertEquals(1, marked.stats().duplicateParagraphs(), marked.stats().toString());
         assertTrue(marked.pages().get(1).safeAfter().contains(paragraph),
                 "默认只标记（重复段落可能承载真实事实，不能悄悄删）");
-        assertTrue(marked.firedByRule().containsKey("c6"));
+        assertTrue(marked.firedByRule().containsKey("dedupe"));
 
         CleanResult dropped = clean(options -> options.setDedupDrop(true), pagesOf(page1, page2));
         assertFalse(dropped.pages().get(1).safeAfter().contains(paragraph), "开启后应真删");
@@ -192,7 +192,7 @@ class CleanRulesTest {
     }
 
     @Test
-    @DisplayName("C6 反例：短于 20 字的重复行不算重复段（页眉式短行不在这里处理）")
+    @DisplayName("段去重 反例：短于 20 字的重复行不算重复段（页眉式短行不在这里处理）")
     void c6IgnoresShortParagraphs() {
         CleanResult result = clean(options -> { }, pagesOf("甲乙双方。\n正文一。", "甲乙双方。\n正文二。"));
         assertEquals(0, result.stats().duplicateParagraphs());
@@ -203,7 +203,7 @@ class CleanRulesTest {
     // ══════════════════════════════════════════════════════════════
 
     @Test
-    @DisplayName("C7 正例：全角字母数字与小数点半角化；句读类全角标点（，：）按设计保留；替代字符只统计不删")
+    @DisplayName("编码 正例：全角字母数字与小数点半角化；句读类全角标点（，：）按设计保留；替代字符只统计不删")
     void c7NormalizesFullWidthAscii() {
         CleanResult result = clean(options -> { }, pagesOf("中标金额：人民币 ７，９８２，３００．００ 元。\n有\uFFFD个乱码。"));
         String after = result.pages().get(0).safeAfter();
@@ -211,12 +211,12 @@ class CleanRulesTest {
                 "全角数字＋全角小数点必须半角化（千分位逗号按设计保留）：" + after);
         assertEquals(1, result.stats().replacementChars(), "替代字符要计数（不静默删）");
         assertTrue(after.contains("：") && after.contains("，"), "句读类全角标点保持原样：" + after);
-        assertTrue(result.normalized().stream().anyMatch(item -> "c7".equals(item.rule())),
+        assertTrue(result.normalized().stream().anyMatch(item -> "encoding".equals(item.rule())),
                 "归一必须单列在 normalized[]（它不是删除）");
     }
 
     @Test
-    @DisplayName("C7 反例：本来就是半角的文本不动（不产生 normalized 记录）")
+    @DisplayName("编码 反例：本来就是半角的文本不动（不产生 normalized 记录）")
     void c7LeavesHalfWidthTextAlone() {
         CleanResult result = clean(options -> { }, pagesOf("金额 1234.56 元, 无全角字符。"));
         assertEquals(0, result.normalized().size(), result.normalized().toString());
@@ -227,21 +227,21 @@ class CleanRulesTest {
     // ══════════════════════════════════════════════════════════════
 
     @Test
-    @DisplayName("C8 默认关：即使配置里写了 c8，没有词表也不删任何行；给了词表才按白名单删")
+    @DisplayName("水印 默认关：即使配置里写了 c8，没有词表也不删任何行；给了词表才按白名单删")
     void c8IsOffByDefaultAndNeedsPatterns() {
-        CleanResult withoutPatterns = clean(options -> options.setRules("c1,c2,c3,c4,c5,c6,c7,c8"),
+        CleanResult withoutPatterns = clean(options -> options.setRules("header-footer,page-number,whitespace,line-merge,table,dedupe,encoding,watermark"),
                 pagesOf("内部资料 严禁外传\n正文甲。"));
         assertTrue(withoutPatterns.pages().get(0).safeAfter().contains("内部资料"),
                 "词表为空 ⇒ C8 不生效（默认关的实质）");
 
         CleanResult withPatterns = clean(options -> {
-            options.setRules("c1,c2,c3,c4,c5,c6,c7,c8");
+            options.setRules("header-footer,page-number,whitespace,line-merge,table,dedupe,encoding,watermark");
             options.setWatermarkPatterns("严禁外传,内部资料");
         }, pagesOf("内部资料 严禁外传\n正文甲。"));
         assertFalse(withPatterns.pages().get(0).safeAfter().contains("内部资料"),
                 "命中白名单的整行要删：" + withPatterns.pages().get(0).safeAfter());
         assertTrue(withPatterns.pages().get(0).safeAfter().contains("正文甲"));
-        assertTrue(withPatterns.removed().stream().anyMatch(item -> "c8".equals(item.rule())));
+        assertTrue(withPatterns.removed().stream().anyMatch(item -> "watermark".equals(item.rule())));
     }
 
     // ══════════════════════════════════════════════════════════════
@@ -255,7 +255,7 @@ class CleanRulesTest {
                 "某某项目招标文件\n正文甲。", "某某项目招标文件\n正文乙。"));
         assertFalse(all.pages().get(0).safeAfter().contains("某某项目招标文件"), "默认清单里 c1 是开的");
 
-        CleanResult onlyC2 = clean(options -> options.setRules("c2"), pagesOf(
+        CleanResult onlyC2 = clean(options -> options.setRules("page-number"), pagesOf(
                 "某某项目招标文件\n3\n正文甲。", "某某项目招标文件\n4\n正文乙。"));
         assertTrue(onlyC2.pages().get(0).safeAfter().contains("某某项目招标文件"), "c1 关掉后页眉必须保留");
         assertFalse(onlyC2.pages().get(0).safeAfter().contains("3\n"), "c2 仍然生效");
@@ -268,7 +268,7 @@ class CleanRulesTest {
                 new CleanContext.PageInput(1, "text-layer", "某某文件\n3\n正文甲。", List.of()),
                 new CleanContext.PageInput(2, "docx", "某某文件\n3\n正文乙。", List.of())));
         RuleBasedTextCleaner cleaner = new RuleBasedTextCleaner(
-                new CleanOptions(true, java.util.Set.of("c1", "c2"), 0.5, 4, false, List.of()));
+                new CleanOptions(true, java.util.Set.of("header-footer", "page-number"), 0.5, 4, false, List.of()));
         CleanResult result = cleaner.cleanDocument(context);
 
         assertEquals("正文甲。", result.pages().get(0).safeAfter(),
@@ -315,7 +315,7 @@ class CleanRulesTest {
     void tableLinesAreExcludedFromRemovalRulesButNormalized() {
         // ⚠️ 表格保护来自 C5 的标记：关掉 C5 等于同时关掉"表格不被 C3/C4/C8 动"的保护（见类注释）
         CleanResult result = clean(options -> {
-            options.setRules("c1,c2,c5,c7,c8");
+            options.setRules("header-footer,page-number,table,encoding,watermark");
             options.setWatermarkPatterns("内部资料");
         }, pagesOf("| 内部资料 | １２３ |\n| --- | --- |\n| 内部资料 | 456 |", "内部资料\n正文甲。"));
         String after = result.pages().get(0).safeAfter();
@@ -332,37 +332,37 @@ class CleanRulesTest {
     private static final String BS = "\\";
 
     @Test
-    @DisplayName("C9 正例：LaTeX 下划线/公式包裹剥离；反例：普通文本与正常数字不动")
+    @DisplayName("LaTeX 正例：LaTeX 下划线/公式包裹剥离；反例：普通文本与正常数字不动")
     void c9StripsLatexDecoration() {
         String company = "$ " + BS + "underline{" + BS + "text{科大讯飞股份有限公司}} $";
-        assertEquals("科大讯飞股份有限公司", CleanRules.C9LatexDecorate.strip(company));
+        assertEquals("科大讯飞股份有限公司", CleanRules.LatexDecorationStripRule.strip(company));
 
         String ratio = "$ " + BS + "underline{30} $%";
-        assertEquals("30%", CleanRules.C9LatexDecorate.strip(ratio));
+        assertEquals("30%", CleanRules.LatexDecorationStripRule.strip(ratio));
 
         String amount = "$ " + BS + "underline{¥37,310,560.00} $";
-        assertEquals("¥37,310,560.00", CleanRules.C9LatexDecorate.strip(amount));
+        assertEquals("¥37,310,560.00", CleanRules.LatexDecorationStripRule.strip(amount));
 
         // 残留的 text{} / underline{} 命令（没有 $ 包裹）
-        assertEquals("甲方", CleanRules.C9LatexDecorate.strip(BS + "text{甲方}"));
+        assertEquals("甲方", CleanRules.LatexDecorationStripRule.strip(BS + "text{甲方}"));
 
         // 反例：普通文本、真实括号不动
         assertEquals("合同金额为 37,256,300 元（含税）。",
-                CleanRules.C9LatexDecorate.strip("合同金额为 37,256,300 元（含税）。"));
-        assertEquals("", CleanRules.C9LatexDecorate.strip(""));
+                CleanRules.LatexDecorationStripRule.strip("合同金额为 37,256,300 元（含税）。"));
+        assertEquals("", CleanRules.LatexDecorationStripRule.strip(""));
     }
 
     @Test
-    @DisplayName("C10 正例：连字拆成普通字母、软连字符删除；反例：普通文本不动")
+    @DisplayName("连字 正例：连字拆成普通字母、软连字符删除；反例：普通文本不动")
     void c10NormalizesLigaturesAndSoftHyphen() {
-        assertEquals("fi fl ffi", CleanRules.C10Ligature.strip("\uFB01 \uFB02 \uFB03"));
-        assertEquals("合同金额", CleanRules.C10Ligature.strip("合同金\u00AD额"));
-        assertEquals("普通文本 123", CleanRules.C10Ligature.strip("普通文本 123"));
-        assertEquals("", CleanRules.C10Ligature.strip(""));
+        assertEquals("fi fl ffi", CleanRules.LigatureNormalizeRule.strip("\uFB01 \uFB02 \uFB03"));
+        assertEquals("合同金额", CleanRules.LigatureNormalizeRule.strip("合同金\u00AD额"));
+        assertEquals("普通文本 123", CleanRules.LigatureNormalizeRule.strip("普通文本 123"));
+        assertEquals("", CleanRules.LigatureNormalizeRule.strip(""));
     }
 
     @Test
-    @DisplayName("C11 正例：整行装饰符号删除并留痕；反例：正文与表内分隔行不动")
+    @DisplayName("装饰行 正例：整行装饰符号删除并留痕；反例：正文与表内分隔行不动")
     void c11RemovesDecorativeLines() {
         CleanResult result = clean(options -> { }, pagesOf(
                 "第一章 总则\n————\n本章规定合同的基本约定。\n***\n第二条 定义\n甲乙双方约定如下。"));
@@ -372,7 +372,7 @@ class CleanRulesTest {
         assertFalse(after.contains("***"), "装饰分隔线应被删除：" + after);
         assertTrue(after.contains("本章规定合同的基本约定"));
         assertTrue(after.contains("第二条 定义"));
-        assertTrue(result.firedByRule().getOrDefault("c11", 0) >= 2,
+        assertTrue(result.firedByRule().getOrDefault("decorative", 0) >= 2,
                 "命中数应 ≥2：" + result.firedByRule());
 
         // 反例：带文字的短横线组合不是装饰行

@@ -37,17 +37,17 @@ public final class CleanRules {
 
     /** 全部规则，顺序即应用顺序（见类注释）。 */
     public static final List<CleanRule> ALL = List.of(
-            new C7Encoding(),
-            new C10Ligature(),
-            new C9LatexDecorate(),
-            new C5Table(),
-            new C1HeaderFooter(),
-            new C2PageNumber(),
-            new C8Watermark(),
-            new C11Decorative(),
-            new C6ParagraphDedup(),
-            new C4LineMerge(),
-            new C3Whitespace());
+            new EncodingNormalizeRule(),
+            new LigatureNormalizeRule(),
+            new LatexDecorationStripRule(),
+            new TableBlockMarkingRule(),
+            new HeaderFooterRemovalRule(),
+            new PageNumberRemovalRule(),
+            new WatermarkRemovalRule(),
+            new DecorativeLineRemovalRule(),
+            new ParagraphDedupeRule(),
+            new BrokenLineMergeRule(),
+            new WhitespaceNormalizeRule());
 
     private CleanRules() {
     }
@@ -82,14 +82,14 @@ public final class CleanRules {
      * <p>三条防误删：① 短行（&lt; {@code header-footer-min-chars} 字）不参与；
      * ② 只处理页首/页末 2 行（正文中间的重复句子不动）；③ 被删的行全部写进 {@code removed_lines}。
      */
-    public static final class C1HeaderFooter implements CleanRule {
+    public static final class HeaderFooterRemovalRule implements CleanRule {
 
         /** 页首/页末参与判定的行数（设计给的判据就是"页首 2 行或页末 2 行"）。 */
         static final int EDGE_LINES = 2;
 
         @Override
         public String id() {
-            return "c1";
+            return "header-footer";
         }
 
         @Override
@@ -176,7 +176,7 @@ public final class CleanRules {
      * 纯页码行剔除；<b>先把"共 Y 页"抽成页级元数据（{@code total_pages}）再删行</b>——
      * 页数与完整性是有用信息，删掉就再也拿不回来了（设计 §3.3.2 C2 的风险对策）。
      */
-    public static final class C2PageNumber implements CleanRule {
+    public static final class PageNumberRemovalRule implements CleanRule {
 
         private static final Pattern BARE_NUMBER = Pattern.compile("^[-—–\\s]*\\d{1,4}[-—–\\s]*$");
         private static final Pattern CN_PAGE = Pattern.compile("^第\\s*(\\d+)\\s*页(\\s*共\\s*(\\d+)\\s*页)?$");
@@ -186,7 +186,7 @@ public final class CleanRules {
 
         @Override
         public String id() {
-            return "c2";
+            return "page-number";
         }
 
         @Override
@@ -260,14 +260,14 @@ public final class CleanRules {
      * <p><b>表格块内不压缩连续空格</b>（表格用空格对齐时压缩会破坏视觉对齐）——
      * 表格行只做行首尾 strip。
      */
-    public static final class C3Whitespace implements CleanRule {
+    public static final class WhitespaceNormalizeRule implements CleanRule {
 
         private static final Pattern ZERO_WIDTH = Pattern.compile("[\\u200B-\\u200D\\uFEFF\\u2060]");
         private static final Pattern MANY_SPACES = Pattern.compile("[ \\t\\x0B\\f]{3,}");
 
         @Override
         public String id() {
-            return "c3";
+            return "whitespace";
         }
 
         @Override
@@ -325,13 +325,13 @@ public final class CleanRules {
      * （复核时能看到"哪一行被并进了谁"）。中英混排时按边界字符决定是否补空格：
      * 两侧都是 ASCII 字母数字才补空格，中文相邻直接相接。
      */
-    public static final class C4LineMerge implements CleanRule {
+    public static final class BrokenLineMergeRule implements CleanRule {
 
         private static final String HYPHENS = "-\u2010\u2011";
 
         @Override
         public String id() {
-            return "c4";
+            return "line-merge";
         }
 
         @Override
@@ -424,11 +424,11 @@ public final class CleanRules {
      * 标记表格行区间：<b>本期只标记、不删内容</b>（设计 §3.3.2 C5 的取舍）——
      * 标记结果交给切分阶段整块处理，同时让 C3/C4 跳过表格块。
      */
-    public static final class C5Table implements CleanRule {
+    public static final class TableBlockMarkingRule implements CleanRule {
 
         @Override
         public String id() {
-            return "c5";
+            return "table";
         }
 
         @Override
@@ -470,14 +470,14 @@ public final class CleanRules {
      * 保留首次、后续标记 {@code duplicate_of}（<b>默认只标记不删</b>；
      * {@code ai.clean.dedup-drop=true} 才真的删）。
      */
-    public static final class C6ParagraphDedup implements CleanRule {
+    public static final class ParagraphDedupeRule implements CleanRule {
 
         /** 参与去重的最短段落长度（设计给的口径是 ≥20 字）。 */
         static final int MIN_PARAGRAPH_CHARS = 20;
 
         @Override
         public String id() {
-            return "c6";
+            return "dedupe";
         }
 
         @Override
@@ -573,7 +573,7 @@ public final class CleanRules {
      *
      * <p>归一结果<b>单列</b>在 {@code normalized[]}（它不是"删除"）。
      */
-    public static final class C7Encoding implements CleanRule {
+    public static final class EncodingNormalizeRule implements CleanRule {
 
         private static final char FULLWIDTH_START = '\uFF01';
         private static final char FULLWIDTH_END = '\uFF5E';
@@ -586,7 +586,7 @@ public final class CleanRules {
 
         @Override
         public String id() {
-            return "c7";
+            return "encoding";
         }
 
         @Override
@@ -639,11 +639,11 @@ public final class CleanRules {
      * 水印剔除（<b>默认关</b>，合规风险高于收益）：只删<b>命中正则白名单</b>的整行，
      * 删掉的行一律进 {@code removed_lines}。白名单为空 ⇒ 本规则不生效。
      */
-    public static final class C8Watermark implements CleanRule {
+    public static final class WatermarkRemovalRule implements CleanRule {
 
         @Override
         public String id() {
-            return "c8";
+            return "watermark";
         }
 
         @Override
@@ -695,11 +695,11 @@ public final class CleanRules {
      * <p>本场景（公文/合同）里 {@code $} 只作装饰、不承载公式语义，因此整段剥离是安全的；
      * 表格块内<b>也</b>处理（金额 LaTeX 恰恰在表格里），不影响表格结构识别。
      */
-    public static final class C9LatexDecorate implements CleanRule {
+    public static final class LatexDecorationStripRule implements CleanRule {
 
         @Override
         public String id() {
-            return "c9";
+            return "latex";
         }
 
         @Override
@@ -817,7 +817,7 @@ public final class CleanRules {
      * ② 连字是单一字形，不同提取器输出形态不一（{@code ﬁ} vs {@code fi}），精确匹配与关键词召回都会漏。
      * 只做这两类（不做全量 NFKC），避免改变全角标点等既有口径。
      */
-    public static final class C10Ligature implements CleanRule {
+    public static final class LigatureNormalizeRule implements CleanRule {
 
         private static final Map<Character, String> LIGATURES = new LinkedHashMap<>();
 
@@ -833,7 +833,7 @@ public final class CleanRules {
 
         @Override
         public String id() {
-            return "c10";
+            return "ligature";
         }
 
         @Override
@@ -897,14 +897,14 @@ public final class CleanRules {
      * <p>与 C2（纯页码）同一类"行级噪声"：排版分隔线切片后变成无信息字符，稀释向量语义、挤占 500 字额度。
      * 表格块内跳过（{@code ---|---|---} 是表格结构，不能删）。
      */
-    public static final class C11Decorative implements CleanRule {
+    public static final class DecorativeLineRemovalRule implements CleanRule {
 
         private static final Pattern DECOR =
                 Pattern.compile("^[\\s\\-—–―─═_=*~·•※□■◆◇○●#]{3,}$");
 
         @Override
         public String id() {
-            return "c11";
+            return "decorative";
         }
 
         @Override

@@ -447,7 +447,7 @@ public class AiSettings {
          * （设计 §3.3.2 的 CleanRev 口径）。它同时进切片键（L1）、向量缓存校验（L2）与
          * {@code /admin/reindex} 的重建判据（L3）。
          */
-        private int cleanRev = 0;
+        private int cleanRev = 2;   // 代码契约：清洗规则有变更时必须与 CleanRules.ALL 一起发版递增
         /** 切片版本（{@code chunk_rev}）：切分参数或算法变化时 +1。 */
         private int chunkRev = 0;
     }

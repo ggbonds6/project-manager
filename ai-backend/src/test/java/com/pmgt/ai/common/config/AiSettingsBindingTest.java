@@ -91,7 +91,7 @@ class AiSettingsBindingTest {
         assertTrue(pipeline.isMdc());
         assertEquals("legacy", pipeline.getChunkKeyFormat(), "默认 legacy：升级不使既有索引/缓存失效");
         assertEquals(1, pipeline.getParseRev());
-        assertEquals(0, pipeline.getCleanRev(), "0 = 本轮尚无清洗阶段");
+        assertEquals(2, pipeline.getCleanRev(), "代码契约：清洗规则变更时随发版递增（当前 2 = 含 LaTeX/连字/装饰行规则）");
         assertEquals(0, pipeline.getChunkRev());
     }
 
