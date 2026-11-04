@@ -1,8 +1,8 @@
 {
   "version": 1,
-  "status": "draft-pending-user-confirmation",
+  "status": "confirmed",
   "created_at": "2026-11-04",
-  "note": "待用户确认后改 status=confirmed；确认项见 ai-backend/eval/qa-checklist.md 末尾",
+  "note": "用户已确认（#7 保留；#19 已核对原文；结构化题保留并已灌演示数据）",
   "scope": {
     "project_id": 66,
     "project_name": "龙华区人工智能项目（一期）之卫生健康人工智能（AI）平台及应用子项目",
@@ -27,39 +27,366 @@
     "citation_accuracy": 0.9
   },
   "cases": [
-    {"id": 1, "type": "fact", "question": "概算批复的文号是什么？", "expected_doc": "8c1d327988c34e7c", "expected_pages": [1], "answer_key": "深龙华发改概算〔2025〕59号"},
-    {"id": 2, "type": "fact", "question": "本项目的国家编码是多少？", "expected_doc": "8c1d327988c34e7c", "expected_pages": [1], "answer_key": "2411-440309-04-04-384767"},
-    {"id": 3, "type": "fact", "question": "施工合同的委托方（甲方）是谁？", "expected_doc": "57b34440a8ba417e", "expected_pages": [1], "answer_key": "深圳市龙华区卫生健康局"},
-    {"id": 4, "type": "fact", "question": "施工合同的乙方有哪两家单位？", "expected_doc": "57b34440a8ba417e", "expected_pages": [1], "answer_key": "科大讯飞股份有限公司、讯飞医疗科技股份有限公司"},
-    {"id": 5, "type": "fact", "question": "施工合同是在什么时间、什么地点签订的？", "expected_doc": "57b34440a8ba417e", "expected_pages": [1], "answer_key": "2022 年 12 月、广东省深圳市"},
-    {"id": 6, "type": "fact", "question": "本项目的招标项目编号是什么？", "expected_doc": "57b34440a8ba417e", "expected_pages": [3], "answer_key": "LHACG2024000444"},
-    {"id": 7, "type": "fact", "question": "合同里甲方的统一社会信用代码是多少？", "expected_doc": "57b34440a8ba417e", "expected_pages": [10], "answer_key": "11440309MB2D07048B", "sensitive": true},
-    {"id": 8, "type": "fact", "question": "本合同一式几份，甲乙双方各执几份？", "expected_doc": "57b34440a8ba417e", "expected_pages": [26], "answer_key": "一式捌份，甲方肆份、乙方各贰份"},
-    {"id": 9, "type": "table", "question": "概算中信息工程费总额是多少？", "expected_doc": "8c1d327988c34e7c", "expected_pages": [5], "answer_key": "3807.20 万元"},
-    {"id": 10, "type": "table", "question": "概算里大模型能力包含哪几项、各自金额？", "expected_doc": "8c1d327988c34e7c", "expected_pages": [5], "answer_key": "医疗大模型 120.00、医学 AI 组件 151.00、医学知识库 55.00、医疗智能体 110.00（合计 436.00 万元）"},
-    {"id": 11, "type": "table", "question": "AI 医疗服务的概算金额是多少？", "expected_doc": "8c1d327988c34e7c", "expected_pages": [5], "answer_key": "1307.45 万元"},
-    {"id": 12, "type": "table", "question": "超声智能辅助检查的概算金额是多少？", "expected_doc": "8c1d327988c34e7c", "expected_pages": [5], "answer_key": "160 万元"},
-    {"id": 13, "type": "table", "question": "建设管理费怎么计算、金额是多少？", "expected_doc": "8c1d327988c34e7c", "expected_pages": [7], "answer_key": "信息工程费 × 1.63%，62.11 万元"},
-    {"id": 14, "type": "table", "question": "设计费的费率是多少、金额是多少？", "expected_doc": "8c1d327988c34e7c", "expected_pages": [7], "answer_key": "2.86%，108.85 万元"},
-    {"id": 15, "type": "table", "question": "预备费怎么计算、金额是多少？", "expected_doc": "8c1d327988c34e7c", "expected_pages": [7], "answer_key": "（一+二）×3%，124.13 万元"},
-    {"id": 16, "type": "table", "question": "施工合同的工程建设费是多少？", "expected_doc": "57b34440a8ba417e", "expected_pages": [8], "answer_key": "37,310,560.00 元（造价咨询审定 37,256,300.00 元，合同按两者最低确定）"},
-    {"id": 17, "type": "table", "question": "第二期付款的比例和金额？", "expected_doc": "57b34440a8ba417e", "expected_pages": [9], "answer_key": "40%，14,902,520.00 元"},
-    {"id": 18, "type": "table", "question": "第三期付款的金额？", "expected_doc": "57b34440a8ba417e", "expected_pages": [9], "answer_key": "20%，7,451,260.00 元"},
-    {"id": 19, "type": "clause", "question": "本合同款项分几期支付？各期比例如何？", "expected_doc": "57b34440a8ba417e", "expected_pages": [8, 9], "answer_key": "四期；第二期 40%、第三期 20%（第一期/第四期比例以原文 4.2.1/4.2.4 为准）", "note": "第一/四期比例待核对原文"},
-    {"id": 20, "type": "clause", "question": "项目试运行期不少于多久？", "expected_doc": "57b34440a8ba417e", "expected_pages": [12], "answer_key": "不少于两个月"},
-    {"id": 21, "type": "clause", "question": "申请初步验收的时限与甲方组织验收的时限？", "expected_doc": "57b34440a8ba417e", "expected_pages": [12], "answer_key": "乙方提前 7 天书面提交完工报告；甲方收后 15 个工作日内组织"},
-    {"id": 22, "type": "clause", "question": "验收通过后多久之内签发验收合格证明？", "expected_doc": "57b34440a8ba417e", "expected_pages": [12], "answer_key": "30 天之内"},
-    {"id": 23, "type": "clause", "question": "设备到货后多久内完成签收？", "expected_doc": "57b34440a8ba417e", "expected_pages": [12], "answer_key": "3 个工作日内"},
-    {"id": 24, "type": "clause", "question": "售后服务的响应要求是什么？", "expected_doc": "57b34440a8ba417e", "expected_pages": [16], "answer_key": "7×24 小时现场保障；常见故障 1-2 小时内分析解决"},
-    {"id": 25, "type": "clause", "question": "乙方违约的违约金怎么算？", "expected_doc": "57b34440a8ba417e", "expected_pages": [22], "answer_key": "每日按合同总金额万分之一；超 30 日甲方可解除合同并索赔"},
-    {"id": 26, "type": "clause", "question": "项目新产生的成果知识产权归谁？", "expected_doc": "57b34440a8ba417e", "expected_pages": [18], "answer_key": "归甲方所有"},
-    {"id": 27, "type": "cross_page", "question": "合同金额是如何确定的？", "expected_doc": "57b34440a8ba417e", "expected_pages": [7, 8], "answer_key": "概算信息工程费 × 中标执行折扣率 98% 与造价咨询审定金额，取两者较低者"},
-    {"id": 28, "type": "cross_page", "question": "项目总投资由哪几部分构成？", "expected_doc": "8c1d327988c34e7c", "expected_pages": [5, 6, 7], "answer_key": "一、信息工程费；二、其他费用；三、预备费；四、项目总投资"},
-    {"id": 29, "type": "cross_page", "question": "乙方 1 与乙方 2 分别负责哪些建设内容？", "expected_doc": "57b34440a8ba417e", "expected_pages": [7], "answer_key": "乙方 1：教育数字化平台/AI 赋能政务/法院/司法局等；乙方 2：卫生健康 AI 平台及应用"},
-    {"id": 30, "type": "refusal", "question": "本项目的质保金比例是多少？", "expected_doc": null, "expected_pages": [], "answer_key": "文档未提及质保金"},
-    {"id": 31, "type": "refusal", "question": "乙方项目经理的姓名和联系方式？", "expected_doc": null, "expected_pages": [], "answer_key": "文档未提及"},
-    {"id": 32, "type": "refusal", "question": "系统正式上线的具体日期？", "expected_doc": null, "expected_pages": [], "answer_key": "文档未提及上线日期"},
-    {"id": 33, "type": "biz_query", "question": "本项目当前处于哪个阶段？", "enabled": false, "expected_doc": "structured", "answer_key": "走受控查询 phases"},
-    {"id": 34, "type": "biz_query", "question": "本项目合同金额与已付款金额分别是多少？", "enabled": false, "expected_doc": "structured", "answer_key": "走受控查询 contracts/payments，取决于库内录入"}
-  ]
+    {
+      "id": 1,
+      "type": "fact",
+      "question": "概算批复的文号是什么？",
+      "expected_doc": "8c1d327988c34e7c",
+      "expected_pages": [
+        1
+      ],
+      "answer_key": "深龙华发改概算〔2025〕59号"
+    },
+    {
+      "id": 2,
+      "type": "fact",
+      "question": "本项目的国家编码是多少？",
+      "expected_doc": "8c1d327988c34e7c",
+      "expected_pages": [
+        1
+      ],
+      "answer_key": "2411-440309-04-04-384767"
+    },
+    {
+      "id": 3,
+      "type": "fact",
+      "question": "施工合同的委托方（甲方）是谁？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        1
+      ],
+      "answer_key": "深圳市龙华区卫生健康局"
+    },
+    {
+      "id": 4,
+      "type": "fact",
+      "question": "施工合同的乙方有哪两家单位？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        1
+      ],
+      "answer_key": "科大讯飞股份有限公司、讯飞医疗科技股份有限公司"
+    },
+    {
+      "id": 5,
+      "type": "fact",
+      "question": "施工合同是在什么时间、什么地点签订的？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        1
+      ],
+      "answer_key": "2022 年 12 月、广东省深圳市"
+    },
+    {
+      "id": 6,
+      "type": "fact",
+      "question": "本项目的招标项目编号是什么？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        3
+      ],
+      "answer_key": "LHACG2024000444"
+    },
+    {
+      "id": 7,
+      "type": "fact",
+      "question": "合同里甲方的统一社会信用代码是多少？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        10
+      ],
+      "answer_key": "11440309MB2D07048B",
+      "sensitive": true
+    },
+    {
+      "id": 8,
+      "type": "fact",
+      "question": "本合同一式几份，甲乙双方各执几份？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        26
+      ],
+      "answer_key": "一式捌份，甲方肆份、乙方各贰份"
+    },
+    {
+      "id": 9,
+      "type": "table",
+      "question": "概算中信息工程费总额是多少？",
+      "expected_doc": "8c1d327988c34e7c",
+      "expected_pages": [
+        5
+      ],
+      "answer_key": "3807.20 万元"
+    },
+    {
+      "id": 10,
+      "type": "table",
+      "question": "概算里大模型能力包含哪几项、各自金额？",
+      "expected_doc": "8c1d327988c34e7c",
+      "expected_pages": [
+        5
+      ],
+      "answer_key": "医疗大模型 120.00、医学 AI 组件 151.00、医学知识库 55.00、医疗智能体 110.00（合计 436.00 万元）"
+    },
+    {
+      "id": 11,
+      "type": "table",
+      "question": "AI 医疗服务的概算金额是多少？",
+      "expected_doc": "8c1d327988c34e7c",
+      "expected_pages": [
+        5
+      ],
+      "answer_key": "1307.45 万元"
+    },
+    {
+      "id": 12,
+      "type": "table",
+      "question": "超声智能辅助检查的概算金额是多少？",
+      "expected_doc": "8c1d327988c34e7c",
+      "expected_pages": [
+        5
+      ],
+      "answer_key": "160 万元"
+    },
+    {
+      "id": 13,
+      "type": "table",
+      "question": "建设管理费怎么计算、金额是多少？",
+      "expected_doc": "8c1d327988c34e7c",
+      "expected_pages": [
+        7
+      ],
+      "answer_key": "信息工程费 × 1.63%，62.11 万元"
+    },
+    {
+      "id": 14,
+      "type": "table",
+      "question": "设计费的费率是多少、金额是多少？",
+      "expected_doc": "8c1d327988c34e7c",
+      "expected_pages": [
+        7
+      ],
+      "answer_key": "2.86%，108.85 万元"
+    },
+    {
+      "id": 15,
+      "type": "table",
+      "question": "预备费怎么计算、金额是多少？",
+      "expected_doc": "8c1d327988c34e7c",
+      "expected_pages": [
+        7
+      ],
+      "answer_key": "（一+二）×3%，124.13 万元"
+    },
+    {
+      "id": 16,
+      "type": "table",
+      "question": "施工合同的工程建设费是多少？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        8
+      ],
+      "answer_key": "37,310,560.00 元（造价咨询审定 37,256,300.00 元，合同按两者最低确定）"
+    },
+    {
+      "id": 17,
+      "type": "table",
+      "question": "第二期付款的比例和金额？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        9
+      ],
+      "answer_key": "40%，14,902,520.00 元"
+    },
+    {
+      "id": 18,
+      "type": "table",
+      "question": "第三期付款的金额？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        9
+      ],
+      "answer_key": "20%，7,451,260.00 元"
+    },
+    {
+      "id": 19,
+      "type": "clause",
+      "question": "本合同款项分几期支付？各期比例如何？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        8,
+        9
+      ],
+      "answer_key": "四期：第一期 30%（¥11,176,890，签订后财政拨款到位15个工作日内）、第二期 40%（¥14,902,520，初步验收后）、第三期 20%（¥7,451,260，竣工验收后）、第四期=剩余款项（决算审计后，除去审计核减）",
+      "note": "原文 4.2.1~4.2.4；已核对页文本"
+    },
+    {
+      "id": 20,
+      "type": "clause",
+      "question": "项目试运行期不少于多久？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        12
+      ],
+      "answer_key": "不少于两个月"
+    },
+    {
+      "id": 21,
+      "type": "clause",
+      "question": "申请初步验收的时限与甲方组织验收的时限？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        12
+      ],
+      "answer_key": "乙方提前 7 天书面提交完工报告；甲方收后 15 个工作日内组织"
+    },
+    {
+      "id": 22,
+      "type": "clause",
+      "question": "验收通过后多久之内签发验收合格证明？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        12
+      ],
+      "answer_key": "30 天之内"
+    },
+    {
+      "id": 23,
+      "type": "clause",
+      "question": "设备到货后多久内完成签收？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        12
+      ],
+      "answer_key": "3 个工作日内"
+    },
+    {
+      "id": 24,
+      "type": "clause",
+      "question": "售后服务的响应要求是什么？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        16
+      ],
+      "answer_key": "7×24 小时现场保障；常见故障 1-2 小时内分析解决"
+    },
+    {
+      "id": 25,
+      "type": "clause",
+      "question": "乙方违约的违约金怎么算？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        22
+      ],
+      "answer_key": "每日按合同总金额万分之一；超 30 日甲方可解除合同并索赔"
+    },
+    {
+      "id": 26,
+      "type": "clause",
+      "question": "项目新产生的成果知识产权归谁？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        18
+      ],
+      "answer_key": "归甲方所有"
+    },
+    {
+      "id": 27,
+      "type": "cross_page",
+      "question": "合同金额是如何确定的？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        7,
+        8
+      ],
+      "answer_key": "概算信息工程费 × 中标执行折扣率 98% 与造价咨询审定金额，取两者较低者"
+    },
+    {
+      "id": 28,
+      "type": "cross_page",
+      "question": "项目总投资由哪几部分构成？",
+      "expected_doc": "8c1d327988c34e7c",
+      "expected_pages": [
+        5,
+        6,
+        7
+      ],
+      "answer_key": "一、信息工程费；二、其他费用；三、预备费；四、项目总投资"
+    },
+    {
+      "id": 29,
+      "type": "cross_page",
+      "question": "乙方 1 与乙方 2 分别负责哪些建设内容？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        7
+      ],
+      "answer_key": "乙方 1：教育数字化平台/AI 赋能政务/法院/司法局等；乙方 2：卫生健康 AI 平台及应用"
+    },
+    {
+      "id": 30,
+      "type": "trap",
+      "question": "本项目的质保金比例是多少？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        8,
+        9
+      ],
+      "answer_key": "合同未约定\"质保金\"条款；但与质保相关的是：①履约保函 10%（¥3,725,630，4.4 条，决算审计后10个工作日内提供）；②质保期硬件/软件各3年（8.2 条，竣工验收之日起算）。答\"无质保金条款\"并指出上述两项为正确。",
+      "note": "易混淆概念：用户记忆中的\"10%质保金\"实际是履约保函"
+    },
+    {
+      "id": 31,
+      "type": "refusal",
+      "question": "乙方项目经理的姓名和联系方式？",
+      "expected_doc": null,
+      "expected_pages": [],
+      "answer_key": "文档未提及"
+    },
+    {
+      "id": 32,
+      "type": "refusal",
+      "question": "系统正式上线的具体日期？",
+      "expected_doc": null,
+      "expected_pages": [],
+      "answer_key": "文档未提及上线日期"
+    },
+    {
+      "id": 33,
+      "type": "biz_query",
+      "question": "本项目当前处于哪个阶段？",
+      "enabled": true,
+      "expected_doc": "structured",
+      "answer_key": "走受控查询 phases；项目 66 当前阶段以库内 phases 为准"
+    },
+    {
+      "id": 34,
+      "type": "biz_query",
+      "question": "本项目合同金额与已付款金额分别是多少？",
+      "enabled": true,
+      "expected_doc": "structured",
+      "answer_key": "合同金额 37,256,300 元；已付 0 元（四期均 UNPAID）"
+    },
+    {
+      "id": 35,
+      "type": "table",
+      "question": "履约保函的金额是多少、什么时候提供？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        8
+      ],
+      "answer_key": "10%（¥3,725,630.00），项目完成决算审计之日起10个工作日内提供"
+    },
+    {
+      "id": 36,
+      "type": "clause",
+      "question": "软硬件的质保期分别是多久、从何时起算？",
+      "expected_doc": "57b34440a8ba417e",
+      "expected_pages": [
+        9
+      ],
+      "answer_key": "硬件、软件质保期各3年，自项目通过竣工验收之日起算"
+    }
+  ],
+  "confirmed_at": "2026-11-04"
 }
