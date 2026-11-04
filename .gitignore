@@ -51,3 +51,5 @@ local/
 work/
 # 评估跑批明细（每次运行都产生；只保留 baseline-*.json 作为对照基准）
 ai-backend/eval/results/run-*.json
+# 一次性临时脚本（不入库）
+.tmp-*.js
