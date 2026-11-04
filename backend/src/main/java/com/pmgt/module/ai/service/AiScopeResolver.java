@@ -179,34 +179,14 @@ public class AiScopeResolver {
             // 不限项目：全部未删除附件（调用方多为「按项目过滤」，这里只作为兜底）
             return attachmentMapper.selectList(qw);
         }
-        // 项目附件的归属：项目级 + 阶段级 + 付款凭证级 + 合同级（与 AttachmentController 同口径）
-        List<Long> phaseIds = phaseMapper.selectList(new LambdaQueryWrapper<ProjectPhase>()
-                        .eq(ProjectPhase::getProjectId, projectId))
-                .stream().map(ProjectPhase::getId).toList();
-        List<Long> paymentIds = paymentMapper.selectList(new LambdaQueryWrapper<Payment>()
-                        .eq(Payment::getProjectId, projectId))
-                .stream().map(Payment::getId).toList();
-        Set<Long> contractIds = visibleContractIds(projectId);
-
-        // 2026-11-04：按冗余 project_id 收附件（本项目 + 直接子项目）——间接归属（bizType+bizId）可能悬空，
-        // 冗余列是附件与项目的直接事实，两者并存命中任一即可。
+        // 2026-11-04：归属判定只认 attachment.project_id 冗余列（本项目 + 直接子项目）。
+        // 直接关联是唯一事实：不再按 bizType/bizId 多级展开——那既冗余，又会在阶段/合同重建时
+        // 因悬空 bizId 丢附件（2026-11-04 事故）。上传/迁移链路负责把 project_id 写对。
         List<Long> subTree = new ArrayList<>(List.of(projectId));
         subTree.addAll(projectMapper.selectList(new LambdaQueryWrapper<Project>()
                         .eq(Project::getParentId, projectId))
                 .stream().map(Project::getId).toList());
-        qw.or(o -> o.in(Attachment::getProjectId, subTree));
-        qw.and(w -> {
-            w.eq(Attachment::getBizType, "PROJECT").eq(Attachment::getBizId, projectId);
-            if (!phaseIds.isEmpty()) {
-                w.or(o -> o.eq(Attachment::getBizType, "PROJECT_PHASE").in(Attachment::getBizId, phaseIds));
-            }
-            if (!paymentIds.isEmpty()) {
-                w.or(o -> o.eq(Attachment::getBizType, "PAYMENT").in(Attachment::getBizId, paymentIds));
-            }
-            if (!contractIds.isEmpty()) {
-                w.or(o -> o.eq(Attachment::getBizType, "CONTRACT").in(Attachment::getBizId, contractIds));
-            }
-        });
+        qw.in(Attachment::getProjectId, subTree);
         return attachmentMapper.selectList(qw);
     }
 

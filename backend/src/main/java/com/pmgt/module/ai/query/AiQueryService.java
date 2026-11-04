@@ -450,52 +450,21 @@ public class AiQueryService {
         return AiQueryData.of(cap(rows, limit), "个", caliber, now(), scopeText);
     }
 
-    /**
-     * {@code entity=attachments}：项目范围内的附件清单（含解析状态）。
-     *
-     * <p>为什么按"业务归属"逐类查而不是一条 OR：附件用 {@code bizType + bizId} 关联四种业务对象，
-     * 各自的 id 集合来源不同（项目自身 / 阶段 / 付款 / 可见合同），逐类查再合并最直白，
-     * 也不会因为一个 OR 写错把范围外的数据带出来。
-     */
+    /** {@code entity=attachments}：项目范围内的附件清单（含解析状态）。归属只认 project_id 冗余列。 */
     private AiQueryData attachments(List<Long> projectIds, FilterValues filters, int limit) {
         String scopeText = scopeText(projectIds);
-        String caliber = "按上传时间倒序；归属类型 PROJECT 项目 / PROJECT_PHASE 阶段 / CONTRACT 合同 / PAYMENT 付款；" +
-                "aiIndexStatus = READY 已可检索 / PARSING 解析中 / FAILED 解析失败 / 空=未解析；" +
-                "只列业务归属在本次授权范围内的附件；" + SCOPE_RESTRICT_NOTE;
+        String caliber = "按上传时间倒序；归属=附件的 project_id（含子项目）；" +
+                "aiIndexStatus = READY 已可检索 / PARSING 解析中 / FAILED 解析失败；" +
+                "bizType 归属类型 PROJECT 项目 / PROJECT_PHASE 阶段 / CONTRACT 合同 / PAYMENT 付款；" +
+                SCOPE_RESTRICT_NOTE;
         if (projectIds.isEmpty()) {
             return AiQueryData.of(List.of(), "个", caliber, now(), scopeText);
         }
         String onlyType = filters.bizType();
-        List<Attachment> all = new ArrayList<>();
-        if (onlyType == null || "PROJECT".equals(onlyType)) {
-            all.addAll(attachmentMapper.selectList(new LambdaQueryWrapper<Attachment>()
-                    .eq(Attachment::getBizType, "PROJECT").in(Attachment::getBizId, projectIds)));
-        }
-        if (onlyType == null || "PROJECT_PHASE".equals(onlyType)) {
-            List<Long> phaseIds = metrics.phasesByProjects(projectIds).values().stream()
-                    .flatMap(Collection::stream).map(ProjectPhase::getId).toList();
-            if (!phaseIds.isEmpty()) {
-                all.addAll(attachmentMapper.selectList(new LambdaQueryWrapper<Attachment>()
-                        .eq(Attachment::getBizType, "PROJECT_PHASE").in(Attachment::getBizId, phaseIds)));
-            }
-        }
-        if (onlyType == null || "PAYMENT".equals(onlyType)) {
-            List<Long> payIds = paymentMapper.selectList(new LambdaQueryWrapper<Payment>()
-                    .in(Payment::getProjectId, projectIds)).stream().map(Payment::getId).toList();
-            if (!payIds.isEmpty()) {
-                all.addAll(attachmentMapper.selectList(new LambdaQueryWrapper<Attachment>()
-                        .eq(Attachment::getBizType, "PAYMENT").in(Attachment::getBizId, payIds)));
-            }
-        }
-        if (onlyType == null || "CONTRACT".equals(onlyType)) {
-            java.util.Set<Long> contractIds = visibleContractIds(projectIds);
-            if (!contractIds.isEmpty()) {
-                all.addAll(attachmentMapper.selectList(new LambdaQueryWrapper<Attachment>()
-                        .eq(Attachment::getBizType, "CONTRACT").in(Attachment::getBizId, contractIds)));
-            }
-        }
-        all.sort(java.util.Comparator.comparing(
-                (Attachment a) -> a.getUploadTime() == null ? java.time.LocalDateTime.MIN : a.getUploadTime()).reversed());
+        List<Attachment> all = attachmentMapper.selectList(new LambdaQueryWrapper<Attachment>()
+                .in(Attachment::getProjectId, projectIds)
+                .eq(onlyType != null, Attachment::getBizType, onlyType)
+                .orderByDesc(Attachment::getUploadTime));
         List<Map<String, Object>> rows = new ArrayList<>();
         for (Attachment a : all) {
             if (rows.size() >= limit) {
