@@ -28,6 +28,7 @@ import com.pmgt.module.project.mapper.PaymentMapper;
 import com.pmgt.module.project.mapper.ProjectMapper;
 import com.pmgt.module.project.mapper.ProjectPhaseMapper;
 import com.pmgt.module.project.service.ContractLinkService;
+import com.pmgt.module.ai.service.AiDocumentService;
 import com.pmgt.module.project.service.ProjectScopeService;
 import com.pmgt.module.system.entity.SysUser;
 import com.pmgt.module.system.mapper.SysUserMapper;
@@ -41,9 +42,11 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
+import org.springframework.util.StringUtils;
 
 import jakarta.servlet.http.HttpServletRequest;
 
@@ -59,6 +62,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+@Slf4j
 @RestController
 @RequestMapping("/api")
 public class AttachmentController {
@@ -88,6 +92,7 @@ public class AttachmentController {
     private final AttachmentUploadTaskMapper taskMapper;
     private final AttachmentAvailabilityService availabilityService;
     private final ProjectScopeService attachmentScope;
+    private final AiDocumentService aiDocumentService;
 
     public AttachmentController(AttachmentMapper attachmentMapper,
                                 ProjectMapper projectMapper,
@@ -101,6 +106,7 @@ public class AttachmentController {
                                 AttachmentUploadService uploadService,
                                 AttachmentUploadTaskMapper taskMapper,
                                 AttachmentAvailabilityService availabilityService,
+                                AiDocumentService aiDocumentService,
                                 ProjectScopeService attachmentScope) {
         this.attachmentMapper = attachmentMapper;
         this.projectMapper = projectMapper;
@@ -115,6 +121,7 @@ public class AttachmentController {
         this.taskMapper = taskMapper;
         this.availabilityService = availabilityService;
         this.attachmentScope = attachmentScope;
+        this.aiDocumentService = aiDocumentService;
     }
 
     /**
@@ -395,9 +402,23 @@ public class AttachmentController {
         if (att == null) {
             throw new BizException(404, "附件不存在");
         }
+        // 先记下 AI 文档 id：伪删除后按 docId 反查会因 deleted=1 查不到，级联清理会走"孤儿清理"分支
+        String aiDocId = att.getAiDocId();
         attachmentMapper.deleteById(id);
         operationLogService.log("PROJECT", projectIdOf(att), "ATTACH_DELETE",
                 "删除附件「" + att.getFileName() + "」(逻辑删除保留文件)");
+        // ★ 级联清理 AI 侧（2026-11-04）：附件删了但解析产物（OS 切片/work 文档）不清理的话，
+        //   同一份文件的新版本解析会并存两份切片——旧版本虽被作用域过滤不会召回，
+        //   但文档库列表会一直显示"查不到对应附件"的孤儿文档（现场已复现）。
+        //   best-effort：AI 不可达时不阻断附件删除（伪删除可随时重试级联，或手工清理孤儿）。
+        if (StringUtils.hasText(aiDocId)) {
+            try {
+                aiDocumentService.delete(aiDocId);
+            } catch (Exception e) {
+                log.warn("[attach-delete] 附件 {} 的 AI 文档 {} 级联清理失败（不阻断删除）：" + e.getMessage(),
+                        id, aiDocId);
+            }
+        }
         return R.ok();
     }
 

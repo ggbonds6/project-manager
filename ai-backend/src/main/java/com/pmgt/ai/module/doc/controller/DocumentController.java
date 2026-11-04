@@ -45,6 +45,8 @@ public class DocumentController {
     private final DocMetaStore docMetaStore;
     private final TempUploads tempUploads;
     private final PipelineGate gate;
+    private final com.pmgt.ai.module.retrieval.OpenSearchIndex openSearchIndex;
+    private final com.pmgt.ai.common.config.AiSettings settings;
 
     @PostMapping
     public Map<String, Object> upload(
@@ -98,7 +100,27 @@ public class DocumentController {
         if (!docStore.delete(docId)) {
             throw ApiException.notFound("文档不存在");
         }
-        return ApiResponse.ok(Map.of("deleted", docId));
+        // ★ 级联清理检索产物（2026-11-04）：只删 work/docs 会让 OS 里的切片变成"检索不到但删不掉"的孤儿
+        //   （候选集按本地文档算，OS 残留既占空间又会在文档库/重建时反复出现）。
+        //   两步都 best-effort：文档本体已删，清理失败只记日志（残留可由 delete_by_query 兜底）。
+        Map<String, Object> out = new java.util.LinkedHashMap<>();
+        out.put("deleted", docId);
+        try {
+            openSearchIndex.deleteDoc(docId);
+            out.put("index_chunks_deleted", true);
+        } catch (Exception e) {
+            out.put("index_chunks_deleted", false);
+            out.put("index_warning", "OS 切片清理失败（可手工 delete_by_query doc_id）："
+                    + e.getMessage());
+        }
+        try {
+            java.nio.file.Files.deleteIfExists(settings.getWorkDir()
+                    .resolve("vectors").resolve(docId + ".json"));
+            out.put("vector_cache_deleted", true);
+        } catch (Exception e) {
+            out.put("vector_cache_deleted", false);
+        }
+        return ApiResponse.ok(out);
     }
 
     /**
