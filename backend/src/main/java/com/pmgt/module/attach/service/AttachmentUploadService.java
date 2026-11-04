@@ -190,6 +190,8 @@ public class AttachmentUploadService {
             Attachment att = new Attachment();
             att.setBizType(task.getBizType());
             att.setBizId(task.getBizId());
+            // 附件与项目的直接关联（冗余列，V18）：上传时即写死，杜绝阶段/合同重建导致的悬空
+            att.setProjectId(task.getProjectId());
             att.setAttachType(task.getAttachType());
             att.setFileName(task.getFileName());
             att.setStoredName(task.getStoredName());

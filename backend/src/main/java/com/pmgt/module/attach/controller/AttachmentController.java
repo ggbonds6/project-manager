@@ -284,21 +284,16 @@ public class AttachmentController {
             }
         }
 
+        // 2026-11-04：归属判定只认 attachment.project_id 冗余列（V18/V19）。
+        // 阶段/合同重建不会影响附件归属；本接口与 AI scope 解析（AiScopeResolver）同一口径。
+        List<Long> subTree = new ArrayList<>(List.of(projectId));
+        Project cur0 = pj.getParentId() == null ? null : projectMapper.selectById(pj.getParentId());
+        while (cur0 != null) {
+            subTree.add(cur0.getId());
+            cur0 = cur0.getParentId() == null ? null : projectMapper.selectById(cur0.getParentId());
+        }
         LambdaQueryWrapper<Attachment> qw = new LambdaQueryWrapper<>();
-        qw.and(w -> {
-            w.eq(Attachment::getBizType, "PROJECT").eq(Attachment::getBizId, projectId);
-            if (!phases.isEmpty()) {
-                w.or(o -> o.eq(Attachment::getBizType, "PROJECT_PHASE").in(Attachment::getBizId,
-                        phases.stream().map(ProjectPhase::getId).toList()));
-            }
-            if (!payments.isEmpty()) {
-                w.or(o -> o.eq(Attachment::getBizType, "PAYMENT").in(Attachment::getBizId,
-                        payments.stream().map(Payment::getId).toList()));
-            }
-            if (!contractIds.isEmpty()) {
-                w.or(o -> o.eq(Attachment::getBizType, "CONTRACT").in(Attachment::getBizId, contractIds));
-            }
-        });
+        qw.in(Attachment::getProjectId, subTree);
         qw.orderByDesc(Attachment::getUploadTime);
 
         List<Attachment> list = attachmentMapper.selectList(qw);
