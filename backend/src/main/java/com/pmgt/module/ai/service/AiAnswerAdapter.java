@@ -59,7 +59,7 @@ public class AiAnswerAdapter {
         out.setConversationId(conversationId);
         out.setAnswer(AiJson.text(data, "answer"));
         out.setCitations(citations(data, attachmentsById));
-        out.setSystemData(systemData());
+        out.setSystemData(systemData(data));
         out.setToolTrace(toolTrace(data));
         out.setDegraded(degraded(data));
         out.setNotice(notice(data));
@@ -93,12 +93,138 @@ public class AiAnswerAdapter {
     }
 
     /**
-     * P0 恒为空数组：受控查询工具（预算/付款/统计）属 P2。
+     * 「来自系统数据」区块（2026-11-04 接通，L2 混合引用）。
      *
-     * <p>保留空实现而不是删掉该字段：前端契约现在就定型，P2 只需在这里填值。
+     * <p>数据来自 AI 侧工具轨迹里 {@code query_business_data} 的 {@code data} 段（受控查询原样返回）：
+     * 单行结果（合同总额 / 资金执行 / 状态计数）逐字段拆成 label-value；多行结果（合同/付款清单）只给条数。
+     *
+     * <p>为什么在这里拆：主系统是"业务含义"的唯一持有者——AI 侧只知道自己查了什么，
+     * 不知道"contractAmountTotal 对外该叫合同总额"。
      */
-    private List<AiSystemDataVO> systemData() {
-        return List.of();
+    private List<AiSystemDataVO> systemData(Map<String, Object> data) {
+        List<AiSystemDataVO> out = new ArrayList<>();
+        for (Map<String, Object> trace : AiJson.asList(data.get("trace"))) {
+            Object raw = trace.get("data");
+            if (!(raw instanceof Map<?, ?> rawMap)) {
+                continue;
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Object> payload = (Map<String, Object>) rawMap;
+            String entity = AiJson.text(trace, "name");
+            Map<?, ?> args = trace.get("arguments") instanceof Map<?, ?> a ? a : Map.of();
+            String entityName = args.get("entity") == null ? entity : String.valueOf(args.get("entity"));
+            Object filters = args.get("filters");
+            String kind = filters instanceof Map<?, ?> f && f.get("kind") != null
+                    ? String.valueOf(f.get("kind")) : null;
+
+            String unit = AiJson.text(payload, "unit");
+            String caliber = AiJson.text(payload, "caliber");
+            String dataTime = AiJson.text(payload, "data_time");
+            String scope = AiJson.text(payload, "scope");
+            List<Map<String, Object>> rows = AiJson.asList(payload.get("rows"));
+
+            if (rows.isEmpty()) {
+                out.add(systemDatum(labelOf(entityName, kind, null), "无匹配数据", unit, caliber, dataTime, scope));
+                continue;
+            }
+            if (rows.size() > 1) {
+                out.add(systemDatum(labelOf(entityName, kind, null), rows.size() + " 条记录", "条",
+                        caliber, dataTime, scope));
+                continue;
+            }
+            // 单行：逐字段拆（跳过空值；最多 8 个，避免长表刷屏）
+            int emitted = 0;
+            for (Map.Entry<String, Object> entry : rows.get(0).entrySet()) {
+                if (emitted >= 8) {
+                    break;
+                }
+                Object value = entry.getValue();
+                if (value == null || String.valueOf(value).isBlank() || value instanceof Map || value instanceof List) {
+                    continue;
+                }
+                String fieldLabel = fieldLabel(entry.getKey());
+                if (fieldLabel == null) {
+                    continue;
+                }
+                out.add(systemDatum(fieldLabel, String.valueOf(value), unitFor(entry.getKey(), unit),
+                        caliber, dataTime, scope));
+                emitted++;
+            }
+        }
+        return out;
+    }
+
+    private AiSystemDataVO systemDatum(String label, String value, String unit,
+                                       String caliber, String dataTime, String scope) {
+        AiSystemDataVO vo = new AiSystemDataVO();
+        vo.setLabel(label);
+        vo.setValue(value);
+        vo.setUnit(unit);
+        vo.setCaliber(caliber);
+        vo.setDataTime(dataTime);
+        vo.setScope(scope);
+        return vo;
+    }
+
+    /** 字段中文名（只收录受控查询里会出现、且对外有意义的字段；其它字段跳过，不硬编造）。 */
+    private static final Map<String, String> FIELD_LABELS = Map.ofEntries(
+            Map.entry("contractAmountTotal", "合同总额"),
+            Map.entry("paidAmountTotal", "已付款"),
+            Map.entry("unpaidAmount", "未付款"),
+            Map.entry("executionRatePercent", "资金执行率"),
+            Map.entry("contractCount", "合同数"),
+            Map.entry("paymentNodeCount", "付款节点数"),
+            Map.entry("unpaidNodeCount", "未付节点数"),
+            Map.entry("statusLabel", "状态"),
+            Map.entry("count", "数量"),
+            Map.entry("projectName", "项目"),
+            Map.entry("name", "名称"));
+
+    /** 列名 → 中文；未收录返回 null（调用方跳过该字段）。 */
+    private static String fieldLabel(String key) {
+        return key == null ? null : FIELD_LABELS.get(key);
+    }
+
+    /** 数值单位：比率补 %、计数补「个」、文本类无单位；其余（金额）沿用查询返回的 unit。 */
+    private static String unitFor(String key, String fallback) {
+        if (key == null) {
+            return fallback;
+        }
+        if (key.endsWith("Percent")) {
+            return "%";
+        }
+        if (key.endsWith("Count") || "count".equals(key)) {
+            return "个";
+        }
+        if ("name".equals(key) || "projectName".equals(key) || "statusLabel".equals(key)) {
+            return "";
+        }
+        return fallback;
+    }
+
+    /** 区块标签：统计口径优先用 kind 的中文名，其次 entity 名。 */
+    private static String labelOf(String entityName, String kind, String fallback) {
+        if (kind != null) {
+            return switch (kind) {
+                case "contract_amount_total" -> "合同金额合计";
+                case "payment_progress" -> "合同与付款执行情况";
+                case "project_status_count" -> "项目状态统计";
+                case "phase_attachment_count" -> "阶段附件数";
+                case "type_distribution" -> "项目类型分布";
+                case "year_amount" -> "年度金额";
+                default -> kind;
+            };
+        }
+        if ("projects".equals(entityName)) {
+            return "项目信息";
+        }
+        if ("contracts".equals(entityName)) {
+            return "合同清单";
+        }
+        if ("payments".equals(entityName)) {
+            return "付款记录";
+        }
+        return fallback == null ? "系统数据" : fallback;
     }
 
     /** 工具轨迹：{@code elapsed}（秒）→ {@code elapsedMs}（毫秒），{@code brief} → {@code summary}。 */

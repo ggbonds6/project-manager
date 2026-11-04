@@ -66,7 +66,15 @@ public class ToolAgent {
             Map<String, Object> arguments,
             String brief,
             double elapsed,
-            boolean isError) {
+            boolean isError,
+            /**
+             * 受控查询的结构化结果（仅 {@code query_business_data} 保留）。
+             *
+             * <p>为什么要带：前端「来自系统数据」区块要把受控查询的返回值（金额/执行率/行数）
+             * 与「文档依据」并列展示——没有它，主系统只能显示"查了一次合同"，无法展示具体数值。
+             * 检索类工具<b>不</b>保留（原文片段可能很大，且已在 citations 里）。
+             */
+            Map<String, Object> result) {
 
         public Map<String, Object> toMap() {
             Map<String, Object> out = new LinkedHashMap<>();
@@ -76,6 +84,9 @@ public class ToolAgent {
             out.put("brief", brief);
             out.put("elapsed", round2(elapsed));
             out.put("is_error", isError);
+            if (result != null) {
+                out.put("data", result);
+            }
             return out;
         }
     }
@@ -275,13 +286,16 @@ public class ToolAgent {
                     toolMessage.put("content", toJson(result));
                     messages.add(toolMessage);
 
+                    boolean isBizQuery = Tools.BIZ_QUERY_TOOL_NAME.equals(call.name());
                     trace.add(new ToolTrace(
                             roundNo,
                             call.name(),
                             call.arguments(),
                             brief(call.name(), result),
                             cost,
-                            result != null && result.containsKey("error")));
+                            result != null && result.containsKey("error"),
+                            // 只有受控查询把结构化结果带上：前端「来自系统数据」区块靠它渲染
+                            isBizQuery ? result : null));
                 }
             }
 
