@@ -53,6 +53,20 @@ public enum AiQueryEntity {
             ),
             "{\"filters\":{\"projectId\":12,\"status\":\"PAID\"},\"limit\":20}"),
 
+    PHASES("phases",
+            fields(
+                    f("projectId", "整数", "项目 id；只返回该项目的阶段", null),
+                    f("status", "字符串", "阶段状态", List.of("NOT_STARTED", "IN_PROGRESS", "DONE", "SKIPPED"))
+            ),
+            "{\"filters\":{\"projectId\":12},\"limit\":20}"),
+
+    ATTACHMENTS("attachments",
+            fields(
+                    f("projectId", "整数", "项目 id；只返回该项目（含父级总项目共享）的附件", null),
+                    f("bizType", "字符串", "附件归属类型", List.of("PROJECT", "PROJECT_PHASE", "CONTRACT", "PAYMENT"))
+            ),
+            "{\"filters\":{\"projectId\":12,\"bizType\":\"PROJECT\"},\"limit\":20}"),
+
     STATS("stats",
             fields(
                     f("projectId", "整数", "项目 id；只统计该项目", null),

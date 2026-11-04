@@ -85,8 +85,8 @@ class AiQueryServiceTest {
         usageTracker = new AiQueryUsageTracker();
         ProjectMetricsService metrics = new ProjectMetricsService(projectMapper, phaseMapper, paymentMapper,
                 contractMapper, attachmentMapper, contractLinkService);
-        service = new AiQueryService(projectMapper, contractMapper, paymentMapper, metrics, statsService,
-                contractLinkService, operationLogService, usageTracker);
+        service = new AiQueryService(projectMapper, phaseMapper, attachmentMapper, contractMapper,
+                paymentMapper, metrics, statsService, contractLinkService, operationLogService, usageTracker);
     }
 
     @AfterEach

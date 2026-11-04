@@ -7,6 +7,9 @@ import com.pmgt.module.project.entity.Contract;
 import com.pmgt.module.project.entity.Payment;
 import com.pmgt.module.project.entity.Project;
 import com.pmgt.module.project.entity.ProjectPhase;
+import com.pmgt.module.attach.entity.Attachment;
+import com.pmgt.module.attach.mapper.AttachmentMapper;
+import com.pmgt.module.project.mapper.ProjectPhaseMapper;
 import com.pmgt.module.project.mapper.ContractMapper;
 import com.pmgt.module.project.mapper.PaymentMapper;
 import com.pmgt.module.project.mapper.ProjectMapper;
@@ -87,6 +90,8 @@ public class AiQueryService {
                     + "阶段顺序按 project_phase.sort_no。";
 
     private final ProjectMapper projectMapper;
+    private final ProjectPhaseMapper phaseMapper;
+    private final AttachmentMapper attachmentMapper;
     private final ContractMapper contractMapper;
     private final PaymentMapper paymentMapper;
     private final ProjectMetricsService metrics;
@@ -96,6 +101,8 @@ public class AiQueryService {
     private final AiQueryUsageTracker usageTracker;
 
     public AiQueryService(ProjectMapper projectMapper,
+                          ProjectPhaseMapper phaseMapper,
+                          AttachmentMapper attachmentMapper,
                           ContractMapper contractMapper,
                           PaymentMapper paymentMapper,
                           ProjectMetricsService metrics,
@@ -104,6 +111,8 @@ public class AiQueryService {
                           OperationLogService operationLogService,
                           AiQueryUsageTracker usageTracker) {
         this.projectMapper = projectMapper;
+        this.phaseMapper = phaseMapper;
+        this.attachmentMapper = attachmentMapper;
         this.contractMapper = contractMapper;
         this.paymentMapper = paymentMapper;
         this.metrics = metrics;
@@ -158,6 +167,9 @@ public class AiQueryService {
                 case PROJECTS -> projects(projectIds, filters, limit);
                 case CONTRACTS -> contracts(projectIds, filters, limit);
                 case PAYMENTS -> payments(projectIds, filters, limit);
+                // 2026-11-04（S3）新增：阶段进度与附件清单
+                case PHASES -> phases(projectIds, filters, limit);
+                case ATTACHMENTS -> attachments(projectIds, filters, limit);
                 case STATS -> stats(projectIds, filters, limit);
             };
             audit(scope, "AI_QUERY_" + entity.key().toUpperCase(Locale.ROOT), entity.key(), entity.key(),
@@ -396,6 +408,109 @@ public class AiQueryService {
             ids.addAll(contractLinkService.visibleContractIds(pid));
         }
         return ids;
+    }
+
+    /** {@code entity=phases}：项目阶段（含进度、计划完成日、是否逾期）。 */
+    private AiQueryData phases(List<Long> projectIds, FilterValues filters, int limit) {
+        String scopeText = scopeText(projectIds);
+        String caliber = "按 project_phase.sort_no 升序；" +
+                "逾期 = 计划完成日早于今天且状态不是 DONE（DONE/SKIPPED 不算逾期）；" +
+                "阶段状态 NOT_STARTED 未开始 / IN_PROGRESS 进行中 / DONE 已完成 / SKIPPED 已跳过；" +
+                SCOPE_RESTRICT_NOTE;
+        if (projectIds.isEmpty()) {
+            return AiQueryData.of(List.of(), "个", caliber, now(), scopeText);
+        }
+        LambdaQueryWrapper<ProjectPhase> qw = new LambdaQueryWrapper<ProjectPhase>()
+                .in(ProjectPhase::getProjectId, projectIds)
+                .eq(StringUtils.hasText(filters.status()), ProjectPhase::getStatus, filters.status())
+                .orderByAsc(ProjectPhase::getProjectId)
+                .orderByAsc(ProjectPhase::getSortNo);
+        List<ProjectPhase> phases = phaseMapper.selectList(qw);
+        Map<Long, String> projectNames = projectNames(projectIds);
+        java.time.LocalDate today = java.time.LocalDate.now();
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (ProjectPhase ph : phases) {
+            if (rows.size() >= limit) {
+                break;
+            }
+            boolean overdue = ph.getPlanFinishDate() != null
+                    && ph.getPlanFinishDate().isBefore(today)
+                    && !"DONE".equals(ph.getStatus())
+                    && !"SKIPPED".equals(ph.getStatus());
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("projectId", ph.getProjectId());
+            row.put("projectName", projectNames.get(ph.getProjectId()));
+            row.put("phaseName", ph.getPhaseName());
+            row.put("status", ph.getStatus());
+            row.put("percent", ph.getPercent());
+            row.put("planFinishDate", ph.getPlanFinishDate());
+            row.put("overdue", overdue);
+            rows.add(row);
+        }
+        return AiQueryData.of(cap(rows, limit), "个", caliber, now(), scopeText);
+    }
+
+    /**
+     * {@code entity=attachments}：项目范围内的附件清单（含解析状态）。
+     *
+     * <p>为什么按"业务归属"逐类查而不是一条 OR：附件用 {@code bizType + bizId} 关联四种业务对象，
+     * 各自的 id 集合来源不同（项目自身 / 阶段 / 付款 / 可见合同），逐类查再合并最直白，
+     * 也不会因为一个 OR 写错把范围外的数据带出来。
+     */
+    private AiQueryData attachments(List<Long> projectIds, FilterValues filters, int limit) {
+        String scopeText = scopeText(projectIds);
+        String caliber = "按上传时间倒序；归属类型 PROJECT 项目 / PROJECT_PHASE 阶段 / CONTRACT 合同 / PAYMENT 付款；" +
+                "aiIndexStatus = READY 已可检索 / PARSING 解析中 / FAILED 解析失败 / 空=未解析；" +
+                "只列业务归属在本次授权范围内的附件；" + SCOPE_RESTRICT_NOTE;
+        if (projectIds.isEmpty()) {
+            return AiQueryData.of(List.of(), "个", caliber, now(), scopeText);
+        }
+        String onlyType = filters.bizType();
+        List<Attachment> all = new ArrayList<>();
+        if (onlyType == null || "PROJECT".equals(onlyType)) {
+            all.addAll(attachmentMapper.selectList(new LambdaQueryWrapper<Attachment>()
+                    .eq(Attachment::getBizType, "PROJECT").in(Attachment::getBizId, projectIds)));
+        }
+        if (onlyType == null || "PROJECT_PHASE".equals(onlyType)) {
+            List<Long> phaseIds = metrics.phasesByProjects(projectIds).values().stream()
+                    .flatMap(Collection::stream).map(ProjectPhase::getId).toList();
+            if (!phaseIds.isEmpty()) {
+                all.addAll(attachmentMapper.selectList(new LambdaQueryWrapper<Attachment>()
+                        .eq(Attachment::getBizType, "PROJECT_PHASE").in(Attachment::getBizId, phaseIds)));
+            }
+        }
+        if (onlyType == null || "PAYMENT".equals(onlyType)) {
+            List<Long> payIds = paymentMapper.selectList(new LambdaQueryWrapper<Payment>()
+                    .in(Payment::getProjectId, projectIds)).stream().map(Payment::getId).toList();
+            if (!payIds.isEmpty()) {
+                all.addAll(attachmentMapper.selectList(new LambdaQueryWrapper<Attachment>()
+                        .eq(Attachment::getBizType, "PAYMENT").in(Attachment::getBizId, payIds)));
+            }
+        }
+        if (onlyType == null || "CONTRACT".equals(onlyType)) {
+            java.util.Set<Long> contractIds = visibleContractIds(projectIds);
+            if (!contractIds.isEmpty()) {
+                all.addAll(attachmentMapper.selectList(new LambdaQueryWrapper<Attachment>()
+                        .eq(Attachment::getBizType, "CONTRACT").in(Attachment::getBizId, contractIds)));
+            }
+        }
+        all.sort(java.util.Comparator.comparing(
+                (Attachment a) -> a.getUploadTime() == null ? java.time.LocalDateTime.MIN : a.getUploadTime()).reversed());
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (Attachment a : all) {
+            if (rows.size() >= limit) {
+                break;
+            }
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("attachmentId", a.getId());
+            row.put("fileName", a.getFileName());
+            row.put("bizType", a.getBizType());
+            row.put("fileSize", a.getFileSize());
+            row.put("uploadTime", a.getUploadTime());
+            row.put("aiIndexStatus", a.getAiIndexStatus());
+            rows.add(row);
+        }
+        return AiQueryData.of(rows, "个", caliber, now(), scopeText);
     }
 
     /** {@code kind=contract_amount_total}：合同金额合计 + 合同数。 */
@@ -914,6 +1029,10 @@ public class AiQueryService {
 
         String kind() {
             return (String) values.get("kind");
+        }
+
+        String bizType() {
+            return (String) values.get("bizType");
         }
     }
 }

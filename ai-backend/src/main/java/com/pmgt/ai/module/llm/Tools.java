@@ -86,7 +86,7 @@ public class Tools {
 
     /** 合法实体枚举（§11.3 写死，顺序即 schema 里 {@code enum} 的顺序）。 */
     public static final List<String> BIZ_ENTITIES =
-            List.of("projects", "contracts", "payments", "stats");
+            List.of("projects", "contracts", "payments", "phases", "attachments", "stats");
 
     /** 基础工具集（**始终注册**）：这三个的名字与顺序是对外契约，不许动。 */
     public static final Set<String> BASE_TOOL_NAMES =
@@ -706,6 +706,11 @@ public class Tools {
                         + "\n- payments：付款记录（节点/计划金额/已付金额/日期/状态/归属合同）——"
                         + "filters: projectId?、nodeCode?、status?；"
                         + "例 {\"projectId\":12,\"status\":\"PAID\"}"
+                        + "\n- phases：项目阶段（阶段名/状态/进度/计划完成日/是否逾期）——filters: projectId?、status?（NOT_STARTED/IN_PROGRESS/DONE/SKIPPED）；"
+                        + "例 {\"projectId\":12}"
+                        + "\n- attachments：附件清单（文件名/归属类型/大小/上传时间/解析状态 aiIndexStatus）——"
+                        + "filters: projectId?、bizType?（PROJECT/PROJECT_PHASE/CONTRACT/PAYMENT）；"
+                        + "例 {\"projectId\":12,\"bizType\":\"PROJECT\"}"
                         + "\n- stats：聚合值——filters: projectId?、kind（必填："
                         + "phase_attachment_count＝某项目各阶段附件数、type_distribution＝项目类型分布、"
                         + "year_amount＝按年度金额、**contract_amount_total＝合同金额合计（含合同数）、"

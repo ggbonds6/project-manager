@@ -61,10 +61,11 @@ public class AiChatService {
     /** 答案摘要入库长度（列宽 500，留余量）。 */
     private static final int DIGEST_CHARS = 200;
 
-    /** §11.2：主系统给出的 entity 清单（四个受控查询实体）。 */
+    /** §11.2：主系统给出的 entity 清单（六个受控查询实体；2026-11-04 新增 phases/attachments）。 */
     private static final List<String> BIZ_ENTITIES = List.of(
             AiQueryEntity.PROJECTS.key(), AiQueryEntity.CONTRACTS.key(),
-            AiQueryEntity.PAYMENTS.key(), AiQueryEntity.STATS.key());
+            AiQueryEntity.PAYMENTS.key(), AiQueryEntity.PHASES.key(),
+            AiQueryEntity.ATTACHMENTS.key(), AiQueryEntity.STATS.key());
 
     /** AI 侧受控查询工具名：仅用于"本地计数为 0 时从 toolTrace 兜底计数"。 */
     private static final String BIZ_QUERY_TOOL = "query_business_data";
