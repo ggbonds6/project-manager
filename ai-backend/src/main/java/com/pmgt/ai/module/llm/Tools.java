@@ -84,6 +84,9 @@ public class Tools {
     /** 条件注册的工具名（与 {@code execute} 的分发、schema 里的名字必须一致）。 */
     public static final String BIZ_QUERY_TOOL_NAME = "query_business_data";
 
+    /** L4 受限 NL2SQL 工具名（与 biz_query 同条件注册）。 */
+    public static final String SQL_QUERY_TOOL_NAME = "query_by_sql";
+
     /** 合法实体枚举（§11.3 写死，顺序即 schema 里 {@code enum} 的顺序）。 */
     public static final List<String> BIZ_ENTITIES =
             List.of("projects", "contracts", "payments", "phases", "attachments", "stats");
@@ -141,6 +144,7 @@ public class Tools {
         }
         List<Map<String, Object>> out = new ArrayList<>(TOOL_SCHEMAS);
         out.add(BIZ_QUERY_SCHEMA);
+        out.add(SQL_QUERY_SCHEMA);
         return Collections.unmodifiableList(out);
     }
 
@@ -643,6 +647,9 @@ public class Tools {
     /** 条件注册的工具 schema（**不进** {@link #TOOL_SCHEMAS}，只在请求带 biz_query 时追加）。 */
     public static final Map<String, Object> BIZ_QUERY_SCHEMA = buildBizQuerySchema();
 
+    /** L4 受限 SQL 的条件注册 schema（与 biz_query 一起下发，内部再做安全校验）。 */
+    public static final Map<String, Object> SQL_QUERY_SCHEMA = buildSqlQuerySchema();
+
     private static List<Map<String, Object>> buildSchemas() {
         List<Map<String, Object>> schemas = new ArrayList<>();
         schemas.add(function(
@@ -684,6 +691,39 @@ public class Tools {
      * ②"文档内容请走 search_documents / read_page"；③<b>逐实体列出支持的 filters 字段与示例</b>
      * （清单只来自 §11.4，不自己发明字段——模型照着编 filters 是最容易出错的地方）。
      */
+    /** L4：把模型的 SELECT 交给主系统（只读 + 白名单 + 范围校验 + 审计）。 */
+    private Map<String, Object> queryBySql(Map<String, Object> args, BizQuerySpec bizQuery) {
+        if (bizQueryClient == null) {
+            return error("本次部署未启用业务数据通道，无法执行 SQL");
+        }
+        return bizQueryClient.querySql(bizQuery, asString(args.get("sql")));
+    }
+
+    /**
+     * query_by_sql 的 schema：只在预定义统计口径（stats）覆盖不了时使用
+     * （自定义分组/排序/多表关联/按金额筛选）。安全规则写死在描述里——主系统会二次校验，违规直接拒。
+     */
+    private static Map<String, Object> buildSqlQuerySchema() {
+        return function(
+                SQL_QUERY_TOOL_NAME,
+                "执行一条只读 SELECT 查询业务库（仅在预定义统计口径 stats 覆盖不了时使用，"
+                        + "例如自定义分组/排序/多表关联/按金额筛选）。\n"
+                        + "硬性规则（违反会被主系统直接拒绝）：\n"
+                        + "1. 只能 SELECT，单条语句，不能有注释（-- 或 /* */），不能修改任何数据；\n"
+                        + "2. 只能查这些表：project（项目）/ contract（合同）/ payment（付款）/ "
+                        + "project_phase（阶段）/ project_division（分工）/ attachment（附件）；\n"
+                        + "3. 必须带 project_id 过滤且用字面量（如 project_id = 66 或 project_id in (66)），"
+                        + "不允许子查询/参数；\n"
+                        + "4. 不要 SELECT *（只选需要的列），单次最多返回 200 行；\n"
+                        + "5. 列名用本库真实字段名（不确定时先用 query_business_data 看返回结构，不要猜）。\n"
+                        + "结果里带 caliber（口径）与 data_time，引用时原话转述。",
+                props(
+                        "sql", property("string",
+                                "只读 SELECT 语句，例如：select status, count(*) as cnt from project "
+                                        + "where project_id = 66 group by status")),
+                List.of("sql"));
+    }
+
     private static Map<String, Object> buildBizQuerySchema() {
         return function(
                 BIZ_QUERY_TOOL_NAME,
@@ -862,6 +902,9 @@ public class Tools {
             }
             if (BIZ_QUERY_TOOL_NAME.equals(name)) {
                 return queryBusinessData(args, bizQuery);
+            }
+            if (SQL_QUERY_TOOL_NAME.equals(name)) {
+                return queryBySql(args, bizQuery);
             }
             return error("未知工具：" + name);
         } catch (Exception exc) {

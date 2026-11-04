@@ -170,6 +170,77 @@ public class BizQueryClient {
      * <p>⚠️ 200 但没有 {@code rows} 字段时<b>不能当空结果</b>：那说明接口形状变了，
      * 静默按"没有数据"回答正是 §11 要避免的事，所以按错误返回。
      */
+
+    /**
+     * L4 受限 NL2SQL：把模型写的 SELECT 交给主系统校验后执行（2026-11-04 新增）。
+     *
+     * <p>为什么仍走反向回调：AI 不持有库凭据、不直连库；SQL 只是候选表达式，
+     * 由主系统做只读/白名单/范围/行数/超时校验并落审计。违规会被 400/403 拒，不重试、不绕过。
+     */
+    public Map<String, Object> querySql(BizQuerySpec spec, String sql) {
+        if (spec == null || !spec.usable()) {
+            return error("本次问答没有可用的业务数据查询通道（biz_query.url / scope_token 缺失），"
+                    + "无法执行 SQL；请如实告知用户系统数据暂时查不到。");
+        }
+        String statement = sql == null ? "" : sql.strip();
+        if (statement.isEmpty()) {
+            return error("SQL 不能为空");
+        }
+        String endpoint = endpoint(spec.url(), "sql");
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(endpoint))
+                .timeout(Duration.ofMillis(Math.max(1, timeoutSeconds()) * 1000L))
+                .header("Content-Type", "application/json; charset=UTF-8")
+                .header("Accept", "application/json")
+                .header("Authorization", "Bearer " + spec.scopeToken())
+                .POST(HttpRequest.BodyPublishers.ofString(sqlPayload(statement), StandardCharsets.UTF_8))
+                .build();
+        HttpResponse<String> response;
+        try {
+            response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        } catch (Exception exc) {
+            return error("调用主系统 SQL 查询接口失败（" + exc.getClass().getSimpleName() + "）" + NOT_FOUND_REMINDER);
+        }
+        int status = response.statusCode();
+        String body = response.body() == null ? "" : response.body();
+        String words = originalWords(body);
+        if (status == 403) {
+            return error("主系统拒绝本次 SQL（HTTP 403）：" + words
+                    + " ——这是授权范围/安全规则问题：不要改写 SQL 绕过，直接如实告知用户该项数据不在授权范围内或不允许该查询。");
+        }
+        if (status >= 400 && status < 500) {
+            return error("主系统拒绝本次 SQL（HTTP " + status + "）：" + words
+                    + " ——请按提示只修正一次（表名/列名/project_id 条件），仍失败就如实说明，不要编造数据。");
+        }
+        if (status >= 500) {
+            return error("主系统 SQL 查询失败（HTTP " + status + "）：" + words + " ——如实告知用户查询失败。");
+        }
+        try {
+            JsonNode root = MAPPER.readTree(body);
+            JsonNode data = root.path("data");
+            if (data.isMissingNode() || data.isNull()) {
+                return error("主系统返回结构异常（缺少 data）");
+            }
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("rows", MAPPER.convertValue(data.path("rows"), List.class));
+            out.put("columns", MAPPER.convertValue(data.path("columns"), List.class));
+            out.put("row_count", data.path("rowCount").asInt(0));
+            out.put("truncated", data.path("truncated").asBoolean(false));
+            out.put("caliber", data.path("caliber").asText(""));
+            out.put("data_time", data.path("data_time").asText(""));
+            return out;
+        } catch (Exception exc) {
+            return error("解析主系统 SQL 查询结果失败：" + exc.getMessage());
+        }
+    }
+
+    /** 手工拼 sql 请求体（避免额外依赖；只处理基本转义）。 */
+    private static String sqlPayload(String sql) {
+        String escaped = sql.replace("\\", "\\\\").replace("\"", "\\\"")
+                .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t");
+        return "{\"sql\":\"" + escaped + "\"}";
+    }
+
     private Map<String, Object> shape(String entity, JsonNode data, int usedLimit, String rawBody) {
         JsonNode rowsNode = data != null && data.isObject() ? data.get("rows") : null;
         if (rowsNode == null && data != null && data.isArray()) {

@@ -166,6 +166,29 @@ export default function AiChatPanel({ scope, scopeKey, height }: Props) {
     setConversationId(null);
   };
 
+  /**
+   * 历史记录 → 恢复到当前对话流（2026-11-04 新增）。
+   *
+   * 之前历史抽屉只能"看"，用户想基于历史继续追问只能把问题重新打一遍。
+   * 现在把该轮问答作为一对消息插回主对话流，并开新会话——体验与主流
+   * AI 助手的「从历史继续」一致。恢复的是历史快照（不含当时的引用链路），
+   * 继续追问时模型会基于当前会话重新检索。
+   */
+  const restoreHistory = (row: AiAskLogItem) => {
+    setMessages((prev) => [
+      ...prev,
+      { id: `hu-${row.id}`, role: 'user' as const, text: row.question },
+      {
+        id: `ha-${row.id}`,
+        role: 'ai' as const,
+        text: row.answer || row.answerDigest || '（该记录仅存摘要，无完整答案）',
+      },
+    ]);
+    setConversationId(null);
+    setHistoryOpen(false);
+    void message.info('已载入该轮问答，可以在此基础上继续追问');
+  };
+
   /** 拉取问答历史（V17）：随作用域联动——限定了项目就只看该项目的提问 */
   const loadHistory = useCallback(async () => {
     setHistoryLoading(true);
@@ -331,6 +354,16 @@ export default function AiChatPanel({ scope, scopeKey, height }: Props) {
                   {row.notice ? (
                     <Alert style={{ marginTop: 8 }} type={row.degraded ? 'warning' : 'info'} showIcon message={row.notice} />
                   ) : null}
+                  {row.answer ? (
+                    <Button
+                      size="small"
+                      type="link"
+                      style={{ padding: 0, marginTop: 8 }}
+                      onClick={() => restoreHistory(row)}
+                    >
+                      载入到对话，继续追问 →
+                    </Button>
+                  ) : null}
                 </div>
               ),
             }))}
@@ -482,6 +515,11 @@ function MessageBubble({
           <>
             {/* markdown 渲染复用既有依赖 react-markdown（§10 不新增依赖） */}
             <div className="pm-md-body">
+              <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 2 }}>
+                <Typography.Text copyable={{ text: msg.text }} style={{ fontSize: 12 }}>
+                  复制
+                </Typography.Text>
+              </div>
               <ReactMarkdown>{msg.text}</ReactMarkdown>
             </div>
 
