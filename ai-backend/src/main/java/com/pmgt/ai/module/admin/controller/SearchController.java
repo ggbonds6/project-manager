@@ -1,5 +1,7 @@
 package com.pmgt.ai.module.admin.controller;
 
+import com.pmgt.ai.common.gate.GateResult;
+import com.pmgt.ai.common.gate.PipelineGate;
 import com.pmgt.ai.common.web.ApiException;
 import com.pmgt.ai.common.web.ApiResponse;
 import com.pmgt.ai.module.retrieval.RetrievalService;
@@ -37,6 +39,8 @@ import java.util.Map;
 public class SearchController {
 
     private final RetrievalService retrievalService;
+    /** 交互式闸门：检索会调 embed 模型，必须持有 L1 permit（否则触发 H1 顺序校验，2026-11-04 现场）。 */
+    private final PipelineGate gate;
 
     @PostMapping("/search")
     public Map<String, Object> search(@RequestBody(required = false) Map<String, Object> body) {
@@ -61,9 +65,24 @@ public class SearchController {
         Integer recall = body.get("recall") == null ? null : intOf(body.get("recall"), 0);
 
         SearchScope scope = docIds.isEmpty() ? SearchScope.empty() : SearchScope.ofDocIds(docIds);
-        SearchPort.SearchResult result = recall == null
-                ? retrievalService.searchInScope(query, topK, scope)
-                : retrievalService.searchInScope(query, topK, scope, recall);
+        // 检索会调 embed 模型（L2 资源）：必须先拿 L1 业务 permit，否则触发「违反 L1→L2 获取顺序（H1）」。
+        GateResult admission = null;
+        SearchPort.SearchResult result;
+        try {
+            if (gate != null) {
+                admission = gate.admitInteractive(null);
+                if (!admission.admitted()) {
+                    throw ApiException.unavailable(admission.describe());
+                }
+            }
+            result = recall == null
+                    ? retrievalService.searchInScope(query, topK, scope)
+                    : retrievalService.searchInScope(query, topK, scope, recall);
+        } finally {
+            if (admission != null) {
+                admission.close();
+            }
+        }
 
         List<Map<String, Object>> hits = new ArrayList<>();
         for (SearchPort.Hit hit : result.hits()) {

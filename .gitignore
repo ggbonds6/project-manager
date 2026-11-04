@@ -49,3 +49,5 @@ local/
 
 # 临时工作目录（编译日志、一次性提交说明等 agent/本地残留，不入库）
 work/
+# 评估跑批明细（每次运行都产生；只保留 baseline-*.json 作为对照基准）
+ai-backend/eval/results/run-*.json
