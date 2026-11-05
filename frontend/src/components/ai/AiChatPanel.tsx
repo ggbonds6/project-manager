@@ -404,7 +404,7 @@ export default function AiChatPanel({
           flex: 1,
           overflow: 'auto',
           padding: isWorkbench ? '16px 20px' : 12,
-          background: '#fafbfc',
+          background: isWorkbench ? '#fff' : '#fafbfc',
         }}
       >
         {/* 工作台里消息区限宽居中：满屏宽的一行字在实际 27 寸屏上没法读 */}
@@ -427,43 +427,100 @@ export default function AiChatPanel({
         </div>
       </div>
 
-      {/* 输入区 */}
+      {/* 输入区：工作台用"圆角输入框 + 圆形发送钮"（与主流 agent 工具一致）；悬浮窗保持紧凑 */}
       <div
         style={{
-          padding: isWorkbench ? '10px 20px' : 8,
-          borderTop: '1px solid #f0f0f0',
+          padding: isWorkbench ? '12px 20px 14px' : 8,
+          borderTop: isWorkbench ? 'none' : '1px solid #f0f0f0',
           background: '#fff',
         }}
       >
         <div style={{ maxWidth: isWorkbench ? 860 : undefined, margin: '0 auto' }}>
-          <Space.Compact style={{ width: '100%' }}>
-            <Input.TextArea
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              placeholder="就当前范围提问，例如：这个项目的合同金额和付款节点是什么？"
-              autoSize={{ minRows: 1, maxRows: 4 }}
-              onPressEnter={(e) => {
-                // Enter 发送，Shift+Enter 换行（与主流问答窗一致）
-                if (!e.shiftKey) {
-                  e.preventDefault();
-                  void send();
-                }
+          {isWorkbench ? (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'flex-end',
+                gap: 8,
+                border: '1px solid #e5e7eb',
+                borderRadius: 16,
+                padding: '8px 8px 8px 14px',
+                background: '#fff',
+                boxShadow: '0 2px 10px rgba(15,23,42,.05)',
+                transition: 'border-color .15s ease, box-shadow .15s ease',
               }}
-              disabled={sending}
-            />
-            <Button
-              type="primary"
-              icon={<SendOutlined />}
-              onClick={() => void send()}
-              loading={sending}
-              disabled={!input.trim()}
+              onFocusCapture={(e) => {
+                e.currentTarget.style.borderColor = '#93c5fd';
+                e.currentTarget.style.boxShadow = '0 0 0 3px rgba(59,130,246,.12)';
+              }}
+              onBlurCapture={(e) => {
+                e.currentTarget.style.borderColor = '#e5e7eb';
+                e.currentTarget.style.boxShadow = '0 2px 10px rgba(15,23,42,.05)';
+              }}
             >
-              发送
-            </Button>
-          </Space.Compact>
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              <Input.TextArea
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                placeholder="就当前范围提问，例如：这个项目的合同金额和付款节点是什么？"
+                autoSize={{ minRows: 1, maxRows: 6 }}
+                variant="borderless"
+                style={{ padding: 0, fontSize: 14 }}
+                onPressEnter={(e) => {
+                  if (!e.shiftKey) {
+                    e.preventDefault();
+                    void send();
+                  }
+                }}
+                disabled={sending}
+              />
+              <Button
+                type="primary"
+                shape="circle"
+                size="large"
+                icon={<SendOutlined />}
+                onClick={() => void send()}
+                loading={sending}
+                disabled={!input.trim()}
+                style={{ flex: '0 0 auto' }}
+              />
+            </div>
+          ) : (
+            <Space.Compact style={{ width: '100%' }}>
+              <Input.TextArea
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                placeholder="就当前范围提问，例如：这个项目的合同金额和付款节点是什么？"
+                autoSize={{ minRows: 1, maxRows: 4 }}
+                onPressEnter={(e) => {
+                  // Enter 发送，Shift+Enter 换行（与主流问答窗一致）
+                  if (!e.shiftKey) {
+                    e.preventDefault();
+                    void send();
+                  }
+                }}
+                disabled={sending}
+              />
+              <Button
+                type="primary"
+                icon={<SendOutlined />}
+                onClick={() => void send()}
+                loading={sending}
+                disabled={!input.trim()}
+              >
+                发送
+              </Button>
+            </Space.Compact>
+          )}
+          <div
+            style={{
+              fontSize: 12,
+              color: '#8c8c8c',
+              marginTop: isWorkbench ? 8 : 4,
+              textAlign: isWorkbench ? 'center' : 'left',
+            }}
+          >
             答案只来自知识库原文与系统数据；查不到会明确说"未找到"。
-          </Typography.Text>
+          </div>
         </div>
       </div>
 

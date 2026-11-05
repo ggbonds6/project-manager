@@ -1,17 +1,20 @@
 /**
- * 全局悬浮 AI 图标 + 右侧抽屉
+ * 全局 AI 助手入口（悬浮按钮 → 跳转 `/ai`）
  * ----------------------------------------------------------------
- * 方案 §3.2：挂在 `layout/MainLayout.tsx`（与左侧菜单同级），任何页面右下角一个小图标，
- * 点开右侧 Drawer，**不打断当前操作**（不跳页、不遮全屏）。
+ * 2026-11-05 改版（用户反馈「不应该用抽屉」）。原来点图标开**右侧抽屉**，三个问题：
+ *  ① 抽屉把对话压在页面上，会话列表还得再开一层抽屉，与主流 agent 工具
+ *     （左栏会话 + 右栏对话）差得远；
+ *  ② 同一套对话在「抽屉」和「/ai」两处各有一层外壳，行为容易漂移；
+ *  ③ 从**子项目**详情进来时范围只显示 id（子项目不在项目列表里）。
  *
- * 对话实现只有一份（`AiChatPanel`），悬浮窗与 `/ai` 页共用（§10 明确"不许写两份"）。
- * 可见性：AI 与知识库面向 ADMIN/MANAGER（VIEWER 只读角色不出现入口，与菜单同一判定）；
- * 前端隐藏只是顺手，真正的接口鉴权在主系统后端。
+ * 现在：点图标直接进 `/ai`（左栏会话 + 右栏对话的工作台），并把当前项目用
+ * `?projectId=` 带过去，到那边自动选中。**对话实现仍只有一份**（`AiChatPanel`）。
+ *
+ * 图标：内联 SVG（自绘机器人）而不是字体图标——不引外部资源、不受图标库版本影响；
+ * 渐变底 + 白色机器人比通用线条图标更容易一眼认出是「AI 助手」。
  */
-import { useState } from 'react';
-import { Badge, Drawer, Tooltip } from 'antd';
-import { CloseOutlined, RobotOutlined } from '@ant-design/icons';
-import AiChatPanel from '@/components/ai/AiChatPanel';
+import { Tooltip } from 'antd';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useAiScope } from '@/components/ai/AiScopePicker';
 import { Role } from '@/types';
 
@@ -20,59 +23,70 @@ export function canUseAi(role?: Role | null): boolean {
   return role === 'ADMIN' || role === 'MANAGER';
 }
 
-export default function AiChatDrawer() {
-  const [open, setOpen] = useState(false);
+export default function AiChatEntry() {
+  const navigate = useNavigate();
+  const location = useLocation();
   const scope = useAiScope();
+  /** 优先用面板里选过的范围，其次用页面上下文（子项目详情页就是后者） */
+  const target = scope.projectId ?? scope.pageProjectId;
 
-  // 范围切换时清空会话：上一轮的引用可能已经不在此范围内，留着会误导
-  const scopeKey = String(scope.projectId ?? 'all');
+  const open = () => {
+    // 已经在 /ai 就不重复跳（否则会把正在进行的对话重置）
+    if (location.pathname.startsWith('/ai')) return;
+    navigate(target ? `/ai?projectId=${target}` : '/ai');
+  };
 
   return (
-    <>
-      <Tooltip title={open ? '收起 AI 问答' : 'AI 问答（基于知识库与附件原文）'} placement="left">
-        <button
-          type="button"
-          aria-label="AI 问答"
-          onClick={() => setOpen((v) => !v)}
-          style={{
-            position: 'fixed',
-            right: 24,
-            bottom: 24,
-            width: 52,
-            height: 52,
-            borderRadius: '50%',
-            border: 'none',
-            cursor: 'pointer',
-            background: 'linear-gradient(135deg,#2f5d8a,#1677ff)',
-            color: '#fff',
-            fontSize: 22,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            boxShadow: '0 6px 16px rgba(22,119,255,.35)',
-            // 低于 antd Modal/Drawer(1000+) 与消息提示(2000+)，避免盖住预览弹窗
-            zIndex: 900,
-          }}
-        >
-          <Badge dot={!open} offset={[-2, 4]}>
-            {open ? <CloseOutlined /> : <RobotOutlined />}
-          </Badge>
-        </button>
-      </Tooltip>
-
-      <Drawer
-        title="AI 知识问答"
-        placement="right"
-        width={520}
-        open={open}
-        onClose={() => setOpen(false)}
-        // 不销毁：切来切去时保留本轮对话（清空由面板内的"清空会话"负责）
-        destroyOnClose={false}
-        styles={{ body: { padding: 0, overflow: 'hidden' } }}
+    <Tooltip title="AI 助手（基于知识库附件原文回答）" placement="left">
+      <button
+        type="button"
+        aria-label="AI 助手"
+        onClick={open}
+        style={{
+          position: 'fixed',
+          right: 24,
+          bottom: 24,
+          width: 56,
+          height: 56,
+          borderRadius: '50%',
+          border: 'none',
+          cursor: 'pointer',
+          background: 'linear-gradient(135deg,#1d4ed8 0%,#2563eb 45%,#7c3aed 100%)',
+          color: '#fff',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          boxShadow: '0 8px 20px rgba(37,99,235,.38), 0 2px 6px rgba(0,0,0,.12)',
+          transition: 'transform .18s ease, box-shadow .18s ease',
+          // 低于 antd Modal/Drawer(1000+) 与消息提示(2000+)，避免盖住预览弹窗
+          zIndex: 900,
+        }}
+        onMouseEnter={(e) => {
+          e.currentTarget.style.transform = 'translateY(-2px) scale(1.04)';
+          e.currentTarget.style.boxShadow =
+            '0 12px 26px rgba(37,99,235,.46), 0 3px 8px rgba(0,0,0,.14)';
+        }}
+        onMouseLeave={(e) => {
+          e.currentTarget.style.transform = 'none';
+          e.currentTarget.style.boxShadow =
+            '0 8px 20px rgba(37,99,235,.38), 0 2px 6px rgba(0,0,0,.12)';
+        }}
       >
-        {/* 高度占满抽屉 body：抽屉自身滚动会与消息流滚动冲突，故这里交给面板内部滚动 */}
-        <AiChatPanel scope={scope} scopeKey={scopeKey} height="100%" />
-      </Drawer>
-    </>
+        <svg width="30" height="30" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M12 3.1v2.1" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+          <circle cx="12" cy="2.5" r="1.35" fill="currentColor" />
+          <rect x="3.7" y="5.6" width="16.6" height="12.6" rx="4.3" stroke="currentColor" strokeWidth="1.7" />
+          <circle cx="9" cy="11.6" r="1.55" fill="currentColor" />
+          <circle cx="15" cy="11.6" r="1.55" fill="currentColor" />
+          <path
+            d="M9.3 14.9c.85.75 1.85 1.12 2.7 1.12s1.85-.37 2.7-1.12"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+          />
+          <path d="M3.7 11.6H2.2M21.8 11.6h-1.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+        </svg>
+      </button>
+    </Tooltip>
   );
 }
