@@ -6,6 +6,7 @@ import com.pmgt.ai.testutil.TstRegistry;
 import com.pmgt.ai.module.admin.ReindexService;
 import com.pmgt.ai.module.doc.DocumentText;
 import com.pmgt.ai.module.doc.PageText;
+import com.pmgt.ai.module.store.DocRepository;
 import com.pmgt.ai.module.store.DocStore;
 import com.pmgt.ai.module.store.StoredDoc;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -304,6 +305,41 @@ class DocIndexerReindexTest {
         assertEquals(100.0, state.get("percent"));
         assertEquals(0.0, state.get("eta_seconds"));
         assertEquals(4, fixture.index().written.size(), "另外两份各 2 个切片被写入（跳过的那份不写）");
+    }
+
+    @Test
+    @DisplayName("重建索引：文档级跳过时也必须把解析产物补写进 OS（否则存量永远进不了 pm-ai-docs）")
+    void reindexBackfillsOsArtifactEvenWhenDocumentSkipped() throws Exception {
+        Fixture fixture = fixture("opensearch", tmp.resolve("os-backfill"));
+        String docId = saveTwoChunkDoc(fixture.store(), "a.pdf");
+        StoredDoc doc = fixture.store().get(docId);
+        // 这份文档的切片已经全在索引里 → 续跑时走"文档级跳过"分支
+        for (DocStore.Chunk chunk : fixture.store().iterChunks(doc)) {
+            fixture.index().existing.add(RetrievalService.chunkKey(chunk));
+        }
+
+        List<String> persisted = new ArrayList<>();
+        DocRepository repo = new DocRepository(fixture.store(), fixture.index(),
+                new DocMetaStore(tmp.resolve("os-backfill")), settingsOf(fixture)) {
+            @Override
+            public void persistToOs(StoredDoc stored) {
+                persisted.add(stored.getDocId());
+            }
+        };
+        ReindexService reindex = new ReindexService(settingsOf(fixture), fixture.store(), repo,
+                fixture.indexer(), fixture.index(), null);
+
+        // 第二个参数是 force：false ⇒ skipExisting=true（续跑默认姿势，也就是线上 `?force=false`）
+        ReindexService.Job job = reindex.start(List.of(docId), false);
+        long deadline = System.currentTimeMillis() + 10000;
+        while (!"DONE".equals(job.toMap().get("status")) && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20);
+        }
+
+        assertEquals(1, job.toMap().get("skipped_docs"), "切片已齐 → 文档级跳过");
+        assertEquals(List.of(docId), persisted,
+                "skip 只表示「切片已齐、不必重算」，不表示「OS 产物已存在」——"
+                        + "补写必须在跳过判断之前，否则 pm-ai-docs 永远建不出来（MS1 实测缺陷）");
     }
 
     @Test

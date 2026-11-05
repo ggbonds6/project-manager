@@ -440,6 +440,14 @@ public class ReindexService {
             return;
         }
         try {
+            // A 项的存量补写：reindex 顺手把产物写进 OS（pm-ai-docs）——
+            // 旧文档（OS 索引上线前解析的）靠这一步回填，跨实例回源才有数据可读。best-effort。
+            // ⚠️ 必须放在 skipExisting 判断【之前】：skip 只表示「切片已齐、不必重算」，
+            //    不表示「OS 产物已存在」。放到判断之后，存量永远补不进去——
+            //    实测 2 份文档全被 skip，pm-ai-docs 索引根本没被创建，OS 驱动检索直接查空。
+            if (docRepository != null) {
+                docRepository.persistToOs(doc);
+            }
             if (job.skipExisting && fullyIndexed(doc)) {
                 synchronized (job) {
                     job.skippedDocs++;
@@ -448,11 +456,6 @@ public class ReindexService {
                 return;
             }
             DocIndexer.IndexOutcome outcome = docIndexer.indexDocument(doc, job.skipExisting, null);
-            // A 项的存量补写：reindex 顺手把产物写进 OS（pm-ai-docs）——
-            // 旧文档（OS 索引上线前解析的）靠这一步回填，跨实例回源才有数据可读。best-effort。
-            if (docRepository != null) {
-                docRepository.persistToOs(doc);
-            }
             synchronized (job) {
                 job.chunks += outcome.chunks();
                 job.written += outcome.written();

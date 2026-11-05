@@ -184,7 +184,9 @@ function Invoke-PmSsh {
         $lines = @($out | ForEach-Object { Protect-PmText ([string]$_) })
         return [pscustomobject]@{ Output = $lines; ExitCode = $LASTEXITCODE }
     }
-    & ssh @all
+    # ★必须 Out-Host：直接 `& ssh @all` 的输出会混进函数返回值，$r 变成数组，
+    #   StrictMode 下 `$r.ExitCode` 报"找不到属性 ExitCode"（曾让 deploy 在 main 之后中断）
+    & ssh @all | Out-Host
     return [pscustomobject]@{ Output = @(); ExitCode = $LASTEXITCODE }
 }
 
@@ -195,7 +197,8 @@ function Invoke-PmScp {
     if ($Recurse) { $a += '-r' }
     $all = $a + @($LocalPath, ($Target.Server + ':' + $Target.RemoteRoot + '/'))
     $ErrorActionPreference = 'Continue'
-    & scp @all
+    # 同 Invoke-PmSsh：不走 Out-Host 会把 scp 输出混入返回值
+    & scp @all | Out-Host
     return [pscustomobject]@{ Output = @(); ExitCode = $LASTEXITCODE }
 }
 
