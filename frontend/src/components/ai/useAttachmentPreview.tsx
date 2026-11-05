@@ -78,9 +78,25 @@ export function useAttachmentPreview(): AttachmentPreviewState {
         }
       }
       if (!id) {
-        message.warning(
-          `出处「${filename || '附件'}」在主系统中已查不到对应附件（可能已被删除），无法打开原文。`,
-        );
+        /*
+         * 两件事必须分开说（2026-11-05 线上反馈后改）：
+         *   ① 三个标识**全空** ⇒ 这条引用根本没带可定位的信息（历史数据没留存 doc_id/附件 id），
+         *      与"附件被删了"是两回事。原来一律说"可能已被删除"，会让人以为数据丢了。
+         *   ② 有标识但映射不到 ⇒ 才可能是附件已删/换了存储。
+         * 同时在控制台打出实际参数：下次再出现这类提示，F12 就能直接看到是哪条引用、缺什么。
+         */
+        const hasIdentifier = Boolean(attachmentId || docId || filename);
+        if (!hasIdentifier) {
+          // eslint-disable-next-line no-console
+          console.warn('[ai-preview] 引用缺少可定位的附件标识', { attachmentId, docId, filename, pageNo });
+          message.warning('这条引用没有可定位的附件标识（历史数据未留存 doc_id 或附件 id），无法打开原文。');
+        } else {
+          // eslint-disable-next-line no-console
+          console.warn('[ai-preview] 引用有标识但映射不到附件', { attachmentId, docId, filename });
+          message.warning(
+            `出处「${filename || '附件'}」在主系统中已查不到对应附件（可能已被删除），无法打开原文。`,
+          );
+        }
         return false;
       }
       /**

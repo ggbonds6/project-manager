@@ -168,8 +168,8 @@
 | --- | --- | --- |
 | `seed-demo.mjs` | 演示数据主脚本：父子项目、每核算单元 2~5 份合同（施工主合同 / 监理 / 第三方测评 / 预算编制 / 方案评估）、主合同 5 个付款里程碑（30/40/20/7/3，含部分付款差额）、项目分工（HW/SW 模板） | `node scripts/seed-demo.mjs [baseUrl]` |
 | `seed-attachments.mjs` | 三类附件（阶段 / 合同 / 付款凭证），走真实上传接口；**故意让约 2/5 的已付款少传一类凭证**，用于验证「报销缺件提醒」 | `node scripts/seed-attachments.mjs [baseUrl]` |
-| `demo-ai-conversations.sql` | **AI 会话（V20）演示数据**：3 个带 `conversation_id` 的多轮会话（预算审计 3 轮 / 缺件核查 2 轮含失败轮次 / 降级轮次），供「历史会话」抽屉与续聊演示；幂等（先删 `conv-demo-%` 前缀再灌） | `.\scripts\db-sql.ps1 scripts/demo-ai-conversations.sql` |
-| `demo-ai-answer-payload.sql` | **AI 问答明细（V21）演示数据**：给上面 3 轮预算审计会话补 `answer_payload`（引用 / 工具轨迹 / 系统数据），用于演示「问答留痕详情里出处可点击、左栏历史线程内容对得上」；幂等（纯 UPDATE）。**刻意留边界**：缺件核查与降级那几轮不写 payload，用来验证「该轮未留存结构化明细」的如实提示 | `.\scripts\db-sql.ps1 scripts/demo-ai-answer-payload.sql` |
+| `demo-ai-conversations.sql` | **AI 会话（V20）演示数据**：3 个带 `conversation_id` 的多轮会话。⚠️**金额是编的**（286.5 万），与项目 66 真实合同（3725.63 万 / 已付 0）矛盾——**不要在真实项目库里灌**，演示请改用真实问答生成 | `.scriptsdb-sql.ps1 scripts/demo-ai-conversations.sql` |
+| `cleanup-demo-ask-logs.sql` | **清掉编造的 AI 演示会话**（`conversation_id LIKE conv-demo-%`）。11-04 的 357 条评估跑批记录**不删**（真实问答/审计数据），只是没有会话归属 | `.scriptsdb-sql.ps1 scripts/cleanup-demo-ask-logs.sql` |
 | `demo-phase-guides.sql` | 阶段说明 / 关键材料的演示文案（直接改库） | 用 `db-sql.ps1` 执行 |
 | `demo-project-overviews.sql` | 项目概览（介绍 Markdown + 功能模块清单）演示内容 | 用 `db-sql.ps1` 执行 |
 | `demo-reset.sql` | **物理**清空演示数据（解决逻辑删除导致的历史行堆积） | `.\scripts\db-sql.ps1 scripts/demo-reset.sql` |
@@ -181,7 +181,6 @@
 node scripts/seed-demo.mjs                      # ② 项目 / 合同 / 付款 / 分工
 node scripts/seed-attachments.mjs               # ③ 附件
 .\scripts\db-sql.ps1 scripts/demo-ai-conversations.sql   # ④ AI 会话演示数据（等 ② 完成后执行，project_id 取自真实项目）
-.\scripts\db-sql.ps1 scripts/demo-ai-answer-payload.sql  # ⑤ 问答明细快照（V21，必须在 ④ 之后：按会话 + 时间定位更新）
 ```
 
 ⚠️ 为什么需要 ①：`seed-demo.mjs` 走接口删项目，而本系统删除一律是**逻辑删除**（`deleted = 1`，审计留痕）。
