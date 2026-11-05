@@ -28,6 +28,18 @@ public class AiHealthVO {
     private Long pendingTaskCount;
     /** 探测时间 {@code yyyy-MM-dd HH:mm:ss}。 */
     private String checkedAt;
+
+    /**
+     * 各 AI 实例的负载与健康状况（MS2）。
+     *
+     * <p>每一行：{@code {url, in_flight, requests, failures, down}}。
+     * 有了它，"这次是哪台在答、有没有被摘除、两台是不是一半一半"在页面上直接可见，
+     * 不用再靠翻日志猜——LB 最怕的就是"看不见分到哪"。
+     *
+     * <p>单实例部署时恒为一行；{@code down=true} 表示已被被动摘除（{@code AI_INSTANCE_DOWN_SECONDS}
+     * 后自动半开）。
+     */
+    private java.util.List<java.util.Map<String, Object>> instances;
     /** 中文说明：可用时为「正常」，不可用时写明原因（关闭 / 连接失败 / 平台不可达）。 */
     private String message;
 

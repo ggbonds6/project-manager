@@ -112,7 +112,7 @@ class AiPipelineEndpointTest {
         AiPipelineClaimService claimService =
                 new AiPipelineClaimService(taskMapper, events, props, tokens, lookup, indexWriter);
         AiPipelineReportService reportService = new AiPipelineReportService(
-                lookup, stageMapper, artifactMapper, taskMapper, events, props, indexWriter, om);
+                lookup, stageMapper, artifactMapper, taskMapper, events, props, indexWriter, om, claimService);
         AiPipelineQueryService queryService = new AiPipelineQueryService(
                 taskMapper, stageMapper, artifactMapper, eventMapper, props, scopeResolver, om);
 

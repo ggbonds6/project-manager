@@ -7,14 +7,23 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.pmgt.ai.common.config.AiSettings;
 import org.springframework.stereotype.Component;
 
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509ExtendedTrustManager;
+import java.net.Socket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -71,11 +80,84 @@ public class BizQueryClient {
 
     public BizQueryClient(AiSettings settings) {
         this.settings = settings;
-        this.http = HttpClient.newBuilder()
+        HttpClient.Builder builder = HttpClient.newBuilder()
                 // 连接超时与"读超时"分开：连不上要快速失败（内网回调，5s 足够），
                 // 慢的是主系统那条受控查询，交给请求级 timeoutSeconds。
-                .connectTimeout(Duration.ofSeconds(5))
-                .build();
+                .connectTimeout(Duration.ofSeconds(5));
+        if (settings.getBizQuery().isInsecureTls()) {
+            // MS2：主系统入口是 https + **自签证书**（CN=lhim.com，无 SAN），两处都要放开：
+            //   ① sslContext：自签 ⇒ 默认 truststore 会 PKIX path building failed；
+            //   ② endpointIdentificationAlgorithm=null：JDK 默认会校验主机名，
+            //      CN≠app.lhim.com 且无 SAN ⇒ 即便信任了证书也照样失败。
+            // 只放开①不放开②是"看起来配了却没生效"的典型写法，实测踩过。
+            builder.sslContext(trustAllContext());
+            SSLParameters params = new SSLParameters();
+            params.setEndpointIdentificationAlgorithm(null);
+            builder.sslParameters(params);
+        }
+        this.http = builder.build();
+    }
+
+    /**
+     * 把"证书问题"单独标出来（MS2）。
+     *
+     * <p>为什么要单独标：改造前所有异常都被压成 {@code {"error": ...}}，最终用户看到的是
+     * "系统数据没查到"——证书问题会被当成"没数据"，排障方向直接跑偏。
+     * 这个坑在"4xx 被当成服务不可用"时已经踩过一次，不能再来一次。
+     *
+     * <p>文案里显式给出 {@code AI_CALLBACK_INSECURE_TLS} 开关名：模型会照着说
+     * "HTTPS 证书校验失败"，运维一看就知道去改哪个配置。
+     */
+    private static String sslHint(Exception e) {
+        String text = (e.getClass().getName() + " "
+                + (e.getMessage() == null ? "" : e.getMessage())).toLowerCase(Locale.ROOT);
+        if (text.contains("ssl") || text.contains("certificate") || text.contains("pkix")
+                || text.contains("handshake")) {
+            return "【HTTPS 证书校验失败】主系统入口是 https + 自签证书（CN=lhim.com 且无 SAN）；"
+                    + "AI 侧需开启 AI_CALLBACK_INSECURE_TLS。"
+                    + "请如实告知用户「系统数据因证书问题没查到」，不要用文档内容或常识顶替。";
+        }
+        return "";
+    }
+
+    /** trust-all（仅内网回调；换到带 SAN 的证书后把 {@code AI_CALLBACK_INSECURE_TLS} 置 false 即可停用）。 */
+    private static SSLContext trustAllContext() {
+        try {
+            SSLContext ctx = SSLContext.getInstance("TLS");
+            ctx.init(null, new TrustManager[]{new X509ExtendedTrustManager() {
+                @Override
+                public void checkClientTrusted(X509Certificate[] chain, String authType, Socket socket) {
+                }
+
+                @Override
+                public void checkServerTrusted(X509Certificate[] chain, String authType, Socket socket) {
+                }
+
+                @Override
+                public void checkClientTrusted(X509Certificate[] chain, String authType, SSLEngine engine) {
+                }
+
+                @Override
+                public void checkServerTrusted(X509Certificate[] chain, String authType, SSLEngine engine) {
+                }
+
+                @Override
+                public void checkClientTrusted(X509Certificate[] chain, String authType) {
+                }
+
+                @Override
+                public void checkServerTrusted(X509Certificate[] chain, String authType) {
+                }
+
+                @Override
+                public X509Certificate[] getAcceptedIssuers() {
+                    return new X509Certificate[0];
+                }
+            }}, new SecureRandom());
+            return ctx;
+        } catch (Exception e) {
+            throw new IllegalStateException("无法构造回调用的 trust-all SSLContext", e);
+        }
     }
 
     /**
@@ -115,7 +197,7 @@ public class BizQueryClient {
             Thread.currentThread().interrupt();
             return error("调用主系统业务查询接口被中断（InterruptedException）" + NOT_FOUND_REMINDER);
         } catch (Exception exc) {
-            return error("调用主系统业务查询接口失败（" + exc.getClass().getSimpleName()
+            return error(sslHint(exc) + "调用主系统业务查询接口失败（" + exc.getClass().getSimpleName()
                     + (exc.getMessage() == null ? "" : ": " + exc.getMessage()) + "）" + NOT_FOUND_REMINDER);
         }
 
@@ -199,7 +281,8 @@ public class BizQueryClient {
         try {
             response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         } catch (Exception exc) {
-            return error("调用主系统 SQL 查询接口失败（" + exc.getClass().getSimpleName() + "）" + NOT_FOUND_REMINDER);
+            return error(sslHint(exc) + "调用主系统 SQL 查询接口失败（" + exc.getClass().getSimpleName() + "）"
+                    + NOT_FOUND_REMINDER);
         }
         int status = response.statusCode();
         String body = response.body() == null ? "" : response.body();

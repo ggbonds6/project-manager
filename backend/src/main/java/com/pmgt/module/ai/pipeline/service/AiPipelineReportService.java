@@ -58,6 +58,8 @@ public class AiPipelineReportService {
     private final AiPipelineProperties props;
     private final AiAttachmentIndexWriter indexWriter;
     private final ObjectMapper objectMapper;
+    /** 缺陷 C（MS2）：「事件即心跳」的续约入口。 */
+    private final AiPipelineClaimService claims;
 
     public AiPipelineReportService(AiPipelineRunLookup lookup,
                                    AiPipelineStageMapper stageMapper,
@@ -66,7 +68,8 @@ public class AiPipelineReportService {
                                    AiPipelineEventWriter events,
                                    AiPipelineProperties props,
                                    AiAttachmentIndexWriter indexWriter,
-                                   ObjectMapper objectMapper) {
+                                   ObjectMapper objectMapper,
+                                   AiPipelineClaimService claims) {
         this.lookup = lookup;
         this.stageMapper = stageMapper;
         this.artifactMapper = artifactMapper;
@@ -75,6 +78,23 @@ public class AiPipelineReportService {
         this.props = props;
         this.indexWriter = indexWriter;
         this.objectMapper = objectMapper;
+        this.claims = claims;
+    }
+
+    /**
+     * 「事件即心跳」（缺陷 C，MS2）：每次成功上报顺手续一次租约。
+     *
+     * <p>为什么不做成定时器：定时续约会在"进程活着但解析卡死"时制造假活性；
+     * 而上报是解析真实在推进的证据。改造前 {@code claim_expires_at} 只写一次、
+     * 无人续约，导致租约到期后仍在解析的行被 {@code reclaimStaleClaims} 放回队列
+     * → 同一份文件被二次解析。
+     *
+     * <p>失败静默：续约是旁路，不能反过来让上报失败（那会让"续约不上"升级成"解析失败"）。
+     */
+    private void touchLease(AttachmentAiTask task) {
+        if (task != null) {
+            claims.renewQuietly(task.getId());
+        }
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -167,6 +187,7 @@ public class AiPipelineReportService {
         vo.setItemCount(row.getItemCount());
         vo.setItemFailed(row.getItemFailed());
         vo.setElapsedMs(row.getElapsedMs());
+        touchLease(task);
         return vo;
     }
 
@@ -249,6 +270,7 @@ public class AiPipelineReportService {
         vo.setCharCount(artifact.getCharCount());
         vo.setItemCount(artifact.getItemCount());
         vo.setSha1(artifact.getSha1());
+        touchLease(task);
         return vo;
     }
 
@@ -325,6 +347,7 @@ public class AiPipelineReportService {
         vo.setReason(event.getReason());
         vo.setOperator(event.getOperator());
         vo.setCreateTime(AiPipelineRunLookup.format(event.getCreateTime()));
+        touchLease(task);
         return vo;
     }
 

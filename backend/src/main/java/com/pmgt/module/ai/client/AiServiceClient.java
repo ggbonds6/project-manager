@@ -19,6 +19,7 @@ import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 
 import java.io.InputStream;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -61,15 +62,74 @@ public class AiServiceClient {
     private static final int CODE_OK = 0;
 
     private final AiProperties props;
-    private final RestClient chatClient;
-    private final RestClient fastClient;
+    private final AiInstanceRegistry registry;
+    private final AiRestClients clients;
 
     public AiServiceClient(AiProperties props,
-                           @Qualifier(AiHttpClientConfig.CHAT_REST_CLIENT) RestClient chatClient,
-                           @Qualifier(AiHttpClientConfig.FAST_REST_CLIENT) RestClient fastClient) {
+                           AiInstanceRegistry registry,
+                           AiRestClients clients) {
         this.props = props;
-        this.chatClient = chatClient;
-        this.fastClient = fastClient;
+        this.registry = registry;
+        this.clients = clients;
+    }
+
+    /**
+     * 在**某一台实例**上执行调用（MS2 的核心包装）。
+     *
+     * <p>三件事必须同时成立，否则双副本会出问题：
+     * <ol>
+     *   <li><b>名额配对</b>：{@code acquire}/{@code release} 必须在 try/finally 里成对，
+     *       否则 in-flight 虚高，LB 会长期偏向另一台（这就是"越跑越偏"的典型成因）；</li>
+     *   <li><b>只有"不可达"才摘除</b>：{@link BizException} 是 AI 服务<b>明确拒绝</b>
+     *       （4xx + detail），换台也一样，摘除只会误伤健康实例——
+     *       这个坑在"4xx 被当成服务不可用"时已经踩过一次；</li>
+     *   <li><b>可重试的才换台</b>：读接口与单次写都幂等；{@code submitParse} 不行——
+     *       multipart 的 {@code InputStream} 已被消费，重发会传空文件（由调用方重新开流才算真修复）。</li>
+     * </ol>
+     *
+     * @param chat      用长超时客户端（问答/深探）
+     * @param retryable 失败后允许换一台重试一次
+     */
+    private <T> T on(String action, boolean chat, boolean retryable, java.util.function.Function<RestClient, T> fn) {
+        String url = registry.acquire();
+        try {
+            try {
+                T result = fn.apply(chat ? clients.chat(url) : clients.fast(url));
+                registry.markUp(url);
+                return result;
+            } catch (RuntimeException e) {
+                if (isBusinessReject(e)) {
+                    throw e;
+                }
+                registry.markDown(url);
+                if (!retryable || !registry.aliveOthers(url)) {
+                    throw e;
+                }
+                String alt = registry.acquire();
+                if (alt.equals(url)) {
+                    throw e;
+                }
+                try {
+                    T result = fn.apply(chat ? clients.chat(alt) : clients.fast(alt));
+                    registry.markUp(alt);
+                    return result;
+                } catch (RuntimeException e2) {
+                    if (!isBusinessReject(e2)) {
+                        registry.markDown(alt);
+                    }
+                    throw e2;
+                } finally {
+                    registry.release(alt);
+                }
+            }
+        } finally {
+            registry.release(url);
+        }
+    }
+
+    /** 业务拒绝（4xx + 明确 detail）不是实例故障：换台、摘除都没有意义。 */
+    private static boolean isBusinessReject(RuntimeException e) {
+        return e instanceof BizException && !(e instanceof AiUnavailableException);
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -91,55 +151,177 @@ public class AiServiceClient {
      * 不套 {@code {code,data}}，所以这里不做 data 解包。
      */
     public Map<String, Object> health(boolean withOcr, boolean withLlm, boolean withVec) {
-        RestClient client = (withLlm || withVec) ? chatClient : fastClient;
-        return call("健康探活", () -> statusHandler("健康探活", client.get()
+        // 深探走长超时：with_llm/with_vec 会真的 ping 平台大模型与向量网关（几秒到十几秒），
+        // 10s 读超时会把探活掐断并误报成「无法连接 AI 能力服务」。
+        boolean longCall = withLlm || withVec;
+        return on("健康探活", longCall, true, c -> call("健康探活", () -> statusHandler("健康探活", c.get()
                 .uri(uri -> uri.path("/health")
                         .queryParam("with_ocr", withOcr)
                         .queryParam("with_llm", withLlm)
                         .queryParam("with_vec", withVec)
                         .build())
                 .retrieve())
-                .body(mapType()));
+                .body(mapType())));
     }
 
     /** 文档库列表 {@code GET /documents}（无分页参数，主系统侧再做过滤与分页）。 */
     public List<Map<String, Object>> listDocuments() {
-        return dataList("文档列表", () -> statusHandler("文档列表", fastClient.get()
+        return on("文档列表", false, true, c -> dataList("文档列表", () -> statusHandler("文档列表", c.get()
                 .uri("/documents")
                 .retrieve())
-                .body(mapType()));
+                .body(mapType())));
     }
 
     /** 文档详情 {@code GET /documents/{docId}}（含逐页原文）。 */
     public Map<String, Object> getDocument(String docId) {
-        return dataObject("文档详情", () -> statusHandler("文档详情", fastClient.get()
+        return on("文档详情", false, true, c -> dataObject("文档详情", () -> statusHandler("文档详情", c.get()
                 .uri("/documents/{docId}", docId)
                 .retrieve())
-                .body(mapType()));
+                .body(mapType())));
     }
 
     /** 删除文档 {@code DELETE /documents/{docId}}。 */
     public void deleteDocument(String docId) {
-        call("删除文档", () -> statusHandler("删除文档", fastClient.delete()
+        on("删除文档", false, true, c -> call("删除文档", () -> statusHandler("删除文档", c.delete()
                 .uri("/documents/{docId}", docId)
                 .retrieve())
-                .body(mapType()));
+                .body(mapType())));
     }
 
     /** 上传解析任务列表 {@code GET /upload-tasks}。 */
     public List<Map<String, Object>> listTasks() {
-        return dataList("任务列表", () -> statusHandler("任务列表", fastClient.get()
+        return on("任务列表", false, true, c -> dataList("任务列表", () -> statusHandler("任务列表", c.get()
                 .uri("/upload-tasks")
                 .retrieve())
-                .body(mapType()));
+                .body(mapType())));
     }
 
     /** 上传解析任务详情 {@code GET /upload-tasks/{taskId}}。 */
     public Map<String, Object> getTask(String aiTaskId) {
-        return dataObject("任务详情", () -> statusHandler("任务详情", fastClient.get()
+        return on("任务详情", false, true, c -> dataObject("任务详情", () -> statusHandler("任务详情", c.get()
                 .uri("/upload-tasks/{taskId}", aiTaskId)
                 .retrieve())
-                .body(mapType()));
+                .body(mapType())));
+    }
+
+    /**
+     * 扇出**所有实例**的任务列表并按 {@code task_id} 合并（缺陷 A，MS2）。
+     *
+     * <p>为什么必须扇出：{@code AI 服务的任务列表只保留本进程最近 100 条}
+     * （见它自己的注释），双副本时 87 上跑的任务在 88 的列表里根本不存在。
+     * 改造前主系统只问一台，于是"另一台的正常任务"会被 {@code applyRemote(null)} 判死——
+     * 用户看到"解析失败"就去重传，产生重复文档与重复向量。<b>这是会污染数据的缺陷，不是显示问题。</b>
+     *
+     * <p>合并优先级 {@code DONE > PARTIAL > FAILED > RUNNING > QUEUED}：
+     * 同一 {@code task_id} 只可能由一台真正处理（推送模式下一台拿到），理论上不会冲突；
+     * 但"抢占式领取"上线后可能短暂双跑，取更靠后的状态比按实例顺序取更符合直觉。
+     *
+     * @return {@code allResponded=false} 时调用方<b>不许</b>把"查不到"当成"任务不存在"
+     */
+    public TaskFanout listTasksAcross() {
+        Map<String, Map<String, Object>> merged = new LinkedHashMap<>();
+        List<String> unreachable = new ArrayList<>();
+        List<String> instances = registry.urls();
+        for (String url : instances) {
+            if (registry.isDown(url)) {
+                // 被摘除的实例本身就不该参与"有没有这条任务"的判断
+                unreachable.add(url);
+                continue;
+            }
+            try {
+                List<Map<String, Object>> rows = onInstance(url, false, c -> dataList("任务列表", () ->
+                        statusHandler("任务列表", c.get().uri("/upload-tasks").retrieve()).body(mapType())));
+                for (Map<String, Object> row : rows) {
+                    String id = AiJson.text(row, "task_id");
+                    if (id.isBlank()) {
+                        continue;
+                    }
+                    Map<String, Object> exists = merged.get(id);
+                    if (exists == null || rank(AiJson.text(row, "status")) > rank(AiJson.text(exists, "status"))) {
+                        Map<String, Object> copy = new LinkedHashMap<>(row);
+                        copy.put("_instance", url);
+                        merged.put(id, copy);
+                    }
+                }
+            } catch (RuntimeException e) {
+                log.warn("[ai] 任务对账：实例 {} 暂不可达：{}", url, e.getMessage());
+                unreachable.add(url);
+            }
+        }
+        return new TaskFanout(merged, unreachable.isEmpty(), unreachable, instances);
+    }
+
+    /**
+     * 逐台查询单个任务（缺陷 A 的单条路径）。
+     *
+     * <p>{@code task=null} 且 {@code allResponded=true} 才是"确实不存在"；
+     * 有实例不可达时 {@code allResponded=false}，调用方必须保持原状（下轮再问）。
+     */
+    public TaskLookup getTaskAcross(String aiTaskId) {
+        List<String> unreachable = new ArrayList<>();
+        for (String url : registry.urls()) {
+            if (registry.isDown(url)) {
+                unreachable.add(url);
+                continue;
+            }
+            try {
+                Map<String, Object> row = onInstance(url, false, c -> dataObject("任务详情", () ->
+                        statusHandler("任务详情", c.get().uri("/upload-tasks/{taskId}", aiTaskId).retrieve())
+                                .body(mapType())));
+                if (row != null && !row.isEmpty()) {
+                    return new TaskLookup(row, unreachable.isEmpty(), unreachable);
+                }
+            } catch (RuntimeException e) {
+                if (isBusinessReject(e)) {
+                    // 4xx = 这一台没有这个任务（它只保留最近 100 条），继续问下一台
+                    continue;
+                }
+                log.warn("[ai] 任务详情：实例 {} 暂不可达：{}", url, e.getMessage());
+                unreachable.add(url);
+            }
+        }
+        return new TaskLookup(null, unreachable.isEmpty(), unreachable);
+    }
+
+    /** 在**指定实例**上执行（扇出对账用：不走 LB，也不重试——对账要的是全量视图）。 */
+    private <T> T onInstance(String url, boolean chat, java.util.function.Function<RestClient, T> fn) {
+        try {
+            return fn.apply(chat ? clients.chat(url) : clients.fast(url));
+        } catch (RuntimeException e) {
+            if (!isBusinessReject(e)) {
+                registry.markDown(url);
+            }
+            throw e;
+        }
+    }
+
+    private static int rank(String status) {
+        return switch (status == null ? "" : status) {
+            case "DONE" -> 5;
+            case "PARTIAL" -> 4;
+            case "FAILED" -> 3;
+            case "RUNNING" -> 2;
+            case "QUEUED" -> 1;
+            default -> 0;
+        };
+    }
+
+    /**
+     * 扇出对账的结果。
+     *
+     * @param tasks        合并后的任务（{@code task_id} → 条目，可能带 {@code _instance}）
+     * @param allResponded 是否**所有**实例都给出了答复（false = 有过不去的，不许据此判死）
+     * @param unreachable  没答复的实例
+     * @param instances    配置里的全部实例（便于日志说明"问了几台"）
+     */
+    public record TaskFanout(Map<String, Map<String, Object>> tasks,
+                             boolean allResponded,
+                             List<String> unreachable,
+                             List<String> instances) {
+    }
+
+    /** 单任务查询的结果（同 {@link TaskFanout} 的口径）。 */
+    public record TaskLookup(Map<String, Object> task, boolean allResponded, List<String> unreachable) {
     }
 
     /**
@@ -190,12 +372,13 @@ public class AiServiceClient {
         }
         MultiValueMap<String, org.springframework.http.HttpEntity<?>> parts = builder.build();
 
-        return dataObject("提交解析任务", () -> statusHandler("提交解析任务", fastClient.post()
+        // ⚠️ retryable=false：multipart 的 InputStream 已被消费，换台重发会传空文件
+        return on("提交解析任务", false, false, c -> dataObject("提交解析任务", () -> statusHandler("提交解析任务", c.post()
                 .uri("/upload-tasks")
                 .contentType(MediaType.MULTIPART_FORM_DATA)
                 .body(parts)
                 .retrieve())
-                .body(mapType()));
+                .body(mapType())));
     }
 
     /**
@@ -239,12 +422,66 @@ public class AiServiceClient {
         if (bizQuery != null && !bizQuery.isEmpty()) {
             body.put("biz_query", bizQuery);
         }
-        return dataObject("问答", () -> statusHandler("问答", chatClient.post()
+        return on("问答", true, true, c -> dataObject("问答", () -> statusHandler("问答", c.post()
                 .uri("/chat")
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(body)
                 .retrieve())
-                .body(mapType()));
+                .body(mapType())));
+    }
+
+    /**
+     * 重建索引的目标实例（MS2）。
+     *
+     * <p>为什么必须**固定一台**而不是每次走 LB：重建任务的 {@code jobId} 与进度都只存在于
+     * 启动它的那个进程里（锁是共享的，job 表不是）。第一次 POST 落在 A、第二次 GET 落到 B，
+     * 用户看到的永远是"查不到这个任务"。
+     *
+     * <p>优先用 {@code PM_AI_REINDEX_INSTANCE}；留空取实例列表第一台（配置顺序固定 ⇒ 天然粘住）。
+     * 这比"LB 选一台再记住"更可预测，代价是多写一行配置就能指定机器。
+     */
+    private String reindexTarget() {
+        List<String> urls = registry.urls();
+        String pinned = props.getReindexInstance();
+        if (pinned != null && !pinned.isBlank()) {
+            String normalized = pinned.trim().replaceAll("/+$", "");
+            if (urls.contains(normalized)) {
+                return normalized;
+            }
+            log.warn("[ai] PM_AI_REINDEX_INSTANCE={} 不在实例列表里，回落到第一台", pinned);
+        }
+        return urls.isEmpty() ? props.getBaseUrl() : urls.get(0);
+    }
+
+    /** 触发全量重建（MS2 主系统代理入口，admin 专用）。 */
+    public Map<String, Object> reindex(boolean force) {
+        String url = reindexTarget();
+        // 不可重试：换个实例重发会启动第二个重建任务（锁会 409，但错误信息会变得莫名其妙）
+        return onInstance(url, false, c -> dataObject("重建索引", () -> statusHandler("重建索引", c.post()
+                .uri(uri -> uri.path("/admin/reindex").queryParam("force", force).build())
+                .retrieve())
+                .body(mapType())));
+    }
+
+    /** 重建任务列表（转给同一实例）。 */
+    public List<Map<String, Object>> listReindexJobs() {
+        String url = reindexTarget();
+        return onInstance(url, false, c -> dataList("重建任务列表", () -> statusHandler("重建任务列表",
+                c.get().uri("/admin/reindex").retrieve()).body(mapType())));
+    }
+
+    /** 重建任务进度（转给同一实例）。 */
+    public Map<String, Object> getReindexJob(String jobId) {
+        String url = reindexTarget();
+        return onInstance(url, false, c -> dataObject("重建任务进度", () -> statusHandler("重建任务进度",
+                c.get().uri("/admin/reindex/{jobId}", jobId).retrieve()).body(mapType())));
+    }
+
+    /** 取消重建任务（转给同一实例）。 */
+    public Map<String, Object> cancelReindex(String jobId) {
+        String url = reindexTarget();
+        return onInstance(url, false, c -> dataObject("取消重建", () -> statusHandler("取消重建",
+                c.post().uri("/admin/reindex/{jobId}/cancel", jobId).retrieve()).body(mapType())));
     }
 
     /** 配置里的基址（供自检展示，不回显令牌）。 */

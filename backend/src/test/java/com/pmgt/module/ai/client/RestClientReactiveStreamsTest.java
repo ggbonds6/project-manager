@@ -101,7 +101,8 @@ class RestClientReactiveStreamsTest {
                 .baseUrl(props.getBaseUrl())
                 .requestFactory(new SimpleClientHttpRequestFactory())
                 .build();
-        client = new AiServiceClient(props, restClient, restClient);
+        client = new AiServiceClient(props, new AiInstanceRegistry(props),
+                new AiRestClients(props, RestClient.builder().requestFactory(new SimpleClientHttpRequestFactory())));
     }
 
     @AfterEach

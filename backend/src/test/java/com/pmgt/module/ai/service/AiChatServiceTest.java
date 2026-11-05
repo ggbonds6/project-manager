@@ -73,6 +73,12 @@ class AiChatServiceTest {
         operationLogService = mock(OperationLogService.class);
         scopeTokens = new ScopeTokenService(SECRET, ScopeTokenService.MAX_TTL_SECONDS);
         queryUsage = new AiQueryUsageTracker();
+        // V20 起 ask() 会按 conversation_id 从库里组装 history（historyOf → selectPage）。
+        // 纯单测不接数据库，必须给一个空页；否则 selectPage 返回 null，historyOf 直接 NPE，
+        // 用例失败信息会指向"分页为空"而不是它真正要验的东西（code-1.43 引入后这里是红的）。
+        org.mockito.Mockito.when(askLogMapper.selectPage(
+                        org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                .thenReturn(new com.baomidou.mybatisplus.extension.plugins.pagination.Page<>());
         chatService = new AiChatService(props, ai, new AiAnswerAdapter(), scopeResolver,
                 askLogMapper, mock(AttachmentMapper.class), operationLogService, scopeTokens, queryUsage);
     }
@@ -264,7 +270,8 @@ class AiChatServiceTest {
         verify(ai).chat(eq("这个项目有几个阶段附件？"), eq(List.of("docA")), eq(null), eq(null), captor.capture());
         Map<String, Object> bizQuery = captor.getValue();
         assertNotNull(bizQuery, "配置了回调地址就必须下发 biz_query");
-        assertEquals("http://host.docker.internal:8180/api/ai/query", bizQuery.get("url"));
+        // MS2 起默认值改走稳定域名（网关 :8180 只收 HTTPS；自签证书由 AI 侧 trust-all 兜住）
+        assertEquals("https://app.lhim.com:8180/api/ai/query", bizQuery.get("url"));
         assertEquals(List.of("projects", "contracts", "payments", "phases", "attachments", "stats"), bizQuery.get("entities"));
         // scope_token 必须是主系统签发、可被自己解析回来的短时效令牌，且范围收窄到提问的项目
         String token = (String) bizQuery.get("scope_token");

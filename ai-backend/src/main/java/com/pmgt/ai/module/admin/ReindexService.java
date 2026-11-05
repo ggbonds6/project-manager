@@ -78,6 +78,8 @@ public class ReindexService {
     private final DocIndexer docIndexer;
     private final OpenSearchIndex openSearchIndex;
     private final PipelineGate gate;
+    /** MS2：跨实例单写者锁（OS 后端才生效；local 后端为 null 或 enabled()=false）。 */
+    private final ReindexLock lock;
 
     private final Map<String, Job> jobs = new ConcurrentHashMap<>();
     private final ExecutorService runner = Executors.newSingleThreadExecutor(runnable -> {
@@ -88,13 +90,23 @@ public class ReindexService {
 
     @org.springframework.beans.factory.annotation.Autowired
     public ReindexService(AiSettings settings, DocStore docStore, DocRepository docRepository,
-                          DocIndexer docIndexer, OpenSearchIndex openSearchIndex, PipelineGate gate) {
+                          DocIndexer docIndexer, OpenSearchIndex openSearchIndex, PipelineGate gate,
+                          ReindexLock lock) {
         this.settings = settings;
         this.docStore = docStore;
         this.docRepository = docRepository;
         this.docIndexer = docIndexer;
         this.openSearchIndex = openSearchIndex;
         this.gate = gate;
+        this.lock = lock;
+    }
+
+    /**
+     * 测试/向后兼容用的装配：不接跨实例锁（{@code lock=null} ⇒ 单实例语义，与 MS2 前一致）。
+     */
+    public ReindexService(AiSettings settings, DocStore docStore, DocRepository docRepository,
+                          DocIndexer docIndexer, OpenSearchIndex openSearchIndex, PipelineGate gate) {
+        this(settings, docStore, docRepository, docIndexer, openSearchIndex, gate, null);
     }
 
     /**
@@ -106,12 +118,12 @@ public class ReindexService {
      */
     public ReindexService(AiSettings settings, DocStore docStore, DocIndexer docIndexer,
                           OpenSearchIndex openSearchIndex, PipelineGate gate) {
-        this(settings, docStore, null, docIndexer, openSearchIndex, gate);
+        this(settings, docStore, null, docIndexer, openSearchIndex, gate, null);
     }
 
     public ReindexService(AiSettings settings, DocStore docStore, DocIndexer docIndexer,
                           OpenSearchIndex openSearchIndex) {
-        this(settings, docStore, null, docIndexer, openSearchIndex, null);
+        this(settings, docStore, null, docIndexer, openSearchIndex, null, null);
     }
 
     /** 一次重建任务的状态（对外的 {@code GET} 形状）。 */
@@ -210,44 +222,68 @@ public class ReindexService {
                         + "，进度 " + job.toMap().get("percent") + "%），请等它结束或先取消");
             }
         }
-        boolean skipExisting = !force;
-        List<String> targets = new ArrayList<>();
-        if (docIds == null || docIds.isEmpty()) {
-            // M2（无状态化）：文档枚举 OS 驱动——清单不再依赖"本实例 work/docs 有哪些文件"
-            // （某实例重启/清空 work 后仍能重建全库索引）。docRepository 未装配（测试）时回退本地。
-            if (docRepository != null) {
-                targets.addAll(docRepository.listDocIds());
-            } else {
-                for (StoredDoc doc : docStore.allDocs()) {
-                    targets.add(doc.getDocId());
+        // MS2：跨实例单写者。进程内 jobs 只覆盖本实例——双副本时两台会各自判"没人跑"，
+        // 同一次 force reindex 并行跑两遍，索引被反复清空，检索在重建期间持续返回空。
+        // 锁用 OS 的 op_type=create 原子抢占（见 ReindexLock），失败即 409 语义。
+        if (lock != null && !lock.tryAcquire()) {
+            throw new IllegalStateException("已有重建任务在其它实例上运行（跨实例锁被占用）；"
+                    + "请等它结束，或等锁 TTL（" + settings.getReindex().getLockTtlSeconds() + "s）自动过期");
+        }
+        try {
+            boolean skipExisting = !force;
+            List<String> targets = new ArrayList<>();
+            if (docIds == null || docIds.isEmpty()) {
+                // M2（无状态化）：文档枚举 OS 驱动——清单不再依赖"本实例 work/docs 有哪些文件"
+                // （某实例重启/清空 work 后仍能重建全库索引）。docRepository 未装配（测试）时回退本地。
+                if (docRepository != null) {
+                    targets.addAll(docRepository.listDocIds());
+                } else {
+                    for (StoredDoc doc : docStore.allDocs()) {
+                        targets.add(doc.getDocId());
+                    }
+                    targets.sort(Comparator.naturalOrder());
                 }
-                targets.sort(Comparator.naturalOrder());
+            } else {
+                targets.addAll(new LinkedHashSet<>(docIds));
             }
-        } else {
-            targets.addAll(new LinkedHashSet<>(docIds));
-        }
 
-        // ⚠️ 先把"索引不可达"这类硬错误暴露在**启动时**（而不是跑了一半才发现）：
-        // 不可达就明确报错，绝不静默改用 local 重建。
-        if (docIndexer.usesOpenSearch()) {
-            openSearchIndex.health(settings.getOpenSearch().getTimeoutSeconds());
-        }
+            // ⚠️ 先把"索引不可达"这类硬错误暴露在**启动时**（而不是跑了一半才发现）：
+            // 不可达就明确报错，绝不静默改用 local 重建。
+            if (docIndexer.usesOpenSearch()) {
+                openSearchIndex.health(settings.getOpenSearch().getTimeoutSeconds());
+            }
 
-        Job job = new Job(skipExisting, targets);
-        job.concurrency = settings.getLimits().getEmbedConcurrency();
-        job.bulkSize = settings.getOpenSearch().getBulkSize();
-        // 版本快照（L3）：重建是按哪一版规则跑的，必须能事后核对
-        job.pipelineRev = PipelineRev.pipelineRev();
-        job.cleanRev = PipelineRev.current().cleanRev();
-        job.chunkRev = PipelineRev.current().chunkRev();
-        job.cleanEnabled = settings.getClean().isEnabled();
-        job.chunkImproved = settings.getChunk().isImproved();
-        jobs.put(job.jobId, job);
-        runner.submit(() -> run(job));
-        log.info("重建索引任务 {} 启动：{} 份文档（skip_existing={}, backend={}, force={}, pipeline_rev={}）",
-                job.jobId, targets.size(), skipExisting, settings.getRetrieval().getBackend(), force,
-                job.pipelineRev);
-        return job;
+            Job job = new Job(skipExisting, targets);
+            job.concurrency = settings.getLimits().getEmbedConcurrency();
+            job.bulkSize = settings.getOpenSearch().getBulkSize();
+            // 版本快照（L3）：重建是按哪一版规则跑的，必须能事后核对
+            job.pipelineRev = PipelineRev.pipelineRev();
+            job.cleanRev = PipelineRev.current().cleanRev();
+            job.chunkRev = PipelineRev.current().chunkRev();
+            job.cleanEnabled = settings.getClean().isEnabled();
+            job.chunkImproved = settings.getChunk().isImproved();
+            jobs.put(job.jobId, job);
+            runner.submit(() -> {
+                try {
+                    run(job);
+                } finally {
+                    // 完成/取消/失败都要放锁：否则下一次重建要等 TTL（默认 1 小时）才能起来
+                    if (lock != null) {
+                        lock.release();
+                    }
+                }
+            });
+            log.info("重建索引任务 {} 启动：{} 份文档（skip_existing={}, backend={}, force={}, pipeline_rev={}）",
+                    job.jobId, targets.size(), skipExisting, settings.getRetrieval().getBackend(), force,
+                    job.pipelineRev);
+            return job;
+        } catch (RuntimeException e) {
+            // 启动阶段就失败（如集群不可达）：立刻放锁，别让运维白等 TTL
+            if (lock != null) {
+                lock.release();
+            }
+            throw e;
+        }
     }
 
     /**

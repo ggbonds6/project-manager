@@ -27,6 +27,17 @@ public class ApiException extends RuntimeException {
         return new ApiException(404, detail);
     }
 
+    /**
+     * 冲突（409）：<b>"现在不行"而不是"服务坏了"</b>。
+     *
+     * <p>当前唯一用途是"已有重建任务在跑"（含 MS2 的跨实例锁）。改造前控制器把它映射成 400，
+     * 但 400 的语义是"你请求写错了"——而事实是"请求没问题，只是现在有别人在跑"，
+     * 调用方（主系统代理 / 运维脚本）要据此决定"等一会再来"而不是"改参数重试"。
+     */
+    public static ApiException conflict(String detail) {
+        return new ApiException(409, detail);
+    }
+
     public static ApiException tooLarge(String detail) {
         return new ApiException(413, detail);
     }

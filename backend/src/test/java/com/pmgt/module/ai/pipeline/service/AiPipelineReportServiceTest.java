@@ -80,7 +80,9 @@ class AiPipelineReportServiceTest {
                 new AiPipelineEventWriter(eventMapper),
                 props,
                 new AiAttachmentIndexWriter(attachmentMapper),
-                new ObjectMapper());
+                new ObjectMapper(),
+                // 缺陷 C（MS2）：上报会顺手续租；这里用 mock，续约返回值不影响本类的断言
+                mock(AiPipelineClaimService.class));
     }
 
     private static AttachmentAiTask runningTask() {

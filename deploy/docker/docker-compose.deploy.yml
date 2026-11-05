@@ -49,6 +49,14 @@ services:
       #   · ⚠️ 绝不能填 127.0.0.1 —— 在容器里那是后端自己
       AI_ENABLED: ${AI_ENABLED:-true}
       AI_SERVICE_BASE_URL: ${AI_SERVICE_BASE_URL:-http://host.docker.internal:8100}
+      # ★MS2 多实例（2026-11-05）：留空 = 只用上面那个单地址，单实例行为完全不变。
+      #   双副本时把所有实例列全（含自己那台），例：
+      #   AI_SERVICE_BASE_URLS=http://10.254.208.87:8100,http://10.254.208.86:8100
+      AI_SERVICE_BASE_URLS: ${AI_SERVICE_BASE_URLS:-}
+      AI_LB_STRATEGY: ${AI_LB_STRATEGY:-least-loaded}
+      AI_INSTANCE_DOWN_SECONDS: ${AI_INSTANCE_DOWN_SECONDS:-30}
+      # 固定重建实例：重建的 jobId/进度只在启动它的进程里，换台就查不到
+      PM_AI_REINDEX_INSTANCE: ${PM_AI_REINDEX_INSTANCE:-}
       AI_SERVICE_TOKEN: ${AI_SERVICE_TOKEN:-}
       # 上传后自动送 AI 解析：部署期默认 false（先确认自检可达再开），应用内默认是 true
       AI_AUTO_PARSE: ${AI_AUTO_PARSE:-false}
@@ -59,9 +67,12 @@ services:
       AI_CHAT_TIMEOUT: ${AI_CHAT_TIMEOUT:-180}
       AI_TIMEOUT: ${AI_TIMEOUT:-10}
       # ★P2 受控查询回调地址（§11.2 biz_query.url）：必须是从【AI 容器】可达的主系统地址。
-      #   同宿主机用 host.docker.internal + WEB_PORT（对外只有 nginx，走它的 /api/ 反代）；
-      #   AI 在另一台机器则填主系统宿主机内网 IP:WEB_PORT。留空 = 不下发 biz_query（停用受控查询）。
-      PM_AI_QUERY_CALLBACK_URL: ${PM_AI_QUERY_CALLBACK_URL:-http://host.docker.internal:8180/api/ai/query}
+      #   MS2 起默认走稳定域名 https://app.lhim.com:8180/api/ai/query：
+      #   · 网关 :8180 **只收 HTTPS**（明文 → 400 The plain HTTP request was sent to HTTPS port）
+      #   · 证书**自签** CN=lhim.com 且无 SAN ⇒ AI 侧必须放过证书校验（AI_CALLBACK_INSECURE_TLS）
+      #   · 原 host.docker.internal 只在"AI 与主系统同宿主机"时成立，双副本后 86 的 AI 连不到 87
+      #   留空 = 不下发 biz_query（停用受控查询）。
+      PM_AI_QUERY_CALLBACK_URL: ${PM_AI_QUERY_CALLBACK_URL:-https://app.lhim.com:8180/api/ai/query}
       # 作用域令牌有效期（秒）：必须 > 一轮问答最长耗时，否则问答后段的回调 401，模型会把
       # "授权过期"说成"无权查看/系统里没有"——答案直接错。同一套链（上面前端/nginx/AI 超时）
       # ⇒ 取 300s（= nginx 上限）。上限写死在代码里（配大了夹回 300，只能配小）。

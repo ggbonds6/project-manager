@@ -2,6 +2,9 @@ package com.pmgt.module.ai.config;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
+import java.util.LinkedHashSet;
+import java.util.List;
+
 /**
  * AI 能力服务（ai-backend）接入配置，前缀 {@code pm.ai}。
  *
@@ -22,6 +25,38 @@ public class AiProperties {
 
     /** AI 服务基址；内网地址（浏览器永远不直连它，见方案 §4.3）。 */
     private String baseUrl = "http://127.0.0.1:8100";
+
+    /**
+     * 多实例地址（MS2，逗号分隔）。
+     *
+     * <p><b>留空 = 回落 {@link #baseUrl}</b>，单实例零配置行为与改造前完全一致——
+     * 这是"新能力不许影响既有部署"的硬要求。
+     *
+     * <p>顺序即配置顺序：LB 在 in-flight 相同时按此顺序取第一个，保证可复现。
+     */
+    private String baseUrls = "";
+
+    /**
+     * 选实例策略（MS2）：{@code least-loaded}（默认）或 {@code round-robin}。
+     *
+     * <p>为什么默认 least-loaded 而不是让 nginx 做上游：AI 的瓶颈是<b>每实例的模型信号量 +
+     * 解析队列</b>（{@code PipelineGate}），不是 TCP 连接数，nginx 的 {@code least_conn}
+     * 看不到这个。in-flight 是这里唯一可得且足够相关的负载信号。
+     */
+    private String lbStrategy = "least-loaded";
+
+    /**
+     * 失败实例的摘除时长（秒，MS2）：一次调用失败即摘除，到点自动半开。
+     *
+     * <p>被动健康、不加探活定时器——探活线程在"实例假死"时同样会卡住，反而制造噪音。
+     */
+    private int instanceDownSeconds = 30;
+
+    /**
+     * 固定重建实例（MS2，可选）：填某个实例 URL 时，{@code /api/ai/admin/reindex}
+     * 固定转给它；留空则按 LB 选一台并<b>粘住到 job 结束</b>（锁在实例本地，中途换台查不到进度）。
+     */
+    private String reindexInstance = "";
 
     /**
      * 服务间令牌（与用户 JWT 分离）。
@@ -65,14 +100,21 @@ public class AiProperties {
      *       {@code query_business_data} 工具，行为与引入 P2 前完全一致（可安全分批发版）。</li>
      * </ul>
      *
-     * <p>默认值给 {@code host.docker.internal:8180}（与部署编排里 {@code WEB_PORT} 的默认一致），
-     * 这样本机/单机 compose 场景开箱可用；生产按实际入口覆盖。
-     * <b>端口是「宿主机发布口」而不是容器内部的 8080</b>：后者只在 compose 内网可见，
-     * AI 容器直接连 {@code backend:8080} 通常不通，所以必须走 nginx 的 {@code WEB_PORT}。
-     * 改 {@code WEB_PORT} 时这里要同步（含 {@code deploy/docker/.env.example} 与两个 compose 的兜底值），
-     * 否则切 OpenSearch 后受控查询会连不上（表现为问答里"系统里没有数据"而不是明确报错）。
+     * <p>默认值给 {@code https://app.lhim.com:8180/api/ai/query}（MS2 起，2026-11-05）。
+     * 三个必须记在案的事实：
+     * <ul>
+     *   <li>网关 {@code :8180} <b>只收 HTTPS</b>——明文会得到
+     *       {@code 400 The plain HTTP request was sent to HTTPS port}，所以默认值必须是 {@code https}；</li>
+     *   <li>证书<b>自签</b>（issuer = subject = {@code CN=lhim.com}，无 SAN），
+     *       所以 AI 侧必须放过证书校验（{@code AI_CALLBACK_INSECURE_TLS}，见 {@code BizQueryClient}）；
+     *       这不是配错，写进部署手册了；</li>
+     *   <li>原默认 {@code host.docker.internal:8180} 只在"AI 与主系统同宿主机"时成立，
+     *       双副本（86 也跑 AI）后 86 的 AI 连不到 87 的宿主机 —— 这正是 M1 要改的动机。</li>
+     * </ul>
+     * <b>端口是「宿主机发布口」而不是容器内部的 8080</b>；改 {@code WEB_PORT} 时这里要同步
+     * （含 {@code deploy/docker/.env.example} 与两个 compose 的兜底值）。
      */
-    private String queryCallbackUrl = "http://host.docker.internal:8180/api/ai/query";
+    private String queryCallbackUrl = "https://app.lhim.com:8180/api/ai/query";
 
     /**
      * 附件上传成功后是否<b>自动触发</b>解析入库（默认开，方案 §3.3）。
@@ -100,6 +142,65 @@ public class AiProperties {
 
     public void setBaseUrl(String baseUrl) {
         this.baseUrl = baseUrl;
+    }
+
+    /**
+     * 实际使用的实例地址列表（去空、去重、保持配置顺序）。
+     *
+     * <p>这是「多实例」的唯一入口：<b>空 {@code baseUrls} 时返回只含 {@code baseUrl} 的单元素列表</b>，
+     * 所以单实例部署的代码路径与改造前逐字一致（不是"另一条分支"）。所有需要实例列表的地方
+     * （{@code AiInstanceRegistry}、{@code AiRestClients}、扇出对账）都从这里取，避免各自解析字符串。
+     */
+    public List<String> effectiveBaseUrls() {
+        LinkedHashSet<String> urls = new LinkedHashSet<>();
+        if (baseUrls != null && !baseUrls.isBlank()) {
+            for (String part : baseUrls.split(",")) {
+                String url = part.trim();
+                if (!url.isEmpty()) {
+                    urls.add(stripTrailingSlash(url));
+                }
+            }
+        }
+        if (urls.isEmpty() && baseUrl != null && !baseUrl.isBlank()) {
+            urls.add(stripTrailingSlash(baseUrl.trim()));
+        }
+        return List.copyOf(urls);
+    }
+
+    private static String stripTrailingSlash(String url) {
+        return url.endsWith("/") ? url.substring(0, url.length() - 1) : url;
+    }
+
+    public String getBaseUrls() {
+        return baseUrls;
+    }
+
+    public void setBaseUrls(String baseUrls) {
+        this.baseUrls = baseUrls;
+    }
+
+    public String getLbStrategy() {
+        return lbStrategy;
+    }
+
+    public void setLbStrategy(String lbStrategy) {
+        this.lbStrategy = lbStrategy;
+    }
+
+    public int getInstanceDownSeconds() {
+        return instanceDownSeconds;
+    }
+
+    public void setInstanceDownSeconds(int instanceDownSeconds) {
+        this.instanceDownSeconds = instanceDownSeconds;
+    }
+
+    public String getReindexInstance() {
+        return reindexInstance;
+    }
+
+    public void setReindexInstance(String reindexInstance) {
+        this.reindexInstance = reindexInstance;
     }
 
     public String getToken() {

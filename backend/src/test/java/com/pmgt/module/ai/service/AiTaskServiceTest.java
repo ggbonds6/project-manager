@@ -237,7 +237,7 @@ class AiTaskServiceTest {
         legacy.setStatus(AttachmentAiTask.RUNNING);
         legacy.setAiTaskId("ai-task-1");
         when(taskMapper.selectList(any())).thenReturn(List.of(legacy));
-        when(ai.listTasks()).thenReturn(List.of());
+        when(ai.listTasksAcross()).thenReturn(fanout(List.of()));
 
         AiPageVO<AiTaskVO> page = taskService.list(null, null, 1, 20);
 
@@ -262,7 +262,7 @@ class AiTaskServiceTest {
         running.setElapsedMs(8400L);
         running.setAttempts(1);
         when(taskMapper.selectList(any())).thenReturn(List.of(running));
-        when(ai.listTasks()).thenReturn(List.of());
+        when(ai.listTasksAcross()).thenReturn(fanout(List.of()));
 
         AiTaskVO vo = taskService.list(null, null, 1, 20).getRecords().get(0);
 
@@ -357,7 +357,7 @@ class AiTaskServiceTest {
         remote.put("percent", 100.0);
         remote.put("doc_id", "docZ");
         remote.put("error", "");
-        when(ai.listTasks()).thenReturn(List.of(remote));
+        when(ai.listTasksAcross()).thenReturn(fanout(List.of(remote)));
 
         AiPageVO<AiTaskVO> page = taskService.list(null, null, 1, 20);
 
@@ -373,6 +373,43 @@ class AiTaskServiceTest {
     }
 
     @Test
+    void 有实例不可达时不得把查不到的任务判死() {
+        // 缺陷 A 的回归（MS2）：双副本下"另一台的正常任务"在本实例的列表里根本不存在。
+        // 改造前只问一台 ⇒ applyRemote(null) 直接置 FAILED；用户看到"解析失败"就去重传，
+        // 产生重复文档与重复向量——这是会污染数据的缺陷。
+        AttachmentAiTask pending = new AttachmentAiTask();
+        pending.setId(9L);
+        pending.setAttachmentId(21L);
+        pending.setAiTaskId("ai-task-on-other-instance");
+        pending.setStatus(AttachmentAiTask.RUNNING);
+        when(taskMapper.selectList(any())).thenReturn(List.of(pending));
+        // 一台应答（列表里没有它）＋ 一台不可达 ⇒ allResponded=false
+        when(ai.listTasksAcross()).thenReturn(fanout(List.of(), false));
+
+        AiPageVO<AiTaskVO> page = taskService.list(null, null, 1, 20);
+
+        // 关键断言：状态保持 RUNNING，且**没有**写库（一旦写 FAILED 就是误判）
+        assertEquals("RUNNING", page.getRecords().get(0).getStatus());
+        verify(taskMapper, never()).updateById(any(AttachmentAiTask.class));
+    }
+
+    @Test
+    void 全部实例都应答且都没有该任务时才判失败() {
+        AttachmentAiTask pending = new AttachmentAiTask();
+        pending.setId(10L);
+        pending.setAttachmentId(22L);
+        pending.setAiTaskId("ai-task-gone");
+        pending.setStatus(AttachmentAiTask.RUNNING);
+        when(taskMapper.selectList(any())).thenReturn(List.of(pending));
+        when(ai.listTasksAcross()).thenReturn(fanout(List.of(), true));
+
+        AiPageVO<AiTaskVO> page = taskService.list(null, null, 1, 20);
+
+        assertEquals("FAILED", page.getRecords().get(0).getStatus());
+        assertTrue(page.getRecords().get(0).getError().contains("全部实例"));
+    }
+
+    @Test
     void 任务列表在AI不可用时用本地缓存状态作答() {
         AttachmentAiTask pending = new AttachmentAiTask();
         pending.setId(5L);
@@ -380,7 +417,7 @@ class AiTaskServiceTest {
         pending.setAiTaskId("ai-task-1");
         pending.setStatus(AttachmentAiTask.RUNNING);
         when(taskMapper.selectList(any())).thenReturn(List.of(pending));
-        when(ai.listTasks()).thenThrow(new AiUnavailableException("连接失败"));
+        when(ai.listTasksAcross()).thenThrow(new AiUnavailableException("连接失败"));
 
         AiPageVO<AiTaskVO> page = taskService.list(null, null, 1, 20);
 
@@ -397,7 +434,7 @@ class AiTaskServiceTest {
         pending.setAiTaskId("gone");
         pending.setStatus(AttachmentAiTask.RUNNING);
         when(taskMapper.selectList(any())).thenReturn(List.of(pending));
-        when(ai.listTasks()).thenReturn(List.of());
+        when(ai.listTasksAcross()).thenReturn(fanout(List.of()));
 
         AiPageVO<AiTaskVO> page = taskService.list(null, null, 1, 20);
 
@@ -426,4 +463,28 @@ class AiTaskServiceTest {
         // 已完成的任务不给进度，避免前端显示"100% 还在跑"
         assertEquals(null, statuses.get(0).getProgress());
     }
+
+    /**
+     * MS2：任务对账改为「扇出所有实例再合并」。单实例测试等价于「一台应答、列表内容给定」。
+     * <p>{@code allResponded=true} 是关键——只有**全部**实例都应答，查不到才允许判死（缺陷 A）；
+     * 有实例不可达时必须保持原状。
+     */
+    private static AiServiceClient.TaskFanout fanout(List<Map<String, Object>> rows) {
+        return fanout(rows, true);
+    }
+
+    /** {@code allResponded=false} = 有实例没答复（缺陷 A 的关键分支：此轮不得判定）。 */
+    private static AiServiceClient.TaskFanout fanout(List<Map<String, Object>> rows, boolean allResponded) {
+        Map<String, Map<String, Object>> merged = new java.util.LinkedHashMap<>();
+        for (Map<String, Object> row : rows) {
+            Object id = row.get("task_id");
+            if (id != null) {
+                merged.put(String.valueOf(id), row);
+            }
+        }
+        return new AiServiceClient.TaskFanout(merged, allResponded,
+                allResponded ? List.of() : List.of("http://b:8100"),
+                List.of("http://ai.test:8100", "http://b:8100"));
+    }
+
 }

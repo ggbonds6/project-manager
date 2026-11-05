@@ -97,6 +97,17 @@ public class AiPipelineClaimService {
     /** 本节点标识（{@code 主机名/pid}），写进 claimed_by 与事件流，便于"谁领的"可查。 */
     private final String nodeId = localNodeId();
 
+    /**
+     * 本节点标识（供启动清理判断"这条是不是我在跑的"）。
+     *
+     * <p>⚠️ 它含 <b>PID</b>，所以主系统重启后<b>等于换了一个节点</b>：
+     * 重启前登记的行永远匹配不上新 id。这不是缺陷，而是刻意的——启动清理只看
+     * "本进程持有的 + 从未登记的"，剩下的交给租约过期回收与对账（见 {@code AiTaskService}）。
+     */
+    public String nodeId() {
+        return nodeId;
+    }
+
     public AiPipelineClaimService(AttachmentAiTaskMapper taskMapper,
                                   AiPipelineEventWriter events,
                                   AiPipelineProperties props,
@@ -291,6 +302,44 @@ public class AiPipelineClaimService {
         vo.setClaimedBy(claimedBy == null || claimedBy.isBlank() ? task.getClaimedBy() : claimedBy);
         vo.setHeartbeatSeconds(heartbeatSeconds(leaseSeconds));
         return vo;
+    }
+
+    /**
+     * 静默续约（缺陷 C，MS2）：给「事件即心跳」用。
+     *
+     * <p>为什么需要它：改造前 {@code claim_expires_at} 只在提交时写一次，之后没有任何人续约——
+     * 租约到期后 {@code reclaimStaleClaims} 会把<b>仍在解析</b>的行放回 {@code QUEUED}，
+     * 同一份文件被二次解析。而 AI 侧只上报 stage/artifact/event，从不调 {@code /heartbeat}。
+     *
+     * <p>为什么用"事件驱动"而不是定时器：{@code reclaimStaleClaims} 的注释已经写死
+     * 「不要给回收加定时任务」——定时续约同样会在解析卡住时制造假活性。
+     * 上报本身就是"我还活着"的最好证据，一次事件顺手续一次约，零新线程。
+     *
+     * <p>与 {@link #heartbeat} 的区别：<b>不抛 409、不返回 VO</b>。上报是 best-effort 旁路，
+     * 续约失败绝不能反过来让解析主流程报错（那是"旁路影响主路"的典型反模式）。
+     *
+     * <p>宽松处理"没有租约"的行：{@code claim_expires_at IS NULL} 时也允许补写
+     * （V15 之前的历史行、或推送模式登记失败的行）——那正是最需要租约的地方。
+     *
+     * @return 是否真的续上了（false 表示任务已不在 RUNNING 或写库失败，调用方可忽略）
+     */
+    public boolean renewQuietly(Long taskId) {
+        if (taskId == null) {
+            return false;
+        }
+        try {
+            LocalDateTime now = LocalDateTime.now();
+            int rows = taskMapper.update(null, new LambdaUpdateWrapper<AttachmentAiTask>()
+                    .eq(AttachmentAiTask::getId, taskId)
+                    .eq(AttachmentAiTask::getStatus, AttachmentAiTask.RUNNING)
+                    .set(AttachmentAiTask::getClaimExpiresAt, now.plusSeconds(props.effectiveLeaseSeconds()))
+                    .set(AttachmentAiTask::getUpdateTime, now));
+            return rows == 1;
+        } catch (RuntimeException e) {
+            // 续约是旁路：连续失败会让租约过期 → 被回收重跑（幂等），比中断解析安全
+            log.debug("[ai] 租约续期跳过（task={}）：{}", taskId, e.getMessage());
+            return false;
+        }
     }
 
     // ══════════════════════════════════════════════════════════════════

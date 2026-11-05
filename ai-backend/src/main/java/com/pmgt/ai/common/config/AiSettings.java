@@ -29,6 +29,7 @@ public class AiSettings {
     private OpenSearch openSearch = new OpenSearch();
     private Limits limits = new Limits();
     private BizQuery bizQuery = new BizQuery();
+    private Reindex reindex = new Reindex();
     private Gate gate = new Gate();
     private Pipeline pipeline = new Pipeline();
     private Clean clean = new Clean();
@@ -279,6 +280,51 @@ public class AiSettings {
          * （工具调用是问答链路里的一环，它慢，用户就一起等）。
          */
         private int timeoutSeconds = 20;
+
+        /**
+         * 回调主系统时是否放过证书校验（<b>默认 true</b>，MS2 / 2026-11-05）。
+         *
+         * <p>为什么必须是 true：主系统入口 {@code https://app.lhim.com:8180} 用的是
+         * <b>自签证书</b>（issuer = subject = {@code CN=lhim.com}，<b>没有 SAN</b>）。
+         * 两条独立的失败路径，缺一不可：
+         * <ol>
+         *   <li>自签 ⇒ 默认 truststore 直接 {@code PKIX path building failed}；</li>
+         *   <li>{@code CN=lhim.com ≠ app.lhim.com} 且无 SAN ⇒ 就算把证书导进信任库，
+         *       hostname 校验仍然失败。</li>
+         * </ol>
+         * 所以中期要么换一张带 {@code SAN=DNS:app.lhim.com} 的证书，要么把 {@code CN}
+         * 改成能匹配的名字；在那之前只能 trust-all，并靠<b>内网可达</b>兜住风险。
+         *
+         * <p>这与 OBS 客户端"忽略证书校验"是同一套风险口径；开关只作用于本客户端，
+         * 不影响 LLM / OCR 的出口。
+         */
+        private boolean insecureTls = true;
+    }
+
+    /**
+     * MS2：重建索引的<b>跨实例单写者锁</b>。
+     *
+     * <p>为什么需要：改造前 {@code ReindexService} 的并发保护是<b>进程内 {@code jobs} Map</b>，
+     * 双副本时两台各自判"没人跑"，于是同一次 force reindex 会被并行执行两遍——
+     * 索引被反复清空重建，检索在重建期间返回空结果。
+     *
+     * <p>为什么用 OpenSearch 而不是建表：建 {@code ai_reindex_job} 表要求 AI 侧连主库，
+     * 破坏"AI 不碰主库、只认主系统 HTTP 契约"的边界；OS 本来就是两端共享的存储，
+     * {@code op_type=create} 又是天然的原子抢占，零新增依赖。
+     */
+    @Getter
+    @Setter
+    public static class Reindex {
+        /** 锁索引名（默认 {@code pm-ai-locks}）；复用 {@code ai.open-search} 的连接配置。 */
+        private String lockIndex = "pm-ai-locks";
+
+        /**
+         * 锁过期秒数（默认 3600）。
+         *
+         * <p>进程被 {@code kill -9} 时锁不会被删，靠它自愈——<b>不需要人工删锁</b>。
+         * 取值要大于"一次全量重建的最长耗时"，否则重建还没结束锁就到期被别人抢走。
+         */
+        private int lockTtlSeconds = 3600;
     }
 
     /**

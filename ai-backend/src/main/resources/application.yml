@@ -118,6 +118,16 @@ ai:
   #    AI 侧不持有长期凭据（§11.1"反向回调"）。不传 biz_query 时不注册 query_business_data 工具。
   biz-query:
     timeout-seconds: ${BIZ_QUERY_TIMEOUT:20}
+    # 回调主系统时放过证书校验（MS2 默认 true）。
+    # 主系统入口 https://app.lhim.com:8180 用自签证书（CN=lhim.com，无 SAN）：默认 truststore
+    # 会 PKIX 失败；即便导入信任库，hostname 校验也过不了。换到带 SAN=DNS:app.lhim.com 的
+    # 证书后置 false。**这不是配错**，部署手册已写明。
+    insecure-tls: ${AI_CALLBACK_INSECURE_TLS:true}
+  # 重建索引的跨实例单写者锁（MS2）：op_type=create 原子抢占，进程被 kill -9 靠 TTL 自愈
+  reindex:
+    lock-index: ${AI_REINDEX_LOCK_INDEX:pm-ai-locks}
+    # 必须大于"一次全量重建的最长耗时"，否则重建没结束锁就到期被别人抢走
+    lock-ttl-seconds: ${AI_REINDEX_LOCK_TTL:3600}
   # ── L1 业务并发闸门（设计 §5；与上面 ai.limits 的 L2 是"两层、单向"：先 L1 后 L2，L1 permit 全程持有）──
   # 三条防死锁硬规则：H1 顺序统一 / H2 排队不嵌套 / H3 优先级只在 L1（L2 恒为公平信号量）。
   # 顺序写反时 ModelRegistry 会立刻抛错而不是静默死锁（ai.model.h1.violations，正常恒 0）。

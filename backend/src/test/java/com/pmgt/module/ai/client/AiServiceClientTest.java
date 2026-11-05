@@ -50,21 +50,20 @@ class AiServiceClientTest {
                 .requestFactory(new SimpleClientHttpRequestFactory());
         // bindTo 把拦截器挂到 builder 上；随后 build() 出来的 client 都带这个拦截器
         server = MockRestServiceServer.bindTo(builder).build();
-        RestClient.Builder chatBuilder = builder.baseUrl(BASE);
-        RestClient.Builder fastBuilder = builder.baseUrl(BASE);
-        // ⚠️ 令牌要加在**每个** client 的 builder 上：RestClient.Builder.clone() 不复制
-        // defaultHeader（它的 clone 只带 requestFactory/interceptors/messageConverters 等），
-        // 所以生产代码里那个 builder.clone() 链上的 defaultHeader 会丢——这里显式补上，
-        // 与 AiHttpClientConfig 里对两个 bean 各配一次头部的做法一致
-        if (token != null && !token.isBlank()) {
-            String value = "Bearer " + token;
-            chatBuilder = chatBuilder.defaultHeader("Authorization", value);
-            fastBuilder = fastBuilder.defaultHeader("Authorization", value);
-        }
         AiProperties props = new AiProperties();
         props.setBaseUrl(BASE);
         props.setToken(token);
-        client = new AiServiceClient(props, chatBuilder.build(), fastBuilder.build());
+        // MS2：客户端改为「实例注册表 + 按实例预建的 client」。这里必须用**测试专用构造**
+        // 直接注入 builder 建出的 client —— 生产构造会按超时重建 requestFactory，
+        // 会把 MockRestServiceServer 装进 requestFactory 的拦截器覆盖掉。
+        // 基址 + 令牌头：生产路径由 AiHttpClientConfig.build 统一设，这里直接 build 必须自己补
+        builder.baseUrl(BASE);
+        if (token != null && !token.isBlank()) {
+            builder.defaultHeader("Authorization", "Bearer " + token);
+        }
+        RestClient shared = builder.build();
+        client = new AiServiceClient(props, new AiInstanceRegistry(props),
+                new AiRestClients(Map.of(BASE, shared), Map.of(BASE, shared)));
     }
 
     @Test
@@ -238,8 +237,8 @@ class AiServiceClientTest {
         factory.setConnectTimeout(Duration.ofMillis(500));
         factory.setReadTimeout(Duration.ofMillis(500));
         AiServiceClient broken = new AiServiceClient(props,
-                RestClient.builder().baseUrl(props.getBaseUrl()).requestFactory(factory).build(),
-                RestClient.builder().baseUrl(props.getBaseUrl()).requestFactory(factory).build());
+                new AiInstanceRegistry(props),
+                new AiRestClients(props, RestClient.builder().requestFactory(factory)));
 
         AiUnavailableException e = assertThrows(AiUnavailableException.class, () -> broken.listDocuments());
 

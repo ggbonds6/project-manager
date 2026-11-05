@@ -297,35 +297,49 @@ public class AiTaskService {
     }
 
     /**
-     * 未结束任务的回源对账（一次拉取 AI 服务任务列表 + 一次批量回写）。
+     * 未结束任务的回源对账（**扇出所有实例** + 一次批量回写）。
      *
      * <p>失败只记日志不抛错：读接口要的是「尽量新的状态」，拿不到就用旧的。
+     *
+     * <p>两处 MS2 加固：
+     * <ul>
+     *   <li><b>扇出</b>：AI 服务的任务列表只保留本进程最近 100 条，双副本时另一台的任务
+     *       在主调实例的列表里根本不存在——只问一台会把正常任务判死（缺陷 A）；</li>
+     *   <li><b>顺带回收过期租约</b>：这个方法在"用户打开任务列表/详情"时被调用，是天然巡检点。
+     *       不给回收加定时任务（既有注释已明确：定时回收会把仍在解析的行提前放回 → 二次解析）。</li>
+     * </ul>
      */
     public void syncPendingTasks() {
         if (!props.isEnabled()) {
             return;
         }
+        // 缺陷 C：租约到期回收（幂等、内部有并发保护；失败只记日志）
+        try {
+            pipeline.reclaimStaleClaims();
+        } catch (RuntimeException e) {
+            log.warn("[ai] 过期租约回收跳过：{}", e.getMessage());
+        }
+
         List<AttachmentAiTask> pending = taskMapper.selectList(new LambdaQueryWrapper<AttachmentAiTask>()
                 .in(AttachmentAiTask::getStatus, AttachmentAiTask.QUEUED, AttachmentAiTask.RUNNING)
                 .isNotNull(AttachmentAiTask::getAiTaskId));
         if (pending.isEmpty()) {
             return;
         }
-        Map<String, Map<String, Object>> remote;
+        AiServiceClient.TaskFanout fanout;
         try {
-            remote = new LinkedHashMap<>();
-            for (Map<String, Object> item : ai.listTasks()) {
-                String id = AiJson.text(item, "task_id");
-                if (!id.isBlank()) {
-                    remote.put(id, item);
-                }
-            }
+            fanout = ai.listTasksAcross();
         } catch (RuntimeException e) {
             log.warn("[ai] 任务对账跳过（AI 服务不可用）：{}", e.getMessage());
             return;
         }
+        if (!fanout.allResponded()) {
+            // 有实例没答复 ≠ 任务不存在。这一轮只更新"确实查到了"的，查不到的保持原状。
+            log.debug("[ai] 任务对账部分完成：{} 台中有 {} 台未答复，缺任务的保持原状",
+                    fanout.instances().size(), fanout.unreachable().size());
+        }
         for (AttachmentAiTask task : pending) {
-            applyRemote(task, remote.get(task.getAiTaskId()));
+            applyRemote(task, fanout.tasks().get(task.getAiTaskId()), fanout.allResponded());
         }
     }
 
@@ -335,19 +349,30 @@ public class AiTaskService {
             return;
         }
         try {
-            applyRemote(task, ai.getTask(task.getAiTaskId()));
+            AiServiceClient.TaskLookup lookup = ai.getTaskAcross(task.getAiTaskId());
+            applyRemote(task, lookup.task(), lookup.allResponded());
         } catch (RuntimeException e) {
             log.warn("[ai] 任务 {} 对账跳过：{}", task.getId(), e.getMessage());
         }
     }
 
-    /** 把 AI 服务的一条任务状态写回本地（并同步附件索引状态）。 */
-    private void applyRemote(AttachmentAiTask task, Map<String, Object> remote) {
+    /**
+     * 把 AI 服务的一条任务状态写回本地（并同步附件索引状态）。
+     *
+     * @param confirmedAbsent 是否**已确认**所有实例都没有这条记录。只有在 true 时
+     *                        "查不到"才等于"任务不存在"；false 时必须保持原状——
+     *                        双副本下"有一台没答复"被当成"不存在"，就是把正常任务判死。
+     */
+    private void applyRemote(AttachmentAiTask task, Map<String, Object> remote, boolean confirmedAbsent) {
         if (remote == null || remote.isEmpty()) {
-            // AI 服务侧已经没有这条任务（它只保留最近 100 条）：不能永远挂在 RUNNING
+            if (!confirmedAbsent) {
+                // 有实例不可达/被摘除：本轮不判定，等下一轮对账
+                return;
+            }
+            // 所有实例都应答且都没有这条任务（AI 侧只保留最近 100 条）：不能永远挂在 RUNNING
             if (task.pending()) {
                 task.setStatus(AttachmentAiTask.FAILED);
-                task.setErrorMsg("AI 服务已无该任务记录（可能已重启或记录被清理），请重试解析");
+                task.setErrorMsg("AI 服务（全部实例）已无该任务记录（可能已重启或记录被清理），请重试解析");
                 taskMapper.updateById(task);
                 updateAttachmentIndex(task.getAttachmentId(), AiScopeResolver.STATUS_FAILED, null, null);
             }
@@ -487,23 +512,41 @@ public class AiTaskService {
     }
 
     /**
-     * 服务启动时把残留的「排队中/解析中」任务标失败。
+     * 服务启动时清理「残留」任务（缺陷 B 加固后的版本）。
      *
-     * <p>与 AI 服务自己的重启策略一致：解析线程已经随进程消失，任务不可能再有结果，
-     * 留着只会让前端一直转圈。由 {@code AiTaskRecoveryRunner} 调用，
-     * 不在这里用 {@code @PostConstruct}：构造期写库会在测试/上下文初始化阶段触发不必要的 SQL。
+     * <p><b>改造前的写法是错的</b>：它无条件把全部 {@code QUEUED/RUNNING} 标失败，
+     * 文案"主系统重启，解析任务状态无法确认"。但主系统重启 ≠ AI 重启——
+     * AI 在另一台机器上，任务还在跑。滚动发版时先重启的那台会把另一台正在跑的任务全部判死，
+     * 随后 AI 的 finish 上报又把它改回来，状态在 {@code FAILED ↔ DONE} 之间反复横跳。
+     *
+     * <p>现在的范围只有两类（别的节点持有的一律不动）：
+     * <ol>
+     *   <li>{@code claimed_by = 本节点}：同一进程内的残留（正常不会出现，属兜底）；</li>
+     *   <li>{@code claimed_by IS NULL}：V15 之前的历史行，或登记租约时失败的行——没有任何
+     *       "谁在跑"的信息，只能保守标失败并提示重试。</li>
+     * </ol>
+     *
+     * <p>⚠️ 本节点标识含 <b>PID</b>，重启后必然变 ⇒ 重启前登记的行匹配不上新 id。
+     * 这是刻意的：它们由<b>租约过期回收</b>（{@code reclaimStaleClaims}）与
+     * <b>扇出对账</b>兜底，而不是靠"重启就全杀"——那条路正是缺陷 B 的成因。
+     *
+     * <p>由 {@code AiTaskRecoveryRunner} 调用，不在这里用 {@code @PostConstruct}：
+     * 构造期写库会在测试/上下文初始化阶段触发不必要的 SQL。
      */
     public void markInterruptedAsFailed() {
+        String self = pipeline.nodeId();
         List<AttachmentAiTask> stale = taskMapper.selectList(new LambdaQueryWrapper<AttachmentAiTask>()
-                .in(AttachmentAiTask::getStatus, AttachmentAiTask.QUEUED, AttachmentAiTask.RUNNING));
+                .in(AttachmentAiTask::getStatus, AttachmentAiTask.QUEUED, AttachmentAiTask.RUNNING)
+                .and(w -> w.eq(AttachmentAiTask::getClaimedBy, self).or().isNull(AttachmentAiTask::getClaimedBy)));
         for (AttachmentAiTask t : stale) {
             t.setStatus(AttachmentAiTask.FAILED);
-            t.setErrorMsg("主系统重启，解析任务状态无法确认，请重试");
+            t.setErrorMsg("解析任务在服务重启时未完成（无节点持有），请重试");
             taskMapper.updateById(t);
             updateAttachmentIndex(t.getAttachmentId(), AiScopeResolver.STATUS_FAILED, null, null);
         }
         if (!stale.isEmpty()) {
-            log.info("[ai] 已将 {} 条残留解析任务标记为失败（服务重启）", stale.size());
+            log.info("[ai] 已将 {} 条无主的残留解析任务标记为失败（节点 {}；有别节点租约的任务保持不动）",
+                    stale.size(), self);
         }
     }
 }

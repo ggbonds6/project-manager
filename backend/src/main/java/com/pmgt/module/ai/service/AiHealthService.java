@@ -1,6 +1,7 @@
 package com.pmgt.module.ai.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.pmgt.module.ai.client.AiInstanceRegistry;
 import com.pmgt.module.ai.client.AiJson;
 import com.pmgt.module.ai.client.AiServiceClient;
 import com.pmgt.module.ai.client.AiUnavailableException;
@@ -41,11 +42,14 @@ public class AiHealthService {
     private final AiProperties props;
     private final AiServiceClient ai;
     private final AttachmentAiTaskMapper taskMapper;
+    private final AiInstanceRegistry registry;
 
-    public AiHealthService(AiProperties props, AiServiceClient ai, AttachmentAiTaskMapper taskMapper) {
+    public AiHealthService(AiProperties props, AiServiceClient ai, AttachmentAiTaskMapper taskMapper,
+                           AiInstanceRegistry registry) {
         this.props = props;
         this.ai = ai;
         this.taskMapper = taskMapper;
+        this.registry = registry;
     }
 
     /** 快速自检（默认）：只探 OCR，等价于「平台网关是否可达」。 */
@@ -67,6 +71,8 @@ public class AiHealthService {
         vo.setAiServiceBaseUrl(props.getBaseUrl());
         vo.setCheckedAt(TS.format(LocalDateTime.now()));
         vo.setPendingTaskCount(pendingTaskCount());
+        // 实例负载快照（MS2）：任何分支都带上，失败时更能说明"是不是某台挂了"
+        vo.setInstances(registry.snapshot());
 
         if (!props.isEnabled()) {
             vo.setAvailable(false);

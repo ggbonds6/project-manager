@@ -100,6 +100,9 @@ public class OpenSearchIndex {
 
     private final Machine machine;
 
+    private static final org.slf4j.Logger log =
+            org.slf4j.LoggerFactory.getLogger(OpenSearchIndex.class);
+
     /**
      * 进程内<b>唯一</b>的 HTTP 出口：连接池与 keep-alive 因此才真正生效。
      *
@@ -143,6 +146,71 @@ public class OpenSearchIndex {
     public boolean configured() {
         String url = settings.getOpenSearch().getUrl();
         return url != null && !url.isBlank();
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // MS2：跨实例锁用的三个最小原语（op_type=create 是 OS 上唯一的原子抢占）
+    // ══════════════════════════════════════════════════════════════════
+
+    /**
+     * 原子创建文档：{@code PUT /{index}/_doc/{id}?op_type=create}。
+     *
+     * <p>为什么用它做锁：{@code op_type=create} 在 OS 侧是<b>原子</b>的——文档已存在直接 409，
+     * 两个实例同时抢只有一台拿到 201。这比"先查再写"（有竞态）或"建一张 ai_reindex_job 表"
+     * （会逼 AI 侧连主库，破坏"AI 只认主系统 HTTP 契约"的边界）都干净。
+     *
+     * @return true = 抢到；false = 已被别人持有（409）
+     */
+    public boolean createOnce(String index, String id, String json) {
+        try {
+            HttpResponse<String> resp = execute("PUT", "/" + index + "/_doc/" + id + "?op_type=create",
+                    json, "application/json", settings.getOpenSearch().getTimeoutSeconds(), true);
+            int code = resp.statusCode();
+            if (code == 409) {
+                return false;
+            }
+            if (code >= 200 && code < 300) {
+                return true;
+            }
+            throw new VecClient.VecException(unavailable("创建锁文档失败（HTTP " + code + "）："
+                    + snippet(resp.body())));
+        } catch (VecClient.VecException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new VecClient.VecException(unavailable("创建锁文档失败：" + e.getMessage()), e);
+        }
+    }
+
+    /** 读取文档；不存在（404）返回 {@code null}，其它错误抛出。 */
+    public String getDocOrNull(String index, String id) {
+        try {
+            HttpResponse<String> resp = execute("GET", "/" + index + "/_doc/" + id, null,
+                    "application/json", settings.getOpenSearch().getTimeoutSeconds(), true);
+            int code = resp.statusCode();
+            if (code == 404) {
+                return null;
+            }
+            if (code >= 200 && code < 300) {
+                return resp.body();
+            }
+            throw new VecClient.VecException(unavailable("读取锁文档失败（HTTP " + code + "）："
+                    + snippet(resp.body())));
+        } catch (VecClient.VecException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new VecClient.VecException(unavailable("读取锁文档失败：" + e.getMessage()), e);
+        }
+    }
+
+    /** 删除文档（幂等：404 视为成功）。 */
+    public void deleteDocQuietly(String index, String id) {
+        try {
+            execute("DELETE", "/" + index + "/_doc/" + id, null, "application/json",
+                    settings.getOpenSearch().getTimeoutSeconds(), true);
+        } catch (Exception e) {
+            // 删锁失败不该让调用方失败：锁自带 TTL，过期自愈
+            log.warn("删除锁文档失败（{} / {}）：{}", index, id, e.getMessage());
+        }
     }
 
     public String indexName() {

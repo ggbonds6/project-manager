@@ -30,23 +30,27 @@ public class AiHttpClientConfig {
 
     @Bean(CHAT_REST_CLIENT)
     public RestClient aiChatRestClient(AiProperties props, RestClient.Builder builder) {
-        return build(props, builder, Duration.ofSeconds(Math.max(1, props.getChatTimeoutSeconds())));
+        return build(props, builder, Duration.ofSeconds(Math.max(1, props.getChatTimeoutSeconds())), props.getBaseUrl());
     }
 
     @Bean(FAST_REST_CLIENT)
     public RestClient aiFastRestClient(AiProperties props, RestClient.Builder builder) {
-        return build(props, builder, Duration.ofSeconds(Math.max(1, props.getTimeoutSeconds())));
+        return build(props, builder, Duration.ofSeconds(Math.max(1, props.getTimeoutSeconds())), props.getBaseUrl());
     }
 
     /**
      * 统一构造：基址 + 服务间令牌头 + 超时。
      *
-     * <p>令牌头只在配置了非空值时才加：AI 服务当前没有入站鉴权，发一个空 Bearer
-     * 只会让它（将来加上鉴权时）误判成「令牌错误」，不如明确不发。
+     * <p>{@code baseUrl} 显式传入而不是从 {@code props} 读：MS2 的
+     * {@link com.pmgt.module.ai.client.AiRestClients} 要为每个实例各建一套，两处共用本方法，
+     * 避免"令牌头只在其中一处加"这种最容易漏的偏差。
+     *
+     * <p>令牌头只在配置了非空值时才加：发一个空 Bearer 只会让对方（加上鉴权后）误判成
+     * 「令牌错误」，不如明确不发。
      */
-    private RestClient build(AiProperties props, RestClient.Builder builder, Duration timeout) {
+    public static RestClient build(AiProperties props, RestClient.Builder builder, Duration timeout, String baseUrl) {
         RestClient.Builder b = builder.clone()
-                .baseUrl(props.getBaseUrl())
+                .baseUrl(baseUrl)
                 .requestFactory(requestFactory(timeout));
         if (props.getToken() != null && !props.getToken().isBlank()) {
             b = b.defaultHeader("Authorization", "Bearer " + props.getToken());
@@ -54,7 +58,7 @@ public class AiHttpClientConfig {
         return b.build();
     }
 
-    private ClientHttpRequestFactory requestFactory(Duration timeout) {
+    private static ClientHttpRequestFactory requestFactory(Duration timeout) {
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
         factory.setConnectTimeout(timeout);
         factory.setReadTimeout(timeout);

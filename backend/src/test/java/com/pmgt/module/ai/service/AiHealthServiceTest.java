@@ -1,5 +1,6 @@
 package com.pmgt.module.ai.service;
 
+import com.pmgt.module.ai.client.AiInstanceRegistry;
 import com.pmgt.module.ai.client.AiServiceClient;
 import com.pmgt.module.ai.client.AiUnavailableException;
 import com.pmgt.module.ai.config.AiProperties;
@@ -40,7 +41,8 @@ class AiHealthServiceTest {
     }
 
     private AiHealthService service(AiProperties props) {
-        return new AiHealthService(props, ai, taskMapper);
+        // MS2：health 会带出实例负载快照（instances[]），需要注册表；单实例下只一行
+        return new AiHealthService(props, ai, taskMapper, new AiInstanceRegistry(props));
     }
 
     @Test

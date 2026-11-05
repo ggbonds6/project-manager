@@ -68,8 +68,9 @@ public class ReindexController {
         try {
             return ApiResponse.ok(reindexService.start(targets, force).toMap());
         } catch (IllegalStateException e) {
-            // 已有任务在跑：409 而不是 500（"现在不行"与"服务坏了"是两件事）
-            throw ApiException.badRequest(e.getMessage());
+            // 已有任务在跑（含 MS2 跨实例锁）：409 而不是 400/500。
+            // 400 会被理解成"请求写错了"，而事实是"现在有别人在跑，等一会再来"。
+            throw ApiException.conflict(e.getMessage());
         }
     }
 
