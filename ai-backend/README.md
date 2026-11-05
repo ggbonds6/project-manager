@@ -318,6 +318,12 @@ curl -s 'http://127.0.0.1:8100/admin/reindex/plan'
 本端点是**只读**的：不发请求、不写文件、不改索引；`index_checked=false` 表示没有连集群核对索引里的 `chunk_key`
 （`opensearch` 后端上"缓存一致"不等于"索引齐"，那一步要另跑一次重建或人工核对）。
 
+**关于 OS 产物索引 `pm-ai-docs` 的补写**：`?force=false` 的 `skipExisting` **只表示"切片已齐、不必重算"**，
+**不表示"OS 产物已存在"**。重建时每份文档都会先补写 `pm-ai-docs`（`_id=docId`），再判断是否跳过切片重算——
+否则首次上线时 2 份文档全被 skip、`pm-ai-docs` 索引根本不会被创建，OS 驱动检索会查空
+（曾在 MS1 上线时踩到，修复见 ITERATION.md **code-1.44**，回归测试
+`reindexBackfillsOsArtifactEvenWhenDocumentSkipped`）。
+
 ## 检索级评测（recall@k / MRR / 命中率；**不进 `mvn test`**）
 
 `scripts/eval-ai.mjs` 评的是**端到端问答**（数字一致率、拒答、工具选择）。检索这一层单独有一把尺子：

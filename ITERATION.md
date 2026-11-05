@@ -433,6 +433,79 @@
   ② 存量文档的 OS 产物需**跑一次 `POST /admin/reindex`** 回填 `pm-ai-docs`（此后跨实例回源才有数据）；
   ③ 回退口径：`AI_RETRIEVAL_SOURCE=local` 即恢复改造前行为（索引与本地副本都在，无需重建）。
 
+### code-1.44 — MS1 上线部署 + 实测验收（含两处修复）（2026-11-05）
+
+把 code-1.43 的 MS1 真正部署到两台服务器并逐项实测，**发现并修掉一个真实功能缺陷 + 一个部署工具缺陷**。
+
+- **部署结果**：87 = `pm-backend:v3.7.19`（healthy）+ `pm-frontend:v3.7.19`（8180）+ `pm-ai-backend:v1.2.14`（8100）；
+  86 = `v3.7.19`（healthy，`AI_SERVICE_BASE_URL=http://10.254.208.87:8100`）。
+  ⚠️ 86 的 `deploy` 体检会报 `[FAIL] AI 能力服务不可用`——**是诊断噪音**：86 按设计只跑主系统，
+  AI 能力服务只在 87（`/home/lhim/pm/{main,ai}` 两套运行目录，各自 `.env`）。
+- **env 合并自动化生效**：`pm.sh upgrade ai` 自动补齐 `AI_RETRIEVAL_SOURCE=os` /
+  `RETRIEVAL_OS_CANDIDATE_LIMIT=20000` / `OPENSEARCH_DOCS_INDEX=pm-ai-docs`，
+  同时按"用户改过则保留"跳过 `AI_IMAGE_TAG`/`VEC_BACKEND`/`AI_PIPELINE_BASE_URL`/`AI_CLEAN_ENABLED`，
+  并留了 `.env.bak.20261105-085459`。
+- **V20 迁移**：86/87 均 `开始执行: V20__ai_ask_log_conversation.sql → 完成并登记 → 迁移检查完毕，共 20 个脚本`。
+- **实测验收（4 项全过）**：
+  ① **OS 驱动检索**：`POST /admin/search` 返回 `"note":"候选与召回均由 OpenSearch 驱动（无状态检索：不依赖实例本地文档）"`、
+  `retrieval=hybrid`、命中合同 P9「第二期 40%」；
+  ② **reindex 回填**：`?force=true` → job `5d7e2ce4b513`：2 份文档、**48 切片全写**、`pm-ai-docs` count=2；
+  ③ **会话链路**：`GET /api/ai/conversations` 返回 3 个会话（轮数/最近活跃/项目 id），
+  `messages` 返回完整答案，`DELETE` 返回 `{"clearedTurns":1}`（置 NULL 撤归属、审计留痕）；
+  ④ **端到端跨实例**：在 **86** 上提问（86 没有本地文档，AI 在 87）→ 答案「第二期 40%、￥14,902,520.00」
+  带 `[1][施工合同(水印).pdf P9]` 引用 —— 证明"任意副本都能答"这一改造目标成立。
+- **修复 1（真实功能缺陷，MS1 批 1B）**：`ReindexService.processDoc` 里 `docRepository.persistToOs(doc)`
+  原本在 `skipExisting && fullyIndexed` 判断**之后**，于是 `?force=false` 时 2 份文档全被 skip、
+  **`pm-ai-docs` 索引根本没被创建**（日志：`OS 文档枚举失败… HTTP 404（POST /pm-ai-docs/_search）`），
+  OS 驱动检索直接查空。**语义纠正：`skipExisting` 只表示"切片已齐、不必重算"，不表示"OS 产物已存在"**。
+  已把补写前移 + 加回归测试 `reindexBackfillsOsArtifactEvenWhenDocumentSkipped`（ai-backend **305 例全绿**）。
+- **修复 2（部署工具）**：`scripts/lib/Pm.Tools.ps1` 的 `Invoke-PmSsh`/`Invoke-PmScp` 直通分支
+  `& ssh @all` / `& scp @all` 的输出会混进函数返回值（`$r` 变成数组），`StrictMode 3.0` 下
+  `$r.ExitCode` 抛"在此对象上找不到属性 ExitCode"——导致 `deploy` 在 **main 成功后中断、AI 没升级**。
+  两处补 `| Out-Host`。**（该修复尚未经真实部署复验）**
+- **待办**：修复 1 需随 **v1.2.15** 出包验证 `?force=false` 也能建/补 `pm-ai-docs`（当前线上仍是 v1.2.14，
+  存量已由 `?force=true` 补齐，不影响现网检索）。
+
+
+### docs-1.10 — AI 无状态化 MS2/MS3 实施方案定稿（2026-11-05，**只写方案、不改源码**）
+
+把「MS2 = 批 3」从一句话清单变成可直接照做的定稿（写入
+[`docs/AI服务无状态化与真负载均衡改造方案.md`](docs/AI服务无状态化与真负载均衡改造方案.md) **§八 11 个小节 + 附录实测记录**，
+§九 为 MS3 预告）。**调研中推翻了原计划的三个技术判断**，这是本轮最有价值的部分：
+
+- **① 租约不需要新建列**：原计划写"任务指派/租约需 V21 新建 `assigned_instance`/`lease_expire_time`/`heartbeat`"，
+  实查 `V15__ai_pipeline_flow.sql` —— `claimed_by VARCHAR(64 CHAR)` / `claim_expires_at TIMESTAMP`
+  与索引 `idx_att_ai_task_claim (status, priority, claim_expires_at)` **早就有了**。
+  缺的不是列，而是"**续约 / 启动清理 / 对账**"三件事，于是 **MS2 不新增任何迁移**。
+- **② M1 不只是改回调 URL**：实测 `app.lhim.com` → `10.254.208.80 / .60`（两台池），
+  `:8180` **只收 HTTPS**（明文直接 `400 The plain HTTP request was sent to HTTPS port`），
+  证书**自签**（`subject/issuer = CN=lhim.com`，`2026-05-12 ~ 2046-05-07`，**无 SAN**），
+  `curl -sk https://app.lhim.com:8180/api/health` = **200 + `db:up`**，假 token 打 `/api/ai/query/projects`
+  返回**主系统原文 401**（路由通、只差真 token）。而 `BizQueryClient` 建 `HttpClient` 时
+  **没有任何 `sslContext`/hostnameVerifier** ⇒ 换成 https 域名必然 `SSLHandshakeException`。
+  故方案必须包含 AI 侧 trust-all `SSLContext` + `AI_CALLBACK_INSECURE_TLS` 开关，并要求错误文案带
+  `SSLHandshakeException`/`certificate` 关键字（否则"证书问题"会被说成"没数据"）。
+- **③ 多副本真正的阻塞点不是"缺指派"，而是对账只问一台**：`AiTaskService.syncPendingTasks()` 只调一次
+  `ai.listTasks()`，`applyRemote(task, null)` 直接置 `FAILED` 并改 `attachment.ai_index_status`
+  ⇒ 双副本下会把**另一台正在正常跑的任务判死并落库污染**。这与"要不要上双副本"无关，**现在单副本也在写坏数据**，
+  故被提为 **8.1 缺陷 A** 排在所有新能力之前（与缺陷 B 启动全量判死、缺陷 C 租约从不续约并列）。
+
+- **§八 结构**：8.0 前提核对（计划假设 vs 实际现状 4 行对照）→ **8.1 三个必修缺陷**（按"错误代价 × 触发频率"排序，
+  缺陷 C 修复用"**事件即心跳**"零新线程：在 `stages`/`artifacts`/`events` 三个入口 renew，回收挂到
+  `syncPendingTasks()` 入口，租约建议 600s；**明确禁止给回收加定时器**）→ **8.2 M1**（4 处改动 + 2 条 trust-all 理由 +
+  中期换 SAN 证书的退出路径）→ **8.3 M4 reindex 单写者三层**（AI 侧 OpenSearch `op_type=create` 抢占、**409 = 已有**、
+  `finally` 删锁 + `expires_at` 自愈 + **明确不建 `ai_reindex_job` 表**（会要求 AI 连主库、破坏"AI 只认主系统 HTTP 契约"边界）
+  → main 代理端点 `/api/ai/admin/reindex` + `@RequireRole(ADMIN)` + 固定实例 → AI `/admin/**` 入站 `Bearer ${AI_TOKEN}`）→
+  **8.4 least-loaded**（`AiInstanceRegistry` 的 per-instance `inFlight` 原子计数、被动 30s 半开摘除、**不新增探活定时器**；
+  如实登记局限"in-flight 只是本 main 实例视角，属局部最少"，并说明为什么不上共享计数器；`submitParse` **不可跨实例重试**
+  因为 multipart `InputStream` 已消费）→ **8.5「88% 进度缺口」口径待确认**（全仓仅 3 处提及、代码无该常量，
+  `UploadTask.STAGE_RANGE` 是 5/20/95/96/99/100；给两种可能与各自落点，明确"确认前其余四项可先做"）→
+  **8.6 新增配置 9 键**（全部可选、缺省 = 现状，按配置分层标 L1/L2/部署事实）→ **8.7 不需要新迁移**（审计先落已有 `operate_log`）→
+  **8.8 验收口径 15 条**（逐条可测）→ **8.9 工作量与顺序 5~6.5 人天 / 出包 v3.7.20 + v1.2.15** → **8.10 风险与回退 5 条**。
+- **同步改动**：`ITERATION.md` 功能完成度行与「后续待办」第 15 条按新口径重写（前置段已成事实、批 3 内容改为引用 §八、
+  88% 标注待确认）；顺带修正功能完成度里过期的"迁移 V1~V15"→ **V1~V20**。
+- **不改源码**：本轮 `backend/**`、`ai-backend/**`、`frontend/**`、`scripts/**`、`deploy/**` 一行未动。
+
 ## 迭代总表
 
 | 迭代 | 日期 | 主题 | 交付摘要 | 对应提交（Git） |
@@ -533,6 +606,8 @@
 | code-1.41/42 | 2026-11-04 | **附件归属治理（V18/V19）+ 检索恢复** | project_id 冗余列 + 归属判定单一事实化；40 题回归恢复（recall 1.0/命中 0.946） |    |
 | code-1.39 | 2026-11-04 | **L4 受限 NL2SQL + 问答历史升级** | 主系统新增 SQL 安全壳（只读/单语句/表白名单/范围内 project_id 字面量/ROWNUM≤200/5s/审计）+ AI 工具 `query_by_sql`（违规只许修正一次）；前端历史「载入到对话继续追问」+ 答案「复制」。部署 v3.7.13/v1.2.13 | `f3769cc` |
 | code-1.43 | 2026-11-04 | **AI 无状态化 MS1（批 1 + 批 2）** | 解析产物 OS 持久化（`pm-ai-docs`，读写 + 删除级联 + reindex 回填）+ 检索/清单 OS 驱动（`chunksOfScope` 含候选上界、`AI_RETRIEVAL_SOURCE` 开关、只 embed 查询）+ 会话系统（V20 + 会话 CRUD + history 由库组装 + 前端会话抽屉）；ai-backend 303 例全绿、前端 tsc 0 错。待构建 **v3.7.19/v1.2.14** 部署测试 |  |
+| code-1.44 | 2026-11-05 | **MS1 上线部署 + 实测验收（含两处修复）** | 87 部署 main v3.7.19 + ai v1.2.14、86 部署 v3.7.19；V20 迁移两台均登记（共 20 脚本）；env-merge 自动补 `AI_RETRIEVAL_SOURCE=os` 等 3 键。实测 4 项全过：OS 驱动检索（`note` 明示）、force reindex 48 切片 + `pm-ai-docs` count=2、会话 CRUD、**86→87 端到端问答**（引用 P9）。发现并修复：① `ReindexService` 的 `persistToOs` 被 `skipExisting` 绕过（`pm-ai-docs` 建不出来）→ 前移 + 回归测试，ai-backend **305 例全绿**；② `Pm.Tools.ps1` 直通分支缺 `Out-Host` 致 `ExitCode` 异常、deploy 在 main 后中断 |  |
+| docs-1.10 | 2026-11-05 | **AI 无状态化 MS2/MS3 实施方案定稿（只写方案，不改源码）** | 改造方案新增 **§八（11 小节）+ §九 + 附录实测记录**：8.1 **三个必修缺陷**（对账只问一台会把另一台正常任务判死 / 启动全量判死 / 租约只登记不续约，修复用"事件即心跳"零新线程）、8.2 M1 回调改 `https://app.lhim.com:8180`（含 AI 侧 trust-all 自签证书）、8.3 M4 reindex 单写者三层（OS `op_type=create` 抢占，409=已有；不建 `ai_reindex_job` 表）、8.4 main 端 least-loaded（`AiInstanceRegistry`，被动摘除）、8.5「88% 进度缺口」**口径待确认**、8.6 新增配置 9 键、8.8 **验收 15 条**、8.9 **5~6.5 人天 / 出包 v3.7.20 + v1.2.15**。**推翻原计划三处**：租约无需 V21（V15 已有列）、M1 必须 https + trust-all（实测 `:8180` 只收 HTTPS、自签无 SAN）、真正阻塞点是对账只问一台。**MS2 不新增任何迁移** |  |
 
 > 各迭代的完整交付说明见下方「各迭代明细」。
 
@@ -2562,14 +2637,14 @@
 | 列表/附件筛选多选 | ✅ | v1.5：列表（类型/状态/年度）与附件中心（类别/归属）多选 |
 | 金额口径实时同步 | ✅ | 后端查询时实时汇总（合同 + 付款），列表/详情/资金页/统计口径一致 |
 | 部署方案 | ✅ | v3.0~v3.1：Docker（backend + frontend nginx，数据库为**外部崖山主备**）；服务器**不存源码**，只放 compose + `.env`；发版 `.\scripts\make-release.ps1` / 升级 `pm-upgrade.sh`（自动切 `IMAGE_TAG`） |
-| 数据库国产化（崖山 Oracle 模式） | ✅ | v3.0 起替代 MySQL + Flyway；自研 `YashanMigrationRunner`；`db/migration-yashan/` **V1~V15**；主键 identity；驱动级 primary + TAF 高可用 |
+| 数据库国产化（崖山 Oracle 模式） | ✅ | v3.0 起替代 MySQL + Flyway；自研 `YashanMigrationRunner`；`db/migration-yashan/` **V1~V20**（V13~V15 = AI 集成与流水线租约，V16 = 用户项目范围，V17~V20 = 问答审计与附件归属修正）；主键 identity；驱动级 primary + TAF 高可用 |
 | 演示数据脚本 | ✅ | `seed-demo.mjs`（父子项目 + 每核算单元 2~5 份合同 + 付款里程碑 + 项目分工）、`seed-attachments.mjs`（阶段/合同/付款三类附件，含缺件场景）、`demo-reset.sql`（物理清空，v3.5.1） |
 | 开发机数据库工具 | ✅ | v3.5.1：`scripts/db-sql.ps1` + `scripts/jdbc/RunSql.java`（无 yasql 客户端时手工查/改库，口令不打印不落盘）；脚本清单见 `scripts/README.md` |
 | 文档维护约定 | ✅ | v1.1 起：每次迭代同步更新本文档（总表 **+ 各迭代明细**）、设计稿（§0/受影响章节/§13）、README；v3.5.1 起补：**每次迭代必须用演示数据体现新功能**、涉及脚本须同步 `scripts/README.md` |
 | 附件智能处理（OCR / 大模型抽取 / 向量检索） | 🚧 进行中 | **AI 能力服务已全量 Java 化**：`ai-backend`（Spring Boot 3.3.5 / Java 17，独立构建与部署，默认 8100），接口 `/analyze`、`/ocr/pdf-info`、`/ocr/file`、`/documents`、`/upload-tasks`、`/chat`。平台 OCR + 千问对话 + Qwen3-VL Embedding/Reranker **全部在真实内网网关上验证通过**（扫描件 OCR 1.3~1.7s、抽取 ≈8s、问答 ≈10s、向量化 4096 维且余弦 0.3245 与 Python 基线**逐位一致**、PDF 文本层与 PyMuPDF **逐字节一致**）；`/chat` 自 **ai-1.1.0** 起返回**结构化引用** `citations`（可跳到附件第 N 页），并支持**受控查询**（工具 `query_business_data`：项目/合同/付款/统计口径，条件注册、超时 20s）；**JUnit 用例 129 例全绿**（v3.7.0）；Docker 镜像已构建并起容器实测通过。原 Python 版已删除（知识资产迁入 `ai-backend/docs/`）。**下一步**：OpenSearch 集群部署后实测 kNN 在线路由（适配层已实现、**路由已接但未实测**）+ **给 AI 服务加服务间鉴权**（当前无入站鉴权，仅靠网络隔离） |
 | **AI 与知识库（并入主系统，v3.6.0 起）** | 🚧 P0/P2 已完成 | 前端：`/ai` 菜单（文档库／任务队列／服务自检）+ **全局悬浮问答**（引用可点击跳原文第 N 页）+ 附件索引状态标签与重新解析 + **上传后自动触发解析**（`AI_AUTO_PARSE`，默认开；AI 失败不影响上传，只显示"解析失败+原因"）+ **v3.7.0「系统数据」区块**（值 + 口径 + 数据时间，与文档引用视觉区分）；后端：代理层 `module/ai/**`（权限与作用域在主系统收口、`ai_ask_log` 审计留痕）+ **迁移 V13/V14** + **v3.7.0 受控查询 4 个 RPC**（`/api/ai/query/{entity}`，scope_token 上限 300s、越权在 mapper 之前拒绝）。验证：前端 `npm run build` 0 错、后端 `mvn -o test` **147 例全绿**、ai-backend **129 例全绿**、评测集 `eval/smoke-30.json` 35 题 + `--list-truth` 20/20。**待办**：P1 检索调试与问答留痕页（`GET /api/ai/ask-logs` 已建表未开接口）、**V13/V14 待下次启动/部署应用**、AI 服务入站鉴权、9 道文档题页码待人工标注 |
 | 设计稿 Q1–Q15 评审回写 | ⏳ 待办 | 待业务反馈 |
-| **AI 无状态化与多副本（MS1~MS3）** | 🚧 MS1 代码完成 | code-1.43：批 1（解析产物 OS 持久化 `pm-ai-docs` + 检索/清单 OS 驱动 + 候选上界 + `AI_RETRIEVAL_SOURCE` 回退开关）与批 2（V20 会话 + 会话 CRUD + history 由共享库组装 + 前端会话抽屉）已实现并通过两侧编译/全量测试；**待构建 v3.7.19/v1.2.14 部署测试**（存量文档需跑一次 reindex 回填 OS 产物）。MS2（回调改网关域名 / reindex 单写者 / 任务指派租约 / main 端 least-loaded LB）、MS3（双副本上线 + 40 题回归 + 跨实例验证）见改造方案 §7 |
+| **AI 无状态化与多副本（MS1~MS3）** | ✅ MS1 已上线 / 🚧 MS2 待启动 | **MS1 已部署验收（code-1.44）**：86/87 main v3.7.19 + 87 ai v1.2.14，V20 迁移两台登记（共 20 脚本），`.env` 自动补 `AI_RETRIEVAL_SOURCE=os` 等 3 键；实测 4/4 通过——OS 驱动检索（`/admin/search` 明示"候选与召回均由 OpenSearch 驱动"）、force reindex 48 切片 + `pm-ai-docs` count=2、会话 CRUD、**86→87 端到端问答**（86 无本地文档仍引用 P9 正确作答）。上线中发现并修复 `ReindexService` 的 `persistToOs` 被 `skipExisting` 绕过（`pm-ai-docs` 建不出来）→ 前移 + 回归测试（ai-backend **305 例全绿**），待随 v1.2.15 出包。**MS2 方案已定稿**（改造方案 **§八**，5~6.5 人天，出包 v3.7.20 / v1.2.15）：① 先修三个缺陷（对账只问一台判死 / 启动全量判死 / 租约不续约）② M1 回调改 `https://app.lhim.com:8180`（含 AI 侧 trust-all 自签）③ main 端 least-loaded（`AiInstanceRegistry`）④ M4 reindex 单写者 + `/admin` 鉴权 ⑤ 15 条验收；**MS3**（双副本上线，1~1.5 人天）见 **§九**。⚠️ `88% 进度缺口` 口径待确认（代码无该常量） |
 
 ## 运行方式速查
 
@@ -2644,12 +2719,33 @@ node scripts/seed-attachments.mjs               # 阶段/合同/付款三类附�
 14. ~~**P2 会话管理（若做）**~~ —— **已随 code-1.43（MS1 批 2）落地**：会话没有独立建表，
     `ai_ask_log.conversation_id`（V20）就是会话归属（「删除会话」= 置 NULL 撤归属、审计留痕保留），
     history 由主系统从共享库组装后随 `/chat` 传入，AI 服务仍然无状态（与 §7.2 的边界一致）。
-15. **AI 无状态化 MS2/MS3**（依据 [`docs/AI服务无状态化与真负载均衡改造方案.md`](docs/AI服务无状态化与真负载均衡改造方案.md) §7，MS1=code-1.43 已完成）：
-    **MS2 = 批 3**：M1 biz_query 回调改网关稳定域名 `app.lhim.com:8180`（摆脱 host.docker.internal 单机绑定）+
-    M4 reindex 单写者（main 指派单实例串行）+ 任务指派/租约 + main 端 least-loaded 负载均衡 + 88% 进度缺口。
-    **MS3 = 双副本上线**：第二 AI 实例 + main 端实例列表 + 40 题回归 + 跨实例验证（86 解析、87 副本能答）。
-    部署测试前置：构建 v3.7.19/v1.2.14 → 服务器 `.env` 设 `AI_RETRIEVAL_SOURCE=os` →
-    跑一次 `POST /admin/reindex` 回填存量文档的 `pm-ai-docs` → 灌 `demo-ai-conversations.sql`。
+15. **AI 无状态化 MS2/MS3**（依据 [`docs/AI服务无状态化与真负载均衡改造方案.md`](docs/AI服务无状态化与真负载均衡改造方案.md)
+    **§八 = MS2 定稿**、§九 = MS3 预告；MS1 = code-1.43 已完成并部署验收）：
+    **前置（已完成，2026-11-05）**：v3.7.19 / v1.2.14 已上线 86 + 87；`AI_RETRIEVAL_SOURCE=os` 已开；
+    V20 已登记（共 20 个迁移脚本）；`pm-ai-docs` count=2；`demo-ai-conversations.sql` 已灌。**MS2 无需再补这一步。**
+    **MS2 = 批 3（5~6.5 人天，出包 v3.7.20 / v1.2.15）**，顺序固定：
+    ① **先修三个缺陷**（与是否上双副本无关，现在就在写坏数据）：**A** 任务对账只问一个实例
+    （`AiTaskService.syncPendingTasks` 单次 `listTasks()` → 另一台正常任务被判 `FAILED` 并改 `ai_index_status`）→
+    扇出所有实例按 `task_id` 合并 + `applyRemote(null)` 改三态；**B** `markInterruptedAsFailed` 启动全量判死 →
+    只处理 `claimed_by = 本节点` 或 `IS NULL`；**C** 租约只登记不续约（`registerPushedClaim` 写一次，
+    AI 侧从不 heartbeat，回收唯一调用点 `claim()` 无调用方）→ **"事件即心跳"**（在 stages/artifacts/events 三个入口 renew，
+    零新线程）+ 回收挂到 `syncPendingTasks()` 入口，租约默认提到 600s。
+    ② **M1 回调改 `https://app.lhim.com:8180`** —— **不只是改 URL**：网关该端口只收 HTTPS、证书是自签且 `CN=lhim.com` 不含 `app.lhim.com`（无 SAN），
+    故 `BizQueryClient` 必须补 trust-all `SSLContext` + 开关 `AI_CALLBACK_INSECURE_TLS`（默认 true），否则全挂；
+    错误文案须带 `SSLHandshakeException`/`certificate` 关键字（避免"证书问题"被说成"没数据"）。
+    ③ **main 端 least-loaded**：`AI_SERVICE_BASE_URLS` + `AiInstanceRegistry`（per-instance `inFlight`、
+    被动 30s 半开摘除、**不新增探活定时器**）；可按实例重试一次，**`submitParse` 不可重试**（multipart 流已消费）。
+    ④ **M4 reindex 单写者（三层）**：AI 侧用 OpenSearch `op_type=create` 抢占（**409 = 已有**，`finally` 删锁 + `expires_at` 自愈；
+    **明确不建 `ai_reindex_job` 表**，否则 AI 要连主库、破坏边界）→ main 代理端点 `/api/ai/admin/reindex`（`@RequireRole(ADMIN)`）→
+    AI `/admin/**` 入站 `Bearer ${AI_TOKEN}`（**上双副本前必须配**）。
+    ⑤ 回归按 §8.8 **15 条验收口径**逐条实测。
+    ⚠️ **三处推翻原计划**：租约**不需要新建列**（V15 已有 `claimed_by`/`claim_expires_at` + 索引，缺的是"续约/启动清理/对账"）；
+    M1 必须 https + AI 侧 trust-all；多副本真正的阻塞点不是"缺指派"，而是**对账只问一台会把另一台任务判死**。
+    ⚠️ **`88% 进度缺口` 口径待确认**：全仓仅 3 处提及、代码里无该常量（`UploadTask.STAGE_RANGE` 是 5/20/95/96/99/100），
+    需明确是"MS1 后的整体完成度"还是"界面解析进度长期停在 88%"——**确认前 ①②③④ 不受影响，可先做**。
+    **MS3 = 双副本上线（1~1.5 人天）**：第二 AI 实例放 **86**（正式改掉"86 只跑主系统"），
+    `AI_SERVICE_BASE_URLS` 两台互列（含自身，避免邻居优先偏斜）；验收 = 40 题各跑一半 / 86 解析 87 能答 /
+    杀一台不中断 / 只配一台等价 MS2 前行为。
 16. **RAG 全链路补强（依据 `docs-1.8` 的评估，见 [`docs/RAG流程完整性评估.md`](docs/RAG流程完整性评估.md) §4/§5）**：
     **P0（建议按此顺序）**：① 修 `RetrievalService.java:440-442` 查询侧**每次检索全量 `_bulk`**（估算 ≈575 MB/问）；② 把请求级 `doc_ids` 下推到检索层（`SearchPort.searchInScope` + `SearchScope` 已就绪，只差 `QaService`/`Tools` 传参）；③ **补评测的尺子**——9 道文档题页码标注 + 检索级 `recall@5`/MRR 基线（**没有它，后续切片/召回/降配改动一律无判据**）；④ 建**独立清洗阶段**（先做四件低风险项：跨页重复行=页眉页脚、纯页码行、空白/不可见字符归一、行尾断行合并），并落盘"清洗前后对照"供抽检；⑤ 补 `/chat` 的**上下文预算**与**答案侧机器校验**（数字可溯源 + `[cite]` 编号合法性）、⑥ 混合型 PDF 的**逐页 OCR 回退**、⑦ **AI 服务入站鉴权**。
     **P1**：表格整块成切片（不截断）、重叠窗口与父子块（先做"同页邻块"）、融合改 RRF/归一（`OPENSEARCH_HYBRID` 开启的前置）、非 PDF 格式（docx/xlsx）解析、解析质量抽检基线、密级纳入 `SearchScope`、重解析幂等（内容指纹 + 清理旧 doc/向量）、质量类在线指标（零命中率/空引用率/降级次数/拒答率）、查询改写（history-aware，前置是页码与 recall 基线）。

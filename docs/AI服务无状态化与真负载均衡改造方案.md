@@ -179,7 +179,9 @@ A 解析产物持久化 → B 检索 OS 驱动 → C 任务去本地 → D doc_i
 
 验证口径沿用既有体系：40 题（recall/命中/拒答/陷阱/引用）+ 跨实例用例。
 
-> **MS1 实施状态（2026-11-04，code-1.43，代码完成、待构建部署）**：
+> **MS1 实施状态：✅ 已上线验收（2026-11-05，code-1.43 实现 + code-1.44 部署）**
+>
+> 代码（2026-11-04，code-1.43）：
 > - 批 1A：`pm-ai-docs` 产物索引已实现（`OpenSearchIndex` 新增 docs 索引段：mapping 无向量字段、
 >   `payload` 整存整取；写 = `DocRepository.persistToOs` best-effort，接解析入库/同步上传/元数据回填/reindex 四处；
 >   读 = `DocRepository.get()` 本地优先 + OS 回源，接 `read_page`/文档详情/reindex；删除级联已扩展）。
@@ -190,7 +192,264 @@ A 解析产物持久化 → B 检索 OS 驱动 → C 任务去本地 → D doc_i
 >   （会话 id 只生成一次、失败轮次不进历史、只查本人会话）+ 会话列表/明细/删除三接口
 >   （删除 = conversation_id 置 NULL 撤归属、审计留痕保留）+ 前端「会话」抽屉（载入续聊/删除）。
 >   AI 侧 history 支持既有，无需改动。
-> - **部署清单**：`.env` 新增 `AI_RETRIEVAL_SOURCE=os` / `OPENSEARCH_DOCS_INDEX=pm-ai-docs` /
->   `RETRIEVAL_OS_CANDIDATE_LIMIT`（已进 `.env.example`）；启动跑 V20 迁移后灌
->   `scripts/demo-ai-conversations.sql`（会话演示数据）；**存量文档跑一次 `POST /admin/reindex` 回填 `pm-ai-docs`**；
->   回退 = `AI_RETRIEVAL_SOURCE=local`（无需重建索引/镜像）。
+>
+> 部署与验收（2026-11-05，code-1.44）：
+> - 上线版本：86/87 主系统 **v3.7.19**、87 AI **v1.2.14**（86 按设计不跑 AI，其 `deploy` 报告的
+>   `[FAIL] AI 能力服务不可用` 是**诊断噪音**）；V20 两台均 `完成并登记`（共 20 个脚本）；
+>   `pm.sh upgrade ai` 的 env-merge 自动补齐 `AI_RETRIEVAL_SOURCE=os` / `RETRIEVAL_OS_CANDIDATE_LIMIT` / `OPENSEARCH_DOCS_INDEX`。
+> - 实测 4/4：① `POST /admin/search` → `note=候选与召回均由 OpenSearch 驱动（无状态检索：不依赖实例本地文档）`、
+>   `retrieval=hybrid`，命中合同 P9「第二期 40%」；② `POST /admin/reindex?force=true` → 2 文档、**48 切片**、
+>   `pm-ai-docs` count=2；③ 会话列表/明细/删除（`{"clearedTurns":1}`）；④ **跨实例端到端**：在 86 提问
+>   （86 无本地文档，AI 在 87）→ 正确答复「第二期 40%、￥14,902,520.00」并带 `[1][施工合同(水印).pdf P9]`。
+> - ⚠️ **验收中发现并修复的真实缺陷**：`ReindexService.processDoc` 的 `persistToOs` 原本在
+>   `skipExisting && fullyIndexed` 判断之后 → `?force=false` 时文档被整份跳过、**`pm-ai-docs` 索引根本建不出来**
+>   （日志 `OS 文档枚举失败… HTTP 404（POST /pm-ai-docs/_search）`），OS 驱动检索查空。
+>   **语义纠正：`skipExisting` 只表示"切片已齐、不必重算"，不代表"OS 产物已存在"**。已前移补写并加回归测试
+>   （ai-backend **305 例全绿**）；**待随 v1.2.15 出包**（现网存量已由 `?force=true` 补齐，不影响检索）。
+> - **回退口径**：`AI_RETRIEVAL_SOURCE=local` 即恢复改造前行为（索引与本地副本都在，无需重建）。
+
+---
+
+## 八、MS2 实施方案（批 3：多副本前置）— 2026-11-05 调研定稿
+
+> 本节是**可直接照做的定稿**。调研中核对代码与线上环境，改了原计划的三个判断：
+> ① 任务租约**不需要新建列**（V15 已有，只是"登记了但无人续约"）；
+> ② M1 改域名**不只是改 URL**（网关 `:8180` 是 HTTPS + 自签证书，AI 侧不改 TLS 会全挂）；
+> ③ 多副本真正的阻塞点不是"缺指派"，而是**任务对账只问一个实例**（双副本下会把另一台的正常任务判死）。
+> 过程性推导见 §8.10 之后的「调研记录」。
+
+### 8.0 前提核对：计划假设 vs 实际现状
+
+| 项 | 原计划假设 | 实测/核对结果 | 对方案的影响 |
+| --- | --- | --- | --- |
+| 任务指派 / 租约 | 需新建 `assigned_instance` / `lease_expire_time` / `heartbeat`（V21） | **V15 已建** `claimed_by` / `claim_expires_at` + 索引 `idx_att_ai_task_claim`；`AiPipelineClaimService` 已有 `claim` / `heartbeat` / `release` / `reclaimStaleClaims` / `registerPushedClaim`，提交时按"推送模式"登记租约 | **不新建列**，改为"接通"：续约 + 启动清理 + 对账三处补齐 |
+| M1 回调改域名 | 改个地址即可 | `app.lhim.com` → **10.254.208.80 / 10.254.208.60**（网关池）；`:8180` **只收 HTTPS**（明文 → `400 The plain HTTP request was sent to HTTPS port`）；证书**自签** `CN=lhim.com`（2026-05-12 ~ 2046-05-07）；`curl -k https://app.lhim.com:8180/api/health` = 200 `db:up`；`POST /api/ai/query/projects`（假 token）= **401 + 主系统原文**（路由通） | URL 必须是 **https**，且 AI 侧要**放过自签证书**（否则一改就全挂） |
+| M4 reindex 单写者 | 主系统指派单实例串行 | 主系统 **`grep reindex` 零命中**（根本没有入口）；AI 侧 `ReindexService` 的并发保护是**进程内 `jobs` Map** → 两台各自判"没人跑"；AI `/admin/**` **无入站鉴权** | 要建主系统代理端点 + **跨实例锁**，并把 `/admin/**` 鉴权列为必做 |
+| 双副本的读一致性 | MS1 已解决 | 检索/文档清单/reindex 枚举都已 OS 驱动 ✅；但**任务对账**仍单实例（见 8.1 A） | 新增一项**必修缺陷**，优先于所有新能力 |
+
+### 8.1 三个必须先修的缺陷（双副本一开就写坏数据）
+
+按「错误代价 × 触发频率」排序，**这三条与是否上双副本无关，先修**。
+
+#### 缺陷 A（最严重）：任务对账只问一个实例 → 另一台的正常任务被判死
+
+- 代码：`AiTaskService.syncPendingTasks()`（304~330）只调一次 `ai.listTasks()`；`applyRemote(task, null)`（346~354）直接置 `FAILED` + `"AI 服务已无该任务记录（可能已重启或记录被清理），请重试解析"`，并把 `attachment.ai_index_status` 一并改成 `FAILED`。
+- 双副本后果：87 上的任务在 88 的对账里查不到 → **解析其实成功了却被标失败**，用户看到"解析失败"会重传/重解析 → 产生重复文档、重复向量。这是会污染数据的缺陷，不是显示问题。
+- 修复：
+  1. `AiServiceClient` 新增 `listTasksAcross()`：**扇出所有实例**并按 `task_id` 合并去重（优先级 `DONE > FAILED > RUNNING > QUEUED`，且记下来自哪台）；
+  2. `getTask()` 逐台尝试，任一台有即返回；
+  3. `applyRemote(null)` 改成**三态**：`全部实例都应答且都没有` → 才判死；`有实例不可达` → **本轮跳过、保持原状**（原实现把"有一台没答"当"不存在"，是把不可达当事实）。
+- 影响面：`syncPendingTasks` / `syncOne` / 任务详情接口。
+
+#### 缺陷 B：启动即全量判死 → 滚动重启把别的实例正在跑的任务杀了
+
+- 代码：`markInterruptedAsFailed()`（472~484）无条件把 `QUEUED/RUNNING` 全改 `FAILED`，文案 `"主系统重启，解析任务状态无法确认，请重试"`。
+- 后果：主系统滚动发版（一台一台重启）时，**先重启的那台会把另一台正在跑的任务全部判死**；AI 侧其实还在跑，随后 finish 上报又把它改回来 —— 状态在 `FAILED ↔ DONE` 之间反复横跳，操作日志和用户看到的都不可信。
+- 修复（不加列）：只处理 `claimed_by = 本节点（AiPipelineClaimService.nodeId）`**或** `claimed_by IS NULL`（V15 之前的历史行）的记录；别的节点持有的一律不动。日志打印本节点标识与实际清理条数，便于事后核对。
+
+#### 缺陷 C：租约只登记、不续约 → 无法判断"任务是死了还是在跑"
+
+- 现状链：`registerPushedClaim` 提交时写一次 `claim_expires_at` → AI 侧只上报 stage/artifact/event/finish（`PipelineReporter` 从不调 `/pipeline/runs/{id}/heartbeat`）→ `reclaimStaleClaims` 只由 `claim()` 驱动，而 `claim()` 目前没有任何调用方（AI 侧仍是纯推送模式）→ **租约到期后没有任何机制回收**，`claimed_by`/`claim_expires_at` 目前是"装饰性"字段。
+- 修复（"事件即心跳"，零新线程）：在 `AiPipelineReportService` 的 `stages` / `artifacts` / `events` 三个入口处理完后 renew 一次（`claim_expires_at = now + lease`）；`finish` 则清空租约。租约时长取 `AiPipelineProperties.effectiveLeaseSeconds()`，但必须覆盖"整份扫描件一次 OCR 上报"的最长间隔 —— **建议默认提到 600s** 并按实测阶段间隔校准。
+- 为什么不用定时器：`reclaimStaleClaims` 的注释已明确"不要给回收加定时任务"（会把仍在解析但租约到期的行提前放回 → 二次解析同一份文件）。事件驱动续约天然满足这条纪律。
+- 回收时机（不新增调度）：放进 `syncPendingTasks()` 的入口 —— 它已经在"用户打开任务列表/详情"时被调用，是天然的巡检点。回收后状态回 `QUEUED` 并记一条 `STALE_CLAIM` 事件（复用既有事件表）。
+
+### 8.2 M1：回调改稳定域名（https + 自签证书）
+
+**改什么**
+
+| 位置 | 改动 |
+| --- | --- |
+| `backend/.../application.yml:90` | `query-callback-url` 默认值 → `https://app.lhim.com:8180/api/ai/query` |
+| `AiProperties`（75 行） | 字段默认值同步为 https 域名，注释补"网关 `:8180` 只收 HTTPS" |
+| `deploy/docker/.env.example` + 两台 `main/.env` | `PM_AI_QUERY_CALLBACK_URL=https://app.lhim.com:8180/api/ai/query` |
+| `ai-backend/.../BizQueryClient`（72~79 行） | `HttpClient.newBuilder()` 增加 `sslContext(trustAll)`；开关 `AI_CALLBACK_INSECURE_TLS`（**默认 true**） |
+
+**为什么必须 trust-all（两条独立的理由，缺一不可）**
+
+1. 证书**自签**（issuer = subject = `CN=lhim.com`），任何默认 truststore 都会 `PKIX path building failed`；
+2. 证书 **`CN=lhim.com` ≠ `app.lhim.com`**，即使把证书导入信任库，hostname 校验仍会失败（证书没有 SAN 扩展）。
+
+→ 结论：**先 trust-all + 默认仅内网可达**（与 OBS 客户端"忽略证书校验"的既有做法一致，同一套风险口径），中期再换一张带 `SAN=DNS:app.lhim.com` 的证书并把开关关掉。这条必须写进部署手册，不能让下一个人以为是配错了。
+
+**错误文案要能区分证书问题**：`BizQueryClient` 现在把所有异常压成 `{"error": ...}` 交给模型，最终用户看到的是"系统数据没查到"。要在 error 文案里带 `SSLHandshakeException` / `certificate` 关键字（模型会照着说"HTTPS 证书校验失败"），否则又是"证书问题被说成没数据"——这个坑在 4xx 被当"服务不可用"时已经踩过一次。
+
+### 8.3 M4：reindex 单写者（三层）
+
+**第 1 层 · AI 侧跨实例锁（OpenSearch 原子创建）**
+
+- 锁 = `PUT /{AI_REINDEX_LOCK_INDEX}/_doc/reindex?op_type=create`，body `{owner: <hostname+pid>, started_at, expires_at}`。
+- `op_type=create` 在 OS 上是**原子**的：已存在返回 **409** → 直接映射成现有 `IllegalStateException`（Controller 已把 409 映射好，前端/curl 拿到的语义不变）。
+- `finally` 删锁（完成/取消/失败都要删）；锁自带 `expires_at`（`AI_REINDEX_LOCK_TTL`，默认 3600s），进程被 `kill -9` 时靠过期自愈，**不需要人工删锁**。
+- 索引名 `AI_REINDEX_LOCK_INDEX`（默认 `pm-ai-locks`），复用 `OpenSearchIndex.configured()` 的"按需建索引"。
+- **为什么不建 `ai_reindex_job` 表**：那要求 AI 侧连主库，破坏"AI 不碰主库、只认主系统 HTTP 契约"的边界；而 OS 本来就是两端共享的存储，用它做锁零新增依赖。DB 侧只做**审计**（可选，见第 3 层）。
+
+**第 2 层 · 主系统代理端点（当前完全没有入口）**
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/api/ai/admin/reindex?force=` | `@RequireRole(ADMIN)`；选**固定一个实例**（`PM_AI_REINDEX_INSTANCE`，空则按 LB 选中后**粘住到 job 结束**）→ 转发 `POST /admin/reindex` |
+| `GET` | `/api/ai/admin/reindex` | 任务列表（转发到同一实例） |
+| `GET` | `/api/ai/admin/reindex/{jobId}` | 任务进度 |
+| `POST` | `/api/ai/admin/reindex/{jobId}/cancel` | 取消 |
+
+配套：`AiServiceClient` 新增 4 个方法（`reindex` / `listReindexJobs` / `getReindexJob` / `cancelReindex`），复用现有信封解包与异常翻译；写操作留痕 `OperationLogService.log("SYSTEM", null, "AI_REINDEX", …)`。
+
+**第 3 层 · AI `/admin/**` 入站鉴权（MS2 必做，不是可选）**
+
+AI 侧目前**没有任何入站鉴权**（Backlog 第 8 条已登记为"最该补的安全项"）。一旦有双副本，`/admin/reindex` 在内部网可被任何人 curl，锁本身就被绕过了。MS2 最低要求：`/admin/**` 校验 `Authorization: Bearer ${AI_TOKEN}`（主系统已经在发 token，只是对方不校验），空 token = 不校验（保持现状，**上线双副本前必须配**）。
+
+### 8.4 main 端 least-loaded 负载均衡
+
+**现状**：`AiProperties.baseUrl` 单值；`AiHttpClientConfig` 用 `baseUrl(props.getBaseUrl())` 建两个固定 `RestClient`；`AiServiceClient` 的 15 个方法全用这两个 → **代码里没有"实例"这个概念**。
+
+**设计（最小改动面）**
+
+1. `AiProperties` 新增 `baseUrls`（`AI_SERVICE_BASE_URLS`，逗号分隔）；**缺省回落 `AI_SERVICE_BASE_URL`**，单实例零配置仍可用。
+2. 新增 `AiInstanceRegistry`（`module/ai/client/`）：
+   - `Instance(url, inFlight: AtomicInteger, downUntilMillis, failures)`
+   - `acquire()`：过滤 `now ≥ downUntil`，取 `inFlight` 最小（并列按 URL 字典序，保证稳定可复现），`inFlight++`
+   - `markDown(url)`：`downUntil = now + AI_INSTANCE_DOWN_SECONDS`（默认 30）→ **被动健康**：一次失败即摘除、30s 后自动半开，不新增探活定时器
+3. `AiHttpClientConfig`：按实例建 `Map<String, RestClient>`（chat / fast 各一套）；保留原两个 Bean 作为"默认实例"，避免改动既有单实例路径与测试。
+4. `AiServiceClient`：每个方法包一层 `withInstance(action, fn)`：acquire → 调用 → 失败摘除 → release（`try/finally`）。
+   - **可换实例重试一次**：`health` / `listDocuments` / `getDocument` / `deleteDocument` / `listTasks` / `getTask` / `chat`（都是幂等的读或单次写）
+   - **不可重试**：`submitParse` —— multipart 的 `InputStream` 已被消费，重发会传空文件；要重试必须由 `AiTaskService` 重新 `attachmentStorage.open`，那是它的作用域，客户端不做
+5. 观测：每实例计数 `ai.instance.requests` / `failures` / `down`；`GET /api/ai/health` 返回体加 `instances:[{url, in_flight, down}]` → 前端"服务自检"页可直接看到"这次是哪台在答、有没有被摘除"，不用再猜。
+6. `AI_LB_STRATEGY=least-loaded|round-robin`（默认 `least-loaded`，`round-robin` 留作对照与退路）。
+
+**为什么是 least-loaded 而不是 nginx 上游**：AI 的瓶颈是**每实例的模型信号量 + 解析队列**（`PipelineGate`），不是 TCP 连接数，nginx 的 `least_conn` 看不到这个。in-flight 是这里唯一可得且足够相关的负载信号。
+
+**已知局限（如实登记）**：in-flight 是"本 main 实例视角"，两台 main 各自统计 → 是**局部最少**而非全局最少。前提是"AI 处理时长 ≫ 请求分发时长"且 main 侧本身有网关 LB，这个近似足够避免"全压一台"。做全局最少得上共享计数器（DB/OS 计数），收益不抵成本，不做。
+
+### 8.5 "88% 进度缺口"：口径待确认
+
+全仓检索 `88` 只有三处：`seed-demo.mjs` 的「施工主合同占 88%」（业务金额占比，与 AI 无关）、本节、`ITERATION.md` 待办第 15 条。
+代码里**没有任何 88% 的常量或算法**：`UploadTask.STAGE_RANGE` 是 `5/20/95/96/99/100`，`ReindexService.percent` 按时长推算，都不是 88。
+
+所以这一项**口径待确认**，两种可能各给一个落点，确认后只做其中一个：
+
+- **可能一（我倾向）**：指 MS1 交付后 AI 改造整体完成度约 88%，剩下 12% 就是 MS2 + MS3 的清单。
+  → 落点：把"整体进度"做成**可核对清单**（`ITERATION.md` 功能完成度行 + 本文档 §七 里程碑打勾），不再手写百分比 —— 手写百分比正是它会变成悬空项的根因。
+- **可能二**：指界面上解析进度长期停在 88%。
+  → 落点：给 `UploadTask.percent()` 补两项实测与口径 —— ① 进度只在 `ocr` 段（20%→95%）推进，`check/embed/store` 三段合计只占 95%→100%，视觉上"卡住"；② `stageTotal=0` 时 `frac=0` ⇒ 停在区间左端。需要一张截图或复现步骤才能定位是不是真卡住。
+
+在确认之前，MS2 其余四项（8.1~8.4）不受影响，可先做。
+
+### 8.6 新增配置（全部可选，缺省 = 现状）
+
+| 键 | 缺省 | 作用 | 归属 |
+| --- | --- | --- | --- |
+| `AI_SERVICE_BASE_URLS` | 空（回落 `AI_SERVICE_BASE_URL`） | 实例列表，逗号分隔 | main |
+| `AI_LB_STRATEGY` | `least-loaded` | 选实例策略（`round-robin` 备选） | main |
+| `AI_INSTANCE_DOWN_SECONDS` | `30` | 失败实例摘除时长 | main |
+| `PM_AI_QUERY_CALLBACK_URL` | `https://app.lhim.com:8180/api/ai/query` | 回调入口（**改默认值**） | main |
+| `PM_AI_REINDEX_INSTANCE` | 空 | 固定重建实例（空 = LB 选中并粘住） | main |
+| `AI_CALLBACK_INSECURE_TLS` | `true` | 放过自签证书（换 SAN 证书后置 false） | ai |
+| `AI_REINDEX_LOCK_INDEX` | `pm-ai-locks` | 重建锁索引 | ai |
+| `AI_REINDEX_LOCK_TTL` | `3600` | 锁过期秒数 | ai |
+| `AI_TOKEN` | 空 | `/admin/**` 入站鉴权（**上线双副本前必须配**） | ai |
+
+按配置分层纪律：`AI_TOKEN` 属 L1 凭据；`AI_SERVICE_BASE_URLS` / `PM_AI_QUERY_CALLBACK_URL` 是部署事实（env）；`AI_LB_STRATEGY` / `AI_INSTANCE_DOWN_SECONDS` / 锁 TTL 属 L2 策略，**下一轮收敛时进 `tuning.yml`**，本轮先 env 以免同时引入新机制。
+
+### 8.7 不需要新迁移
+
+MS2 **不新增表/列**（租约在 V15、会话在 V20 都已就绪）。只有当采纳"reindex 任务审计表"时才出 V21（`ai_reindex_job`）——当前**不建**，审计先落 `operate_log`（已有表，零迁移）。
+
+### 8.8 验收口径（逐条可测）
+
+| # | 项 | 命令 / 方法 | 期望 |
+| --- | --- | --- | --- |
+| 1 | 网关入口稳定 | `curl -k https://app.lhim.com:8180/api/health` | `200` + `db:"up"` |
+| 2 | 回调走网关 | 一次问答后看 AI 日志的 `biz_query` 地址 | `https://app.lhim.com:8180/api/ai/query/<entity>`，且 `ask-logs` 的 `biz_query_count > 0` |
+| 3 | 回调不依赖本机 | 在 87 停掉本机 nginx 端口 → 再问一次业务题 | 仍能查到系统数据（证明走网关而非 `host.docker.internal`） |
+| 4 | 自签证书不再中断 | 同上，AI 日志无 `SSLHandshakeException` | 无证书异常，且错误文案不会说成"没数据" |
+| 5 | 对账不误判（缺陷 A 回归） | 双实例下解析一份文档，轮询 `GET /api/ai/tasks` | **不出现** `"AI 服务已无该任务记录"` 的 FAILED；任务终态为 DONE |
+| 6 | 滚动重启不误杀（缺陷 B 回归） | A 实例解析中，重启 B 实例的 `pm-backend` | A 的任务状态不变（不得变 FAILED） |
+| 7 | 租约真续约（缺陷 C 回归） | 解析中每 30s 查库 `claim_expires_at` | 随时间前移；`finish` 后清空 |
+| 8 | 租约自愈 | `kill -9` 解析中的 AI 进程 → 用户打开任务列表 | 租约到期后被放回 `QUEUED` 并记 `STALE_CLAIM` 事件，可重新领取 |
+| 9 | 重建单写者（AI 侧） | 两台同时 `curl -XPOST :8100/admin/reindex` | 一台 200、另一台 **409 + 已有重建任务在跑** |
+| 10 | 重建单写者（main 侧） | 连点两次 `POST /api/ai/admin/reindex?force=true` | 第二次 409 |
+| 11 | 锁自愈 | `kill -9` 重建中的 AI 进程 → 等 TTL 后再发起 | 能起来，无需人工删锁 |
+| 12 | `/admin` 鉴权 | 不带 token `curl -XPOST :8100/admin/reindex` | 401（配了 `AI_TOKEN` 之后） |
+| 13 | 负载分布 | 双实例连发 20 次问答 | 两台都收到请求（`/api/ai/health` 的 `instances[].requests` 均非 0，偏差 ≤ 3:1） |
+| 14 | 实例摘除 | 停掉一台 → 30s 内再问 5 次 | 全部成功，`instances[].down=true` |
+| 15 | 质量不退化 | 40 题回归 + 跨实例用例 | 门槛沿用基线：recall@5 ≥ 0.8、答案命中 ≥ 0.9、拒答/陷阱 ≥ 0.8、引用准确率 ≥ 0.9 |
+
+### 8.9 工作量与顺序
+
+| 顺序 | 项 | 人天 | 依赖 | 为什么排这里 |
+| --- | --- | --- | --- | --- |
+| 1 | 缺陷 A / B / C（8.1） | 1.5~2 | 无 | **已经在写坏数据**，且与"要不要上双副本"无关；纯 bug 修复，不动架构，风险最低 |
+| 2 | M1 回调改域名（8.2） | 0.5 | 网关已就绪（已实测） | 半小时能验完、收益立刻（摆脱 `host.docker.internal` 单机绑定） |
+| 3 | main 端 LB（8.4） | 1.5~2 | 无 | 是 MS3 的前提，但属**新能力**，风险高于前两项 |
+| 4 | M4 reindex 单写者 + `/admin` 鉴权（8.3） | 1~1.5 | 第 3 项（要按实例转发） | 低频运维动作，最后做不影响日常问答 |
+| 5 | 新增用例 + 40 题回归 | 0.5~1 | 全部 | 回归是发版门槛 |
+| | **合计** | **5~6.5 人天（≈5 个工作日）** | | 出包 **v3.7.20 / v1.2.15**（v1.2.15 **顺带带上 MS1 的 `persistToOs` 修复**） |
+
+### 8.10 风险与回退
+
+| 风险 | 触发条件 | 回退 |
+| --- | --- | --- |
+| LB 把请求发到坏实例 | 实例假死（端口在、进程不干活） | 只摘除连接失败；假死靠 `chat` 超时（180s）兜底 → 记失败并摘除。必要时 `AI_LB_STRATEGY=round-robin` + 手工只配一个实例 |
+| trust-all 范围外溢 | 配错开关 | 开关只作用于 `BizQueryClient` 的 `HttpClient`，不影响 LLM/OCR 客户端；关掉即回到默认 truststore |
+| 租约调到 600s 后"死任务"回收变慢 | 解析实例被 kill | 回收仍有"对账即可见"的入口；可临时把 `leaseSeconds` 调小（配置项已有） |
+| 双副本读到不同 `pm-ai-docs` 快照 | OS refresh 延迟（1s） | 检索是最终一致，可接受；`/admin/reindex` 结束后 `_refresh` 一次 |
+| 重建把线上检索打空 | 重建期间清空索引 | 沿用现状（reindex 是运维动作，须在低峰执行）；主系统 `POST /api/ai/admin/reindex` 前先返回当前 job 状态供确认 |
+
+---
+
+## 九、MS3 预告（双副本上线，1~1.5 人天）
+
+MS2 完成后 MS3 只是"部署 + 验收"，不再改架构：
+
+1. **第二 AI 实例放 86**（该机已有 Docker 与资源，按设计"86 只跑主系统不跑 AI"这条要正式改掉）——比在同机起第二个容器更有意义：**主机级故障隔离**才叫副本。
+2. `main/.env`（86 与 87 都要改）：
+   `AI_SERVICE_BASE_URLS=http://10.254.208.87:8100,http://10.254.208.86:8100`（86 把自己也列进去，避免"邻居优先"的隐性偏斜）。
+3. 实例共用同一套共享层（已就绪）：OpenSearch `10.254.212.110:9200`、OBS、崖山库（会话/任务/审计）。
+4. 验收：
+   - 40 题回归（两实例各跑一半，结果一致）；
+   - **跨实例用例**：86 上传解析 → 87 副本能答且引用对页（MS1 已在单副本上验过同一条，这里验"另一台从 OS 回源"）；
+   - 杀一台 → 问答与解析不中断（解析中的任务由租约回收后重跑，幂等）；
+   - `AI_SERVICE_BASE_URLS` 只配一台 → 行为与 MS2 前完全一致（降级路径可用）。
+
+---
+
+## 附录 · 调研记录（2026-11-05，MS2 定稿依据）
+
+**线上实测（在 86 上执行）**
+
+```
+$ getent hosts app.lhim.com
+10.254.208.80   app.lhim.com
+10.254.208.60   app.lhim.com
+
+$ curl -s -o /dev/null -w '%{http_code}' http://app.lhim.com:8180/api/health      → 400
+   # body: 400 The plain HTTP request was sent to HTTPS port   （nginx）
+$ curl -sk -o /dev/null -w '%{http_code}' https://app.lhim.com:8180/api/health    → 200
+$ curl -sk https://app.lhim.com:8180/api/health
+   {"code":0,"message":"ok","data":{"service":"project-manager-backend",...,"db":"up"}}
+$ echo | openssl s_client -connect app.lhim.com:8180 -servername app.lhim.com | openssl x509 -noout -subject -issuer -dates
+   subject=C=CN, ST=Guangdong, L=Shenzhen, O=Longhua, OU=Health Bureau, CN=lhim.com
+   issuer =（同上，自签）
+   notBefore=May 12 08:15:56 2026 GMT   notAfter=May  7 08:15:56 2046 GMT
+$ curl -sk -X POST https://app.lhim.com:8180/api/ai/query/projects \
+       -H 'Authorization: Bearer dummy' -d '{"limit":1}'
+   {"code":401,"message":"作用域令牌无效（签名不符或格式损坏）：…","data":null}
+   # 401 且是主系统原文 ⇒ 网关 /api/ai/query/* 路由正常，只差一个真 token
+```
+
+`curl -sk` 返回 `tls_verify_result=18`（self-signed certificate）——这就是 AI 侧必须 trust-all 的直接证据。
+
+**代码核对（用于确认"已有底子"与"真实缺口"）**
+
+| 结论 | 证据 |
+| --- | --- |
+| 租约列已存在 | `V15__ai_pipeline_flow.sql:48-49` `claimed_by` / `claim_expires_at`，`:67` 索引 `(status, priority, claim_expires_at)` |
+| 领取/续约/回收已实现 | `AiPipelineClaimService` 的 `claim`(137) / `heartbeat`(248) / `release`(309) / `reclaimStaleClaims`(376) / `registerPushedClaim`(435) |
+| 租约无人续约 | AI 侧 `grep heartbeat` 无命中；`PipelineReporter` 只做 stage/artifact/event/finish；`reclaimStaleClaims` 唯一调用点是 `claim()`，而 `claim()` 无调用方 |
+| 无主系统 reindex 入口 | `grep -rn reindex backend/src/main/java` → **0 命中** |
+| reindex 保护是进程内 | `ReindexService.start()` 遍历 `jobs`（实例内 `Map`）判 `RUNNING` |
+| AI `/admin` 无鉴权 | AI 侧 `grep Interceptor\|Filter\|@Aspect` 仅命中 `RetrievalService`（非 Web 鉴权） |
+| 单 baseUrl、无实例概念 | `AiHttpClientConfig` `.baseUrl(props.getBaseUrl())`；`AiServiceClient` 只有 `chatClient` / `fastClient` 两个字段 |
+| 对账只问一台 | `AiTaskService.syncPendingTasks()`(317) 单次 `ai.listTasks()`；`applyRemote`(346) 对"查不到"直接判死 |
+
