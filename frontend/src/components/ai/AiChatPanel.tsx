@@ -12,6 +12,10 @@
  *  - 引用还带一个「溯源」入口（《RAG流水线设计与并发管理》§4.5.1）：展开"答案 [n] → 切片 chunk_key
  *    → 该附件的产物摘要 → 原文第 N 页"的每一跳，缺哪一跳就写明"该环节未上报"。
  *    它**不改动**上面那条点击语义（点标签仍然是打开原文），只是并排多一个入口。
+ *  - **一份实现、两种布局**（`layout`，2026-11-05）：悬浮窗（520 宽）用 `panel`，
+ *    会话/历史靠两个抽屉；`/ai` 的问答工作台用 `workbench`，会话列表移到左栏
+ *    （`AiConversationSidebar`）、消息区限宽居中，不再显示那两个抽屉入口。
+ *    布局只换外壳——消息渲染、引用点击、溯源、降级提示**全是同一条代码路径**，不许写第二份。
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, App, Button, Collapse, Drawer, Empty, Input, Popconfirm, Space, Spin, Tag, Tooltip, Typography } from 'antd';
@@ -43,12 +47,28 @@ export interface AiChatMessage {
   error?: string;
 }
 
+/** 外部驱动面板打开某个会话：`nonce` 变化即触发一次（同一个 id 重复点击也能重新加载） */
+export interface AiThreadRequest {
+  conversationId: string;
+  nonce: number;
+}
+
 interface Props {
   scope: AiScopeState;
   /** 切换该值会清空会话（例如换到另一个页面上下文） */
   scopeKey?: string;
   /** 面板高度（抽屉里算满，页面内给固定高度） */
   height?: number | string;
+  /**
+   * 布局变体：`panel`（默认，悬浮窗用，靠「会话 / 历史」两个抽屉）
+   * 或 `workbench`（`/ai` 工作台用：会话在左栏、消息区限宽居中，两个抽屉入口不再显示）。
+   * 只影响外壳，不影响消息渲染与引用/溯源逻辑。
+   */
+  layout?: 'panel' | 'workbench';
+  /** 外部驱动打开某会话（左栏点击）；不传表示不由外部接管 */
+  threadRequest?: AiThreadRequest | null;
+  /** 当前会话变化时通知外部（左栏据此高亮） */
+  onConversationChange?: (conversationId: string | null) => void;
 }
 
 const WELCOME: AiChatMessage = {
@@ -64,7 +84,15 @@ const WELCOME: AiChatMessage = {
   ].join('\n'),
 };
 
-export default function AiChatPanel({ scope, scopeKey, height }: Props) {
+export default function AiChatPanel({
+  scope,
+  scopeKey,
+  height,
+  layout = 'panel',
+  threadRequest,
+  onConversationChange,
+}: Props) {
+  const isWorkbench = layout === 'workbench';
   // 用 App.useApp() 而不是静态 message：与主系统其它组件一致，且能拿到 ConfigProvider 主题
   const { message } = App.useApp();
   /** 附件原文预览（与 /ai 文档库共用同一份实现） */
@@ -89,6 +117,65 @@ export default function AiChatPanel({ scope, scopeKey, height }: Props) {
   const [convLoading, setConvLoading] = useState(false);
   const [convRows, setConvRows] = useState<AiConversationItem[]>([]);
   const listRef = useRef<HTMLDivElement | null>(null);
+
+  /**
+   * 载入会话线程（V20 会话 + V21 明细）：把每一轮还原成一对消息。
+   *
+   * ⚠️ 关键在「带上当时的结构化明细」：旧实现（2026-11-04）只回放纯文本，所以历史里的答案
+   * 既看不到引用、也点不开出处——这正是用户反馈的「内容和实际问答对不上、出处不能跳转」。
+   * 现在把 `citations / toolTrace / systemData` 一起还原，历史与实时走**同一条渲染路径**
+   * （引用点击、溯源入口一行都不用改）。
+   *
+   * `citations === null` 表示该轮**没有留存**明细（V21 之前的存量，或当时序列化失败）：
+   * 此时不构造明细，气泡按纯文本渲染——不能伪装成"这一轮没有引用"，那是另一种事实。
+   *
+   * @return 该会话的轮数
+   */
+  const openThread = useCallback(async (targetConversationId: string) => {
+    setConvLoading(true);
+    try {
+      const rows = await aiApi.conversationMessages(targetConversationId);
+      const restored: AiChatMessage[] = [WELCOME];
+      for (const row of rows) {
+        restored.push({ id: `cu-${row.id}`, role: 'user', text: row.question });
+        const hasDetail = Array.isArray(row.citations);
+        restored.push({
+          id: `ca-${row.id}`,
+          role: 'ai',
+          text: row.answer || row.answerDigest || '（该记录仅存摘要，无完整答案）',
+          answer: hasDetail
+            ? {
+                answer: row.answer || '',
+                citations: row.citations ?? [],
+                toolTrace: row.toolTrace ?? [],
+                systemData: row.systemData ?? [],
+                degraded: row.degraded === 1,
+                notice: row.notice ?? null,
+                elapsedMs: row.elapsedMs ?? null,
+              }
+            : undefined,
+        });
+      }
+      setMessages(restored);
+      setConversationId(targetConversationId);
+      return rows.length;
+    } finally {
+      setConvLoading(false);
+    }
+  }, []);
+
+  // 外部驱动（左栏点击）：nonce 变化才加载一次，同一个会话连点也不会重复请求
+  const lastThreadNonceRef = useRef(0);
+  useEffect(() => {
+    if (!threadRequest || threadRequest.nonce === lastThreadNonceRef.current) return;
+    lastThreadNonceRef.current = threadRequest.nonce;
+    void openThread(threadRequest.conversationId);
+  }, [threadRequest, openThread]);
+
+  // 会话变化通知外部（左栏据此高亮当前线程）
+  useEffect(() => {
+    onConversationChange?.(conversationId);
+  }, [conversationId, onConversationChange]);
 
   // 上下文切换（如从项目 A 页到项目 B 页、或用户手工改了范围）：清空会话，
   // 避免上一轮的引用与本轮范围不符——引用必须与"当前范围"这句承诺一致，否则会误导用户。
@@ -178,14 +265,20 @@ export default function AiChatPanel({ scope, scopeKey, height }: Props) {
   };
 
   /**
-   * 历史记录 → 恢复到当前对话流（2026-11-04 新增）。
+   * 历史记录 → 回到它所在的对话线程（2026-11-05 改）。
    *
-   * 之前历史抽屉只能"看"，用户想基于历史继续追问只能把问题重新打一遍。
-   * 现在把该轮问答作为一对消息插回主对话流，并开新会话——体验与主流
-   * AI 助手的「从历史继续」一致。恢复的是历史快照（不含当时的引用链路），
-   * 继续追问时模型会基于当前会话重新检索。
+   * 旧实现把单轮问答插进当前对话流并**开一个新会话**——看起来"载入了"，实际与该轮的上下文、
+   * 引用链路全断了（用户反馈「内容和实际问答对不上、出处不能跳转」的直接原因）。
+   * 现在：该轮有 `conversationId` 就打开整个线程（带 V21 明细，引用照样可点、可溯源）；
+   * V20 之前的存量记录没有会话归属，才退回"单轮插入 + 新会话"，并如实说明原因。
    */
-  const restoreHistory = (row: AiAskLogItem) => {
+  const restoreHistory = async (row: AiAskLogItem) => {
+    setHistoryOpen(false);
+    if (row.conversationId) {
+      const turns = await openThread(row.conversationId);
+      void message.info(`已载入该轮所在的会话（${turns} 轮），可继续追问`);
+      return;
+    }
     setMessages((prev) => [
       ...prev,
       { id: `hu-${row.id}`, role: 'user' as const, text: row.question },
@@ -196,8 +289,7 @@ export default function AiChatPanel({ scope, scopeKey, height }: Props) {
       },
     ]);
     setConversationId(null);
-    setHistoryOpen(false);
-    void message.info('已载入该轮问答，可以在此基础上继续追问');
+    void message.info('该轮早于会话功能上线（无可跳转的线程），已作为单轮载入');
   };
 
   /** 拉取问答历史（V17）：随作用域联动——限定了项目就只看该项目的提问 */
@@ -232,27 +324,14 @@ export default function AiChatPanel({ scope, scopeKey, height }: Props) {
     void loadConversations();
   };
 
-  /** 载入某个会话：按 conversationId 拉全量轮次回放，后续提问在同一会话里继续（history 由后端组装） */
+  /**
+   * 载入某个会话（会话抽屉入口）：与左栏点击走**同一个** `openThread`，
+   * 回放带上 V21 明细（历史里的引用同样能点开原文、能看溯源）。
+   */
   const loadConversation = async (item: AiConversationItem) => {
-    setConvLoading(true);
-    try {
-      const rows = await aiApi.conversationMessages(item.conversationId);
-      const restored: AiChatMessage[] = [WELCOME];
-      for (const row of rows) {
-        restored.push({ id: `cu-${row.id}`, role: 'user', text: row.question });
-        restored.push({
-          id: `ca-${row.id}`,
-          role: 'ai',
-          text: row.answer || row.answerDigest || '（该记录仅存摘要，无完整答案）',
-        });
-      }
-      setMessages(restored);
-      setConversationId(item.conversationId);
-      setConvOpen(false);
-      void message.info(`已载入会话（${rows.length} 轮），继续追问会带上之前的内容`);
-    } finally {
-      setConvLoading(false);
-    }
+    const turns = await openThread(item.conversationId);
+    setConvOpen(false);
+    void message.info(`已载入会话（${turns} 轮），继续追问会带上之前的内容`);
   };
 
   /** 删除会话：审计留痕保留，只从列表与"继续追问"里移除 */
@@ -282,8 +361,8 @@ export default function AiChatPanel({ scope, scopeKey, height }: Props) {
     setTraceOpen(true);
   }, []);
 
-  // 高度：抽屉里给满高，页面内默认 60vh
-  const bodyHeight = height ?? '60vh';
+  // 高度：抽屉里给满高；页面内默认 60vh；工作台交给外层容器（flex 撑满）
+  const bodyHeight = height ?? (isWorkbench ? '100%' : '60vh');
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: bodyHeight }}>
@@ -301,12 +380,17 @@ export default function AiChatPanel({ scope, scopeKey, height }: Props) {
       >
         <AiScopePicker scope={scope} compact />
         <Space size={4}>
-          <Button size="small" icon={<MessageOutlined />} onClick={openConversations}>
-            会话
-          </Button>
-          <Button size="small" icon={<HistoryOutlined />} onClick={openHistory}>
-            历史
-          </Button>
+          {/* 工作台布局下会话列表在左栏，这两个抽屉入口不再重复出现 */}
+          {isWorkbench ? null : (
+            <>
+              <Button size="small" icon={<MessageOutlined />} onClick={openConversations}>
+                会话
+              </Button>
+              <Button size="small" icon={<HistoryOutlined />} onClick={openHistory}>
+                历史
+              </Button>
+            </>
+          )}
           <Button size="small" icon={<ClearOutlined />} onClick={clear} disabled={sending}>
             清空会话
           </Button>
@@ -314,54 +398,73 @@ export default function AiChatPanel({ scope, scopeKey, height }: Props) {
       </div>
 
       {/* 消息流 */}
-      <div ref={listRef} style={{ flex: 1, overflow: 'auto', padding: 12, background: '#fafbfc' }}>
-        {messages.length === 0 ? <Empty description="还没有对话" /> : null}
-        {messages.map((m) => (
-          <MessageBubble
-            key={m.id}
-            msg={m}
-            onCitationClick={openCitation}
-            onCitationTrace={openTrace}
-            openingKey={openingKey}
-          />
-        ))}
-        {sending ? (
-          <div style={{ padding: '8px 4px', color: '#8c8c8c', fontSize: 12 }}>
-            <Spin size="small" /> 正在检索知识库并生成回答…
-          </div>
-        ) : null}
+      <div
+        ref={listRef}
+        style={{
+          flex: 1,
+          overflow: 'auto',
+          padding: isWorkbench ? '16px 20px' : 12,
+          background: '#fafbfc',
+        }}
+      >
+        {/* 工作台里消息区限宽居中：满屏宽的一行字在实际 27 寸屏上没法读 */}
+        <div style={{ maxWidth: isWorkbench ? 860 : undefined, margin: '0 auto' }}>
+          {messages.length === 0 ? <Empty description="还没有对话" /> : null}
+          {messages.map((m) => (
+            <MessageBubble
+              key={m.id}
+              msg={m}
+              onCitationClick={openCitation}
+              onCitationTrace={openTrace}
+              openingKey={openingKey}
+            />
+          ))}
+          {sending ? (
+            <div style={{ padding: '8px 4px', color: '#8c8c8c', fontSize: 12 }}>
+              <Spin size="small" /> 正在检索知识库并生成回答…
+            </div>
+          ) : null}
+        </div>
       </div>
 
       {/* 输入区 */}
-      <div style={{ padding: 8, borderTop: '1px solid #f0f0f0', background: '#fff' }}>
-        <Space.Compact style={{ width: '100%' }}>
-          <Input.TextArea
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder="就当前范围提问，例如：这个项目的合同金额和付款节点是什么？"
-            autoSize={{ minRows: 1, maxRows: 4 }}
-            onPressEnter={(e) => {
-              // Enter 发送，Shift+Enter 换行（与主流问答窗一致）
-              if (!e.shiftKey) {
-                e.preventDefault();
-                void send();
-              }
-            }}
-            disabled={sending}
-          />
-          <Button
-            type="primary"
-            icon={<SendOutlined />}
-            onClick={() => void send()}
-            loading={sending}
-            disabled={!input.trim()}
-          >
-            发送
-          </Button>
-        </Space.Compact>
-        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-          答案只来自知识库原文与系统数据；查不到会明确说"未找到"。
-        </Typography.Text>
+      <div
+        style={{
+          padding: isWorkbench ? '10px 20px' : 8,
+          borderTop: '1px solid #f0f0f0',
+          background: '#fff',
+        }}
+      >
+        <div style={{ maxWidth: isWorkbench ? 860 : undefined, margin: '0 auto' }}>
+          <Space.Compact style={{ width: '100%' }}>
+            <Input.TextArea
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder="就当前范围提问，例如：这个项目的合同金额和付款节点是什么？"
+              autoSize={{ minRows: 1, maxRows: 4 }}
+              onPressEnter={(e) => {
+                // Enter 发送，Shift+Enter 换行（与主流问答窗一致）
+                if (!e.shiftKey) {
+                  e.preventDefault();
+                  void send();
+                }
+              }}
+              disabled={sending}
+            />
+            <Button
+              type="primary"
+              icon={<SendOutlined />}
+              onClick={() => void send()}
+              loading={sending}
+              disabled={!input.trim()}
+            >
+              发送
+            </Button>
+          </Space.Compact>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            答案只来自知识库原文与系统数据；查不到会明确说"未找到"。
+          </Typography.Text>
+        </div>
       </div>
 
       {/* 引用预览：就地打开，不跳页、不打断当前范围与对话 */}
@@ -488,7 +591,7 @@ export default function AiChatPanel({ scope, scopeKey, height }: Props) {
                       size="small"
                       type="link"
                       style={{ padding: 0, marginTop: 8 }}
-                      onClick={() => restoreHistory(row)}
+                      onClick={() => void restoreHistory(row)}
                     >
                       载入到对话，继续追问 →
                     </Button>
@@ -590,7 +693,14 @@ function SystemDataBlock({ data }: { data: AiSystemDatum[] }) {
   );
 }
 
-function MessageBubble({
+/**
+ * 单条消息气泡。
+ *
+ * <p>**导出**是有意的：`/ai` 的「问答留痕」页要把一条历史记录渲染成同样的气泡，
+ * 而"引用可点击、可溯源"的语义必须与对话里一模一样——复制一份实现迟早会走样
+ * （历史上就出现过"历史里出处点不开"）。所以留痕页复用这个组件，不另写渲染。
+ */
+export function MessageBubble({
   msg,
   onCitationClick,
   onCitationTrace,

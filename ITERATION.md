@@ -4,612 +4,126 @@
 
 ## 项目速览
 
-| 项 | 内容 - **提交**：`9914a24`
-
-### code-1.26 — 附件删除级联清理 AI 产物（2026-11-03）
-
-- **场景**：合同更新 = 删旧附件 + 传新附件重新解析。旧附件伪删除后，其解析产物（OS 切片、work/docs）
-  原来没有任何级联清理。
-- **影响评估（先说结论）**：**问答不会因此出错**——检索作用域按 `ai_index_status=READY 且 ai_doc_id 非空`
-  的**存活附件**解析（AiScopeResolver:115），已删附件的 doc_id 不进检索范围，不会召回旧版本导致幻觉；
-  但有三处脏：① OS 里旧切片永久残留；② 文档库列表显示孤儿文档（点开即"出处已查不到"，现场已复现）；
-  ③ force reindex 时孤儿 doc 反复重建。
-- **修复**：
-  - AI 侧：`DocumentController.delete` 级联清理——work/docs 删除后同时 `delete_by_query` 该 doc 的
-    OS 切片 + 删向量缓存文件（两步 best-effort，失败返回 warning 不阻断）；
-  - 主系统侧：`AttachmentController.delete` 伪删除后级联调 `AiDocumentService.delete(aiDocId)`
-    （best-effort，AI 不可达不阻断）；级联时附件已伪删除，AI 侧按 docId 反查不到附件 →
-    恰好命中既有的"孤儿清理"分支放行，语义自洽。
-- **删除策略全表盘点**（哪些伪删除、哪些物理）：
-
-  | 表 | 删除方式 | 理由 / 备注 |
-  | --- | --- | --- |
-  | project / project_phase / project_overview / contract / project_contract / payment / project_division | **伪删除** | 业务主档，关联历史与审计，误删可恢复 |
-  | sys_user | **伪删除** | 登录/操作日志按 user_id 关联，审计要求可追溯 |
-  | dict_item / phase_template / phase_tpl | **伪删除** | 历史数据要能解析字典/模板含义 |
-  | **attachment** | **伪删除** | 合同类文档有保留期合规要求；物理文件保留不删；AI 产物级联清理（本轮新增） |
-  | attachment_upload_task / attachment_ai_task | **伪删除** | 解析任务审计（谁触发/何时/结果），attachment_ai_task 还是双机领取的事实源 |
-  | ai_pipeline_stage | **伪删除** | 流水线审计 |
-  | ai_pipeline_artifact / ai_pipeline_event | **只追加，不删** | 事件流/产物证据，审计数据不允许改删（无 deleted 字段，物理上也没有删除入口） |
-  | ai_ask_log | **只追加，不删** | 问答审计（谁/何时/问什么/当时范围），合规保留 |
-  | operate_log | **只追加，不删** | 操作审计 |
-  | user_project | **物理删除** | 分配关系无留痕价值（操作日志已记录变更）；且唯一索引 (user_id, project_id) 会被逻辑删除行占位，物理删才可重复分配 |
-  | OS pm-ai-chunks 切片 / work/* 产物 | **物理删除（级联）** | 检索缓存与可重建物，不是业务数据；附件删除时级联清理（本轮新增） |
-
-  一句话口径：**业务与审计 = 伪删除或只追加；关联关系与检索产物 = 物理删除**。
-- **验证**：`mvn compile`（backend/ai-backend）✅；级联行为以出包部署后为准（删一个已解析附件 →
-  OS 切片应减少、文档库列表不再显示）。
-- **提交**：`b3b1677`
-
-### code-1.27 — 删除链路测试 + 向量知识库架构评估（2026-11-04）
-
-- **任务 1（附件删除模拟测试）**：新增 `AttachmentDeleteCascadeTest`（Mockito 编排测试，6 用例）：
-  三层级联都执行 / 物理文件失败不阻断且 AI 级联仍执行 / AI 失败不阻断 / 无 aiDocId 不触发 AI /
-  404 不触碰存储与 AI / 文件缺失返回 false 流程照常；`LocalAttachmentStorageTest` 补 delete 用例
-  （存在→true 且文件消失 / 不存在→false / 路径穿越拒绝）；既有测试补 `AttachmentStorage.delete` 桩。
-  **26/26 通过**。线上是 v3.7.8（无级联代码），部署 v3.7.9 后行为与测试一致。
-- **任务 2+3（架构调研与评估）**：产出 `docs/向量知识库架构评估与优化路线.md`（6 来源交叉调研），核心结论：
-  - **骨架合规**：五环节与主流逐项对照后，识别/清洗/向量化/治理四项达标（清洗留痕与 RBAC 前置过滤优于多数实现）；
-  - **三大差距**：① 评估体系缺失（golden dataset / recall 基线 / 回归）——主流共识"没有评估就没有调优"，
-    也是切分改进（P4）开不了的根本原因；② 切分仍 legacy（主流公认固定字数切分是 RAG 失败首因，
-    改进版已实现待基线）；③ 问答的结构化数据访问靠预定义 biz_query 模板——已是 Agentic 形态雏形
-    （AI tool-call 查库 + 审计），与主流差在模板覆盖与语义层，不建议放开自由 NL2SQL（政府库合规风险）；
-  - **领先点**：RBAC 前置过滤 + scope_token + security_level 字段 + 全量审计——主流警告"向量库是
-    语义影子副本、多数实现不设防"，本系统在 day one 就做了；
-  - **优化路线 P1~P7**：P1 评估体系（最优先）→ P3 解析产物持久化 → P4 切分改进 → P5 结构化问答增强
-    （扩 biz_query 模板 / 受限 NL2SQL / 检索自校验）→ P6 检索精调（RRF / 引用核验）→ P7 OS 生产化。
-- **验证**：mvn test（4 类 26 用例）✅、check-docs ✅。
-- **提交**：`cfc9ea5`
-- **提交**：`cfc9ea5`
-
-### code-1.28 — RAG 优化六问：可行性分析与改造方案（2026-11-04）
-
-产出 `docs/RAG优化六问可行性分析与改造方案.md`。六个问题的核心结论：
-
-1. **评估体系**：= golden dataset（30~200 条问题+答案+**引用页码标注**）+ 跑批脚本 + 指标
-   （recall@5 / MRR@10 / faithfulness / 引用准确率 / 拒答正确率）+ 回归门槛（CI 阻断）；
-   企业方案 ragas / deepeval / LangSmith；本项目 2~3 人天（标注 0.5~1 天 + 脚本 1~1.5 天 + CI 0.5 天）。
-2. **切分现状（实测 87 env）**：`AI_CHUNK_IMPROVED=false` **未开启**（legacy 500 字切分生效，表格会被截断）；
-   基线 = 同一批 QA 跑 recall@5/MRR@10/faithfulness，切 improved + force reindex 后对比，
-   **只升不降（或降 ≤2pp）** 为达标。
-3. **bbox 布局分析**：版面检测给每块 label+bbox（title/paragraph/table/figure/header/footer/seal）；
-   **实测发现平台 OCR 已返回 blocks（label+bbox），已存进 work/docs 的 PageInfo.blocks，但清洗/切分从未使用**
-   （BlockRef 缺行文本/行号映射）。补上后可做：块级表格整块（不依赖竖线）、块级页眉页脚剔除
-   （比跨页重复行更准）、行归属与阅读顺序。工作量 3~5 人天。
-4. **RRF**：**不能纯配置**——现状融合在应用层硬编码为"向量榜 + 关键词榜前 recall/2 的串行拼接"，
-   语义分与字面分量纲不同直接并列会导致向量永远优先；OS 侧 hybrid 只影响召回。
-   需改代码（融合方法 + AiSettings 加 RRF_K/权重三项）+ 基线回归，约 1~1.5 人天。
-5. **引用核验与置信度**：复用现有 `vec.rerank()`（把答案句子当 query、引用切片当候选打分），
-   **不引入新模型**；每条引用 1 次、批量 1 调用，一次问答 +0.2~0.5s，可异步；低分标"弱引用"（黄色提示），
-   全弱/空检索扩展拒答。代码 1~1.5 人天。
-6. **biz_query 现状**：主系统 `/api/ai/query/{entity}` + AI 工具 `query_business_data`（仅主系统下发通道时注册）；
-   **AI 不直连库、不生成 SQL**；entity 只有 projects/contracts/payments/stats 四个（过滤 + limit≤100 + 预定义
-   stats 口径）；留痕进 ai_ask_log。优化顺序：扩 stats 口径（每个 0.5 天）→ 扩 entity（attachments/phases/divisions）
-   → 工具描述语义层 → 检索自校验 → 受限 NL2SQL（最后评估，政府库合规风险）。
-
-- **汇总改造顺序**：A 评估体系 → B 切分+bbox → C RRF → D stats/entity 扩充 → E 引用核验 → F 自校验 → G 受限 NL2SQL（需评审）。
-- **待用户确认 4 点**：① recall@5 验收门槛（业界 0.85）；② bbox 是否本期做（文本型 PDF 为主可先跳过）；
-  ③ 弱引用标黄提示是否可接受；④ 政府库是否允许只读从库 SELECT-only 的 NL2SQL。
-- **验证**：check-docs ✅（文档类交付，无代码改动）。
-- **提交**：`24d46b4`
-- **提交**：`24d46b4`
-
-### code-1.29 — 评估体系落地：30 条真实问答测试集草案（2026-11-04）
-
-- **做法**：从 87 上两个已完成解析的附件（概算批复 7 页 / 施工合同 30 页）拉取真实页文本，
-  按页出题并标注**预期页码**（recall@5 的判定依据），共 34 条：
-  fact 8 / table 10 / clause 8 / cross_page 3 / refusal 3 / biz_query 2（结构化题待定）。
-- **覆盖设计**：表格题占 10 条（概算金额表、合同金额与四期付款）——**专门用于验证切分改进**（legacy 500 字会切断表格）；
-  跨页题 3 条验证重叠/父子块；拒答题 3 条（质保金/项目经理/上线日期，文档均未提及）验证拒答正确率。
-- **产出**：`ai-backend/eval/qa-checklist.md`（人读：类型/问题/预期文件/页码/参考要点/验收门槛）、
-  `ai-backend/eval/smoke-30.json`（机器可读，`status=draft-pending-user-confirmation`）。
-- **门槛定稿（用户确认）**：recall@5 **0.8**、MRR@10 0.7、faithfulness 0.9、拒答正确率 0.8、引用准确率 0.9。
-- **其余三个决策**：bbox 布局分析**先试点**（同批 QA 对比开/关的 recall 与表格题表现，提升不明显不启用）；
-  弱引用**标黄**显示；内网 + 本地千问模型环境下**可开放库读取**（仍坚持只读 + SELECT-only + 白名单 + 超时熔断）。
-- **待用户确认的细节**：① 是否删除含敏感信息的题（#7 甲方统一社会信用代码）；② #19 四期付款的第一/四期比例待原文核对；
-  ③ #33/#34 结构化题保留与否。确认后：JSON status 改 confirmed → 写跑批脚本 → 跑现有基线 → 开切分改进对照。
-- **验证**：JSON 可解析、34 条结构与类型统计正确；check-docs ✅。
-- **提交**：`9176801`
-- **提交**：`9176801`
-
-### code-1.30 — 测试集定稿 36 条 + 附件与数据库融合问答方案（2026-11-04）
-
-- **用户质疑核查（合同付款与质保）**：对 57b34440 全文检索「质保/预付款/第一期/10%」后确认——
-  PDF 原文四期付款为 **30%（¥11,176,890）/ 40%（¥14,902,520）/ 20%（¥7,451,260）/ 剩余款项**，
-  与解析文本一致、**无内容遗漏**；用户记忆中的「10% 质保金」实际是 **4.4 条履约保函**（¥3,725,630，
-  决算审计后 10 个工作日内提供），合同**没有质保金条款**（只有 8.2 条质保期硬/软各 3 年）。
-  处理：#30 从「纯拒答」改为 **trap 陷阱题**（正解 = 指出无质保金条款 + 履约保函 10% + 质保期 3 年），
-  新增 #35 履约保函金额与时限、#36 质保期起算；JSON 转 `status=confirmed`，共 36 条
-  （fact 8 / table 11 / clause 9 / cross_page 3 / trap 1 / refusal 2 / biz_query 2）。
-- **解析精度实测（两个真实缺陷核实）**：
-  - 页码：`page_no` 1~30 完整，引用页码链路正常（此前误判为 null 是读错了字段名 `pageNo`）；
-  - **LaTeX 装饰噪声**：全文 26 处 `$ \underline{\text{...}} $`（集中在 p3/4/7/8/9/10/11/20/26），
-    公司名、金额、百分数被包裹（如 `$ \underline{30} $%`、`$ \underline{¥37,310,560.00} $`）——
-    LLM 读数字时需"解毒"，关键词召回也会引入 `underline`/`text` 噪声词。
-    **提案清洗规则 c9「LaTeX 装饰剥离」**（正则 `\$\s*\\underline\{(?:\\text\{)?([^}$]*)...` → 保留内容），
-    确定性、可单测、可留痕；建议随下一次清洗规则迭代加入（本次仅提案，未实现）。
-- **结构化题可用性**：实测项目 66 原无合同/付款数据（biz_query 必答"查不到"），已通过 API 灌入演示数据——
-  合同 105（37,256,300 元、两家供应商、甲方龙华区卫健局、2022-12-01 签订）+ 四期付款 271~274
-  （PREPAY/FIRST_ACCEPT/FINAL_ACCEPT/WARRANTY，金额按合同比例）。#33/#34 已启用。
-- **融合方案**：新增 `docs/附件与数据库融合问答方案.md`——四层设计：
-  L1 语义路由（工具描述补"涉及金额/进度/统计优先调 biz_query"）、L2 混合引用（`dataRefs` + 前端独立样式 + 审计）、
-  L3 冲突与口径（同一字段附件与库内不一致时**以库为准并提示差异**；stats 口径字典化）、
-  L4 受限 NL2SQL（用户已确认内网可开库读：只读从库 + SELECT-only + 表列白名单 + LIMIT≤200 + 5s 超时 + 全量审计 +
-  候选 SQL 由主系统校验执行）。落地 S1~S5（S1 扩 stats 口径与工具描述、S2 混合引用、S3 扩 entity、S4 NL2SQL、S5 跨源评估题）。
-- **验证**：JSON 36 条可解析、类型统计正确；项目 66 contracts/payments 接口返回灌入数据；check-docs ✅。
-- **提交**：`c29fb0f`
-- **提交**：`c29fb0f`
-
-### code-1.31 — 清洗规则 c9~c11 + 评估链路（2026-11-04）
-
-- **调研对照（市面常见 PDF/OCR 清理规则）**：软换行合并、连字符拆词、跨页页眉页脚、纯页码行、空白/零宽、
-  表格结构、编码归一（含连字 ﬁ/ﬂ）、水印、LaTeX/OCR 标记残留、装饰分隔线、目录行。逐条对照后，
-  已有 c1~c8 覆盖前 8 类；**缺失的三类**本轮补齐：
-  - **c9 LaTeX 装饰剥离**：`$ underline{text{X}} $` → X（实测施工合同 26 处：公司名/30%/金额被包裹），
-    表格块内也处理（金额 LaTeX 就在表格里）；**刻意用字符串解析而非正则**——Java 源码里不能出现「反斜杠+u」
-    组合（javac 词法前扫描，注释与字符串都算），LaTeX 命令恰好以反斜杠开头；
-  - **c10 软连字符与连字归一**：U+00AD 删除、U+FB00~FB06（ﬀ/ﬁ/ﬂ/ﬃ/ﬄ/st）拆开——只做这两类，不做全量 NFKC；
-  - **c11 装饰分隔行清理**：整行仅 `————`/`***`/`===`/`◆◆◆` 等且长度≥3 删除；表格块内跳过（`|---|---|` 是结构）。
-- **配置语义修正**：默认规则清单原为硬编码 `c1,c2,c3,c4,c5,c6,c7`（`application.yml` 与 `AiSettings`），
-  导致**新增规则必须改配置才生效**，与 `defaultEnabled()` 的设计矛盾。已改为**默认空**——空则自动启用所有
-  `defaultEnabled` 规则；显式列出时只开列出的（c8 水印仍默认关）。87 的 `.env` 同步为显式清单
-  `c1,c2,c3,c4,c5,c6,c7,c9,c10,c11`，并把 `AI_PIPELINE_CLEAN_REV` 由 1 递增为 **2**（规则变化必须换 rev，
-  否则 reindex 幂等会复用旧结果）。
-- **评估链路（"开始跑"的前提）**：
-  - AI 新增 `POST /admin/search`（运维面，与 `/admin/reindex` 同类）：入参 `{query, docIds, topK}`，
-    返回 top-k 命中的 `doc_id/page_no/chunk_key/score/keyword_score/vector_score/is_table/text摘要`——
-    recall@5/MRR 必须看到"召回了哪些切片"，而 `/chat` 只给最终引用；
-  - 新增 `scripts/eval-run.mjs`：读 `smoke-30.json`，检索侧算 recall@5/MRR（按 `expected_pages` 比对），
-    问答侧算答案命中（answer_key 关键 token 覆盖率）/ 拒答正确 / 陷阱题正确 / 引用准确率，
-    汇总打表 + 结果落盘 `ai-backend/eval/results/run-<时间>.json`；支持 `--only-search` / `--only-answer` /
-    `--main` / `--ai` 参数（用于切分/清洗改动的前后对照）。
-- **验证**：mvn test 全量 **303 通过**（含新增 c9/c10/c11 正反例 3 条与既有 21 条清洗用例）；
-  `CleanRulesTest` 21/21、`AiSettingsBindingTest` 4/4、`TextCleanerTest` 7/7。
-- **发布物**：`dist/pm-ai-release-v1.2.8/`（124.9MB，含 v1.2.7 的删除级联 + 本轮规则与端点）。
-  **待用户确认后部署**（需重启 AI 容器 + force reindex，问答中断约 1~2 分钟）。
-- **提交**：`ed0d330`
-- **提交**：`ed0d330`
-
-### code-1.32 — 配置治理与环境变量收敛方案（2026-11-04）
-
-产出 `docs/配置治理与环境变量收敛方案.md`。
-
-- **用户批评的评审结论**：
-  - 代码形态没问题：`CleanRule` 接口 + `CleanRules.ALL` 有序列表 = 责任链等价实现（顺序即链、每环独立可测、逐环留痕），
-    **装饰器不适用**（清洗是顺序文本变换，包裹只会增加间接层；经典 Handler 链反而丢失"顺序可见性"这一关键设计信息）；
-  - 真问题：**启用集合由 `AI_CLEAN_RULES` 决定**——规则清单是算法组成（代码契约），不该由运维字符串配置。
-    修正方向：回 `defaultEnabled()`；env 只留总开关；要"关某条"用代码 preset 而非手写 id 串。
-- **env 实测规模**：AI 侧 **91 项**（45 个 AI_*、14 个 AI_GATE_*、11 个超时、9 个 OCR、8 个 VEC、7 个 OPENSEARCH、5 个 MODEL_RETRY），
-  主系统 24 项（健康）。四分：**必填 15**（连接/凭据/端口/模型名）/ **可调应收敛 35**（超时/并发/重试/闸门/批次）/
-  **代码契约 10**（规则清单、chunk_key 形态、三个 rev）/ **内部细节外泄 10**（DPI、水印像素、扫描阈值、向量维度）。
-- **目标四层模型**：L0 代码常量（rev/规则顺序/表格保护/解析阈值）→ L1 环境凭据（~15）→ L2 运行策略（`config/tuning.yml` 集中，
-  env 留 ~8 个覆盖点）→ L3 feature flag（`features.yml`，带"默认值+生效条件+复核时间"）。env 目标 **~25 项**。
-- **迁移清单**：删除 8 类（`AI_CLEAN_RULES`、`CHUNK_KEY_FORMAT`、`PARSE/CLEAN/CHUNK_REV`、`OCR_SEAL*`、`OCR_PLATFORM_*`、
-  `SCANNED_CHAR_THRESHOLD`、`VEC_EMBED_DIMENSIONS`）；合并 5 组（超时 11→1 覆盖点、并发 4→倍率、重试 5→一段、闸门 14→`AI_GATE_ENABLED`、批次 2）；
-  保留 L1/L3 与少量需按文档集调的粒度参数。
-- **与后续落地衔接**：L1~L4 / S1~S5 **全部处于"方案已定、代码未动"**；唯一推进的是评估体系（测试集 36 条 + `/admin/search` + 跑批脚本，
-  **基线未跑**待部署）。明确指出 **做 L4 受限 NL2SQL 之前必须先完成 C0/C1 分层**，否则凭证与策略混在一起、再叠 8 个 env。
-- **实施计划**：C0（半天，规则清单与 rev 回代码——本次批评的直接回应）/ C1（1 天，策略集中 `tuning.yml`）/ C2（半天，删内部细节）/
-  C3（半天，features.yml + 样例瘦身）/ C4（pm.sh 加 config-check）。建议先做 C0。
-- **C0 的一个前置约束（已识别）**：rev 固定为代码常量后，常量值必须与线上当前值一致（线上 CLEAN_REV 刚改为 2 且尚未 reindex），
-  否则新旧切片版本错乱——C0 落地时需把代码常量设为 2 并同步部署顺序。
-- **验证**：文档交付（未改代码）；check-docs ✅。
-- **提交**：`13a12e8`
-- **提交**：`13a12e8`
-
-### code-1.33 — 清洗规则语义化命名 + env 契约类收敛（2026-11-04）
-
-- **命名整改（用户要求：严格按阿里巴巴 Java 开发规范，禁止 C1/C7 这类编号命名）**：
-  - 类名 11 个：`C1HeaderFooter`→`HeaderFooterRemovalRule`、`C2PageNumber`→`PageNumberRemovalRule`、
-    `C3Whitespace`→`WhitespaceNormalizeRule`、`C4LineMerge`→`BrokenLineMergeRule`、`C5Table`→`TableBlockMarkingRule`、
-    `C6ParagraphDedup`→`ParagraphDedupeRule`、`C7Encoding`→`EncodingNormalizeRule`、`C8Watermark`→`WatermarkRemovalRule`、
-    `C9LatexDecorate`→`LatexDecorationStripRule`、`C10Ligature`→`LigatureNormalizeRule`、`C11Decorative`→`DecorativeLineRemovalRule`；
-  - 规则 id 同步语义化（kebab-case）：`header-footer` / `page-number` / `whitespace` / `line-merge` / `table` /
-    `dedupe` / `encoding` / `watermark` / `latex` / `ligature` / `decorative`——它们会进 `rules_fired` 指标标签与
-    `clean_diff.rule` 字段，语义化后运维/审计能直接读懂；
-  - `@DisplayName` 同步（"C1 正例"→"页眉页脚 正例"）；
-  - **影响面**：历史 clean_diff 里仍是 `c1~c11`（映射表见文档 §9.2）；监控看板标签需改（已列入注意事项）。
-- **env 契约类收敛（91 → 79 项，业务零影响）**：
-  - 删除 12 个键：`AI_PIPELINE_CHUNK_KEY_FORMAT`、`AI_PIPELINE_PARSE_REV/CLEAN_REV/CHUNK_REV`、`AI_CLEAN_RULES`、
-    `OCR_SEAL`/`OCR_SEAL_MIN_PIXELS`、`OCR_PLATFORM_DPI/FORMAT/QUALITY`、`SCANNED_CHAR_THRESHOLD`、`VEC_EMBED_DIMENSIONS`；
-  - **做法**只删「绑定占位符」（yml 的 `${ENV:default}`），Java 字段与读取路径一行未改 → 行为不变；
-    默认值与线上实际值对齐（`cleanRev` 由 0 常量化为 **2**，即 87 已设的值）；
-  - 三处同步：`application.yml`（删 11 行绑定）、`ai-backend/.env.example`（删 12 行 + 顶部加"配置分层"说明）、
-    87 的 `ai/.env`（删 12 行，备份 `.env.bak-*`）；
-  - 测试更新 3 处断言（binding 默认值、stage-report 的 clean_rev、规则 id 串）→ **全量 303 通过**。
-- **后续注意事项已写入文档 §9.3**（6 条）：rev 成代码契约（改算法必须发版递增）、历史映射、看板标签、
-  C1 策略集中未做（做 NL2SQL 前必须完成）、残留键不报错但不生效、备份保留策略。
-- **提交**：`7915136`
-- **提交**：`7915136`
-
-### code-1.34 — 首次部署 + 评估基线（2026-11-04）
-
-- **部署**（用户确认后执行）：
-  - 87：AI `v1.2.9` → 发现 `/admin/search` 触发闸门 H1（检索要调 embed 但未持 L1 permit）→ 修 `SearchController`
-    （`gate.admitInteractive` + finally 释放）→ `v1.2.10`；主系统 `v3.7.9`（V17 已执行，17 个脚本）；
-  - 86：主系统 `v3.7.9`（V17 跳过 ✓），AI 仍指向 87（`aiServiceBaseUrl=http://10.254.208.87:8100`，documentCount=2）；
-  - `force reindex`（clean_rev=2）：2 文档 → **48 切片**（清洗从 50 → 48），清理旧 clean_rev=1 共 13 条 → 索引 48 条全为 rev=2。
-- **基线结果（legacy 切分 + 清洗 rev=2）**：
-
-  | 指标 | 值 | 门槛 | 判定 |
-  | --- | --- | --- | --- |
-  | recall@5 | **1.000** | 0.8 | ✅ |
-  | MRR@10 | **0.901** | 0.7 | ✅ |
-  | 答案命中（faithfulness 代理） | **1.000** | 0.9 | ✅ |
-  | 拒答正确率 | **1.000** | 0.8 | ✅ |
-  | 陷阱题正确率 | **1.000** | — | ✅ |
-  | 引用准确率 | **1.000** | 0.9 | ✅ |
-
-  基线报告固化：`ai-backend/eval/results/baseline-legacy-chunking.json`（跑批明细 `run-*.json` 不入库，见 .gitignore）。
-- **跑批脚本的两次校准（如实记录，因为直接影响结论可信度）**：
-  1. **串行改并发**：原实现 36 题串行、每题一次 LLM 生成 → 5~10 分钟；改并发池（默认 2，与 rerank 在飞上限 2 对齐，
-     并发 4 会撞「模型 rerank 繁忙」被拒）；检索侧 34 题 68s 完成。
-  2. **判分口径校正**：原实现要求"中文长串精确命中 60%"——模型改写表述（"一式捌份"→"一式捌（8）份"）就被判错，
-     首轮报 5 题失败、人工复核 **5/5 全对**。新口径：**以数字/期间/编号为主判据（覆盖率 ≥0.8，含中文数字映射
-     捌/肆/贰→8/4/2、万分之一→0.01%）**，无数字的定性题用 2 字实体命中 ≥40%；并修掉"存盘只留 160 字答案"
-     导致长答案关键数字被截断的问题（改为存全文、仅控制台截断）。校准后答案命中率 0.848 → **1.000**。
-  - 新增 `--rejudge <results.json>`：离线重判（不重复调用接口），用于判分规则演进后复算历史报告。
-- **测试集 3 处页码修正**（核对 work/docs 实际页码）：#35 履约保函 8→**9**、#36 质保期 9→**15**、#30 陷阱题 → **9**。
-- **结论**：基线全项达标，说明"新清洗规则 + legacy 切分 + 当前检索链路"在 36 条真实问答上表现良好；
-  下一步（第 3 步）开 `AI_CHUNK_IMPROVED=true` 做同一批对照，验证表格题是否进一步提升。
-- **提交**：`3072a7a`
-- **提交**：
-
-### code-1.35 — 切分改进对照实验（2026-11-04）
-
-- **实验设计**：同一批测试集，仅改变 `AI_CHUNK_IMPROVED`（legacy 500 字切分 vs 结构感知+表格整块+0.12 重叠+父子块）。
-  切法改变 → 切片键变化 → **必须清空索引重建**（不能混存）：`_delete_by_query match_all` → `force reindex`。
-- **结果**：
-
-  | 指标 | legacy（48 切片） | improved（186 切片） |
-  | --- | --- | --- |
-  | recall@5 | 1.000 | 1.000 |
-  | MRR@10 | 0.901 | 0.893 |
-  | 答案命中 | 1.000 | 1.000 |
-  | 拒答 / 陷阱 / 引用准确率 | 1.000 | 1.000 |
-  | 检索耗时（34 题） | 68s | 35.5s |
-
-- **补做的 3 道"难题"仍无法区分**（两种切法 3/3 全对）：#37 项目总投资汇总（需读表格末行并跨行相加）、
-  #38 第三方测评费费率（细粒度表格行）、#39 履约保函有效期（条款长句，易与质保期混淆）。
-- **结论与决策**：
-  - 切分改进**在当前文档集与测试集上无可测量收益**；切片数 ×3.9 意味着 embed 成本、索引体积、检索候选都放大；
-  - **维持 legacy**（已切回并重建，48 切片），改进切分保留为可选开关，等真实难题出现或文档集扩大再评估；
-  - **更重要的发现**：39 题基线全项满分 → 这套测试集**只能防回归，不能区分优化**。要指导调优需补"难题集"
-    （多文档对比、数值精确对比、跨文档推理）或采集真实用户提问，这是评估体系下一阶段的工作。
-- **同时改进**：跑批脚本加 `--ids`（只跑指定题号，用于快速对照）；测试集扩到 39 条。
-- **验证**：`check-docs` ✅；线上已恢复 legacy + clean_rev=2 + 48 切片。
-- **提交**：`77eae46`
-
-### code-1.36 — L1 语义路由 + S1 扩 stats 口径（2026-11-04）
-
-- **现状核查**：`query_business_data` 的工具描述其实已写明"项目/合同/付款/统计这类事实必须用它、不得推测"——
-  **L1 的语义路由基本已具备**，真正短板是 **stats 只有 3 个口径**（阶段附件数/类型分布/年度金额），
-  用户高频的"合同总额多少 / 付了多少 / 执行率 / 有几个在建"都查不到。
-- **S1 实现（主系统）**：`AiQueryEntity` 加 3 个 kind 常量与枚举值；`AiQueryService` 加 3 个实现：
-  - `contract_amount_total`：范围内可见合同（`contractLinkService.visibleContractIds`）金额合计 + 合同数，
-    **按合同主键去重**（一份合同覆盖多个项目时不重复计入）；
-  - `payment_progress`：合同总额、已付（`payment.paid_amount` 之和）、未付、**执行率**（已付÷合同金额×100，
-    合同为 0 时返回 null 不臆造）、付款节点数与未付节点数；
-  - `project_status_count`：按 `project.status` 计数并附中文标签（进行中/已完结/暂停/中止）；
-  - 每条都带 `caliber`（口径人话说明）、`data_time`、`scope`——模型必须原话转述。
-- **L1 实现（AI 侧）**：`Tools.BIZ_QUERY_SCHEMA` 的 kind 清单补齐三个新口径，并新增判定规则：
-  「问题涉及合计/总额/一共多少钱/付了多少/执行率/有几个项目在建这类**可由系统精确计算**的值时，
-  **先用 stats 对应 kind**，不要用附件条文自行累加或推算；附件只用来解释口径与条款依据」。
-- **线上验证（v3.7.10 + v1.2.11，两台已部署）**：
-
-  | 提问 | 回答 | 判定 |
-  | --- | --- | --- |
-  | 合同总额、已付款、资金执行率 | ¥37,256,300 / 0 元 / 0.0%，附 4 个未付节点与口径说明 | ✅ |
-  | 当前有几个进行中的项目 | 1 个（RUN），并列出该项目完整摘要 | ✅ |
-  | 合同金额合计 | ¥37,256,300（共 1 份合同），**并援引合同原文说明"与系统登记金额一致"** | ✅ |
-
-  第三问是这次改造的价值证明：**数据（stats）+ 附件（原文）在同一答案里互证**，正是"综合数据库与附件"的目标形态。
-- **回归**：39 题全绿——recall@5 1.000、答案命中 1.000、拒答 1.000、陷阱 1.000、引用准确率 1.000，MRR 0.895。
-- **提交**：`1ba7556`
-
-
-### code-1.37 — L2 混合引用接通 + 无状态化方案（2026-11-04）
-
-- **L2 混合引用（原以为已完成，实际后端是空实现）**：前端 `SystemDataBlock`（"来自系统数据"区块）早已存在，
-  但 `AiAnswerAdapter.systemData()` 是 `return List.of()`（注释写着 P0 占位）。本轮接通：
-  - AI 侧 `ToolAgent.ToolTrace` 增加 `result` 字段（**仅** `query_business_data` 保留结构化结果，
-    检索类工具不保留——原文已在 citations 里，避免大响应体）；`toMap()` 输出 `data`；
-  - 主系统 `systemData()`：从工具轨迹里取受控查询结果，单行结果**逐字段拆成 label-value**
-    （字段中文名映射如 contractAmountTotal→合同总额），多行结果给"N 条记录"，
-    并附口径（caliber）、数据时间、授权范围；单位按字段类型（比率 %／计数 个／文本无单位）。
-  - **线上验证（v3.7.11 / v1.2.12，两台已部署）**：问"合同总额、已付款、资金执行率"，
-    响应 `systemData` 回传 **7 条**：合同总额 37,256,300 元、已付款 0 元、未付款 37,256,300 元、
-    资金执行率 0.0%、付款节点数 4、未付节点数 4、合同名称——与附件引用并列展示，互证成立。
-  - 单位映射小缺陷（节点数曾显示"元"）已修，**留在 v3.7.12 本地待发版**，不为此单独重启。
-- **AI 无状态化方案**：产出 `docs/AI服务无状态化与真负载均衡改造方案.md`，核心结论：
-  - **粘性路由解决不了数据隔离**：检索候选来自本机 `work/docs`（`loadChunks` → `docStore.allDocs()`），
-    本机没有该文档就不会进候选，OS 召回的 key 也会被丢弃；
-  - 必须做四项改造：**A 解析产物持久化**（写 OS `pm-ai-docs`，读路径改共享层）/
-    **B 检索候选 OS 驱动**（不再回填本地文本）/ **C 任务状态去本地**（以主系统库为事实源）/
-    **D doc_id 内容哈希派生**（防重复解析产生多份）；
-  - 工作量 **3.5~4.5 人天 + 2 次基线回归**；A 与 B 作为一批（带 `AI_RETRIEVAL_SOURCE` 开关可回退），
-    C/D 作为第二批；**在此之前双机形态应保持"AI 单实例 + 主系统双实例"**；
-  - 验收：跨实例可见（87 解析的文档、只用 86 副本提问能命中）+ 清空 work 后功能正常 + 基线不退化 +
-    重复上传切片数不增长 + 任务跨副本可见。
-- **发版节奏调整（用户要求）**：不再为小改动单独打包重启；单位修正等随下一批实质改动一起发。
-- **提交**：`32550a2`
-
-
-### code-1.38 — L3 冲突规则 + S3 扩 entity + S5 跨源题（2026-11-04，本地待发版）
-
-- **L3 冲突规则（提示词层）**：`Prompts.QA_BIZ_QUERY_PROMPT` 增加 **E 条**——同一事实（合同金额/付款/工期/附件数/状态）
-  在系统数据与文档原文不一致时：**以系统数据为准**并明确指出差异（"文档载明 X；系统登记 Y，以系统为准"）；
-  不得只引用文档就断言系统状态；只查了文档就不要对系统登记下结论。
-  该规则**条件拼接**（仅在主系统下发 biz_query 通道时注入）——避免没开受控查询时误导模型去调不存在的工具。
-- **S3 扩 entity（主系统 + AI 两侧）**：受控查询从 4 个实体扩到 **6 个**：
-  - `phases`：项目阶段（阶段名/状态/进度/计划完成日/**是否逾期**——逾期=计划完成日已过且非 DONE/SKIPPED），
-    filters：projectId?、status?；
-  - `attachments`：附件清单（文件名/归属类型/大小/上传时间/**解析状态 aiIndexStatus**），filters：projectId?、bizType?；
-    **按业务归属逐类查询后合并**（PROJECT 直接按项目、PROJECT_PHASE 按阶段 id、PAYMENT 按付款 id、CONTRACT 按可见合同 id），
-    而不是写一条易错的 OR——范围收敛更可靠；
-  - `AiQueryEntity` 补两个定义与字段白名单，`AiQueryService` 注入 `ProjectPhaseMapper`/`AttachmentMapper` 并实现两个方法，
-    `FilterValues` 加 `bizType()`；主系统 `AiChatService.BIZ_ENTITIES` 与 AI 侧 `Tools.BIZ_ENTITIES` 同步；
-  - 工具描述补两个实体的字段与示例（模型照着编 filters 是最容易出错的地方，清单必须给全）。
-- **S5 跨源评估题**：测试集加 #40「合同金额在合同原文与系统登记中是否一致？」（期望"一致，均为 37,256,300 元"，
-  需同时引用文档与系统数据），测试集共 **40 条**。
-- **验证**：`mvn test`（backend）`AiQueryServiceTest` **24/24 通过**；两侧 `compile` 通过；check-docs ✅。
-- **未部署（按用户要求减少重启）**：本批改动（含 v3.7.12 的单位映射修正）**攒到下次实质发版一起上**，
-  届时需要重新跑 40 题基线验证 L3/S3 的实际效果。
-- **L4（受限 NL2SQL）仍暂缓**：前置的配置分层 C1 未做，且 S1/S3 已覆盖大部分"数字类"提问；
-  待 S1/S3 效果验证后再评估是否引入。
-- **提交**：`346334d`
-
-
-### code-1.39 / code-1.40 — L4 受限 NL2SQL + 问答体验升级 + 全量发版（2026-11-04）
-
-- **L4 受限 NL2SQL**（AI 生成候选 SQL，主系统校验后执行——放开表达力、不放开放权限）：
-  - 主系统新增 `AiSqlQueryService` / `AiSqlQueryController`（`POST /api/ai/query/sql`，与受控查询同一 scope_token 鉴权链）；
-  - 安全壳七条：只读连接 / 单语句 / 禁注释 / **表白名单**（project/contract/payment/project_phase/project_division/attachment）/
-    **必须带授权范围内 project_id 字面量** / 自动 ROWNUM≤200 / 5s 超时 + 全量审计（SQL 摘要+行数+耗时写操作日志）；
-  - AI 侧新增 `query_by_sql` 工具（与 biz_query 同条件注册），描述写死安全规则，
-    **违规被拒后只允许修正一次**——与 §11「AI 不直连库」纪律一致，放开的是表达力而不是权限；
-  - 验证：预定义口径能答的问题模型优先走受控查询（正确）；"按上传时间排序取最新 2 个附件"这类
-    需要排序/聚合的问题走 SQL 通道。
-- **问答体验升级（前端）**：历史记录从"只能看"升级为「**载入到对话，继续追问**」；AI 答案加「复制」。
-- **发版**：v3.7.13 + v1.2.13 已部署两台（含 L3 冲突规则 / S3 扩 entity / S5 跨源题 / L4 / 前端升级 / v3.7.12 单位修正）。
-- **发现待查**：项目 66 的附件清单接口只返回 1 个（概算批复），施工合同附件未被 `attachments` 实体查出——
-  疑似该附件的 bizType/bizId 归属与合同 105 不一致（历史数据），待核对 attachment 表；代码按归属查询逻辑正确。
-- **验证**：`AiQueryServiceTest` 24/24、`AiChatServiceTest` 13/13、两侧 compile、tsc 无错、40 题回归（见 run 记录）。
-- **提交**：`f3769cc`（L4+前端）、发版部署完成。
-
-
-### code-1.41/1.42 — 附件归属治理（V18/V19）+ 检索恢复（2026-11-04）
-
-- **根因定案**：问答 scope 丢失文档 =  的条件拼接为「(project_id IN 子树) **AND** (四类 bizType/bizId 展开)」——施工合同附件挂在阶段 593，阶段重建后 bizId 悬空，被第二块 AND 过滤。（本地打印 MP 生成的 SQL）复现。
-- **修复**：① V18 加  冗余列 + 按 bizType 回填；② V19 悬空附件显式挂回项目 66；③ 归属判定**简化为 project_id 单一事实**（resolver 与 S3 attachments、文档库接口三处统一，删除四类多级展开）；④ 上传落库时写 projectId。
-- **发版**：v3.7.14（V18）/ v3.7.15（V19）/ v3.7.17（简化）/ v3.7.18（上传+文档库），两台部署。
-- **验证**：文档库附件 2 条恢复（施工合同 PROJECT_PHASE + 概算批复 PROJECT）；信用代码题正确引用合同 P10；40 题回归 **recall@5=1.000、答案命中 0.946、拒答/陷阱/引用 1.000**（#18/#33 为判分表述差异，非真错误）。
-- **AI 无状态化方案**已备（docs/AI服务无状态化与真负载均衡改造方案.md），下一步按其实施。
-- **提交**：、、
-
-
-### code-1.43 — AI 无状态化 MS1：解析产物 OS 持久化 + 检索/清单 OS 驱动 + 会话系统（2026-11-04）
-
-依据《AI服务无状态化与真负载均衡改造方案》§7 里程碑定案（commit `a0a8422`），一次实施批 1 + 批 2，
-完成后统一构建 **v3.7.19 / v1.2.14** 部署测试（构建部署**待用户确认**，按约定不主动重建镜像）。
-
-- **批 1A（解析产物 OS 持久化，A 项）**：新增 OS 索引 **`pm-ai-docs`**（`_id = docId`，无向量字段；
-  元信息字段照常建索引，`payload`/`check_summary` 用 `enabled:false` 整存整取）。写路径：
-  解析入库（`UploadTaskService`）与同步上传（`DocumentController`）后经新增 **`DocRepository`** best-effort 写 OS
-  （失败只 WARN，本地副本保留、reindex 可补写）；元数据回填（`PUT /documents/{id}/meta`）同步重写 OS 产物。
-  读路径：`DocRepository.get()` = **本地优先 + OS 回源**——`read_page` 工具（`Tools`）、文档详情、
-  reindex 回源（`ReindexService.processDoc`）全部接入；删除级联扩展一处（`DELETE /documents/{id}`
-  现删 本地 + OS 产物 + OS 切片 + 向量缓存，两处都没有才算不存在）。
-- **批 1B（检索候选与清单 OS 驱动，B/M2 项）**：`OpenSearchIndex.chunksOfScope(scope, limit)`——
-  作用域四维下推 `bool.filter`（与 kNN 的 `filterOf` 同一套子句、"缺失 ≠ 通配"语义一致），
-  **候选上界** `RETRIEVAL_OS_CANDIDATE_LIMIT`（默认 20000 ≈ 全库两倍余量），
-  `search_after` 分页（每页 1000，不受 `max_result_window` 限制），排序 `doc_id→page_no→chunk_key`（恒存在字段、稳定全序）。
-  `RetrievalService.searchInScope` 新增 OS 驱动分支：候选/文本/切片键全部来自索引 `_source`
-  （**键用存储键**——版本漂移时现算键会错位，存储键天然与召回命中对上）、**只 embed 查询本身**
-  （消灭"一次问答 = 全库向量重算"）、命中键不再需要 byKey 回填；**开关 `AI_RETRIEVAL_SOURCE`** =
-  `local`（默认，改造前行为逐字保留）/ `os`（须配 `VEC_BACKEND=opensearch`，否则显式报错）/ `auto`。
-  M2：文档清单（AI `/documents`、system 提示词清单）与 reindex 枚举改 OS 驱动（未配置/失败回落本地并 WARN）。
-- **批 2（会话系统，方案 §6.1）**：**V20** 迁移（`ai_ask_log` 加 `conversation_id` + 索引）；
-  `AiChatService.ask` 会话 id **只生成一次**（修掉原"每调一次 `conversationId()` 就 new 一个 UUID"的隐性 bug）、
-  **从共享库组装最近 6 轮 history 传给 AI `/chat`**（任何 main 实例都能组装出相同 history；
-  只回放纯文本问答对、失败轮次跳过、只查本人会话——conversation_id 是前端可控字符串，
-  不按 user_id 收口等于跨用户信息泄漏）；`recordAskLog` 写 conversation_id。
-  会话 CRUD 三接口：`GET /api/ai/conversations`（窗口函数一把查：轮数/最近活跃/首问作标题，无 N+1）、
-  `GET /api/ai/conversations/{id}/messages`、`DELETE /api/ai/conversations/{id}`
-  （**置 NULL 撤归属**——审计留痕不删不改，幂等）。前端 `AiChatPanel` 加「会话」抽屉
-  （列出/载入续聊/删除；删当前会话时本地一并清空）。
-- **AI 侧 history 支持既有**（`ChatIn.history` + `MAX_HISTORY_TURNS=6`），无需改动——契约对齐。
-- **顺手修复**（上一迭代遗留的陈旧测试/文案，非本项引入）：`entityHint()` 与 `query_by_sql` schema
-  描述里"合法取值只有四个"未随 S3 扩 entity（4→6）同步——模型幻觉 entity 时会**报出错误提示**，
-  误导第二轮修正；`BizQueryToolRegistrationTest` 3 处断言同步。
-- **验证**：ai-backend **全量 303 例通过**（新增 OS 产物/chunksOfScope 相关路径全部走既有 Stub 覆盖；
-  修复前 4 例 BizQuery 陈旧失败已清零）；backend 编译通过；前端 `tsc --noEmit --noUnusedLocals --noUnusedParameters`
-  **0 错**（顺带清掉 `historyOpenId` 死状态）；`git` 提交见本轮 commit。
-- **Mock 数据**：新增 `scripts/demo-ai-conversations.sql`（3 个多轮会话：预算审计 3 轮 /
-  缺件核查 2 轮含失败轮次 / 降级轮次；幂等，先删 `conv-demo-%` 前缀）——
-  **须在 V20 迁移执行后（新版本启动时）再灌**，顺序登记进 `scripts/README.md` §2.2。
-- **部署注意**：① 新 `.env` 键 `AI_RETRIEVAL_SOURCE=os` / `OPENSEARCH_DOCS_INDEX=pm-ai-docs` /
-  `RETRIEVAL_OS_CANDIDATE_LIMIT`（已进 `.env.example`，服务器 `.env` 由 env-merge 自动补齐）；
-  ② 存量文档的 OS 产物需**跑一次 `POST /admin/reindex`** 回填 `pm-ai-docs`（此后跨实例回源才有数据）；
-  ③ 回退口径：`AI_RETRIEVAL_SOURCE=local` 即恢复改造前行为（索引与本地副本都在，无需重建）。
-
-### code-1.44 — MS1 上线部署 + 实测验收（含两处修复）（2026-11-05）
-
-把 code-1.43 的 MS1 真正部署到两台服务器并逐项实测，**发现并修掉一个真实功能缺陷 + 一个部署工具缺陷**。
-
-- **部署结果**：87 = `pm-backend:v3.7.19`（healthy）+ `pm-frontend:v3.7.19`（8180）+ `pm-ai-backend:v1.2.14`（8100）；
-  86 = `v3.7.19`（healthy，`AI_SERVICE_BASE_URL=http://10.254.208.87:8100`）。
-  ⚠️ 86 的 `deploy` 体检会报 `[FAIL] AI 能力服务不可用`——**是诊断噪音**：86 按设计只跑主系统，
-  AI 能力服务只在 87（`/home/lhim/pm/{main,ai}` 两套运行目录，各自 `.env`）。
-- **env 合并自动化生效**：`pm.sh upgrade ai` 自动补齐 `AI_RETRIEVAL_SOURCE=os` /
-  `RETRIEVAL_OS_CANDIDATE_LIMIT=20000` / `OPENSEARCH_DOCS_INDEX=pm-ai-docs`，
-  同时按"用户改过则保留"跳过 `AI_IMAGE_TAG`/`VEC_BACKEND`/`AI_PIPELINE_BASE_URL`/`AI_CLEAN_ENABLED`，
-  并留了 `.env.bak.20261105-085459`。
-- **V20 迁移**：86/87 均 `开始执行: V20__ai_ask_log_conversation.sql → 完成并登记 → 迁移检查完毕，共 20 个脚本`。
-- **实测验收（4 项全过）**：
-  ① **OS 驱动检索**：`POST /admin/search` 返回 `"note":"候选与召回均由 OpenSearch 驱动（无状态检索：不依赖实例本地文档）"`、
-  `retrieval=hybrid`、命中合同 P9「第二期 40%」；
-  ② **reindex 回填**：`?force=true` → job `5d7e2ce4b513`：2 份文档、**48 切片全写**、`pm-ai-docs` count=2；
-  ③ **会话链路**：`GET /api/ai/conversations` 返回 3 个会话（轮数/最近活跃/项目 id），
-  `messages` 返回完整答案，`DELETE` 返回 `{"clearedTurns":1}`（置 NULL 撤归属、审计留痕）；
-  ④ **端到端跨实例**：在 **86** 上提问（86 没有本地文档，AI 在 87）→ 答案「第二期 40%、￥14,902,520.00」
-  带 `[1][施工合同(水印).pdf P9]` 引用 —— 证明"任意副本都能答"这一改造目标成立。
-- **修复 1（真实功能缺陷，MS1 批 1B）**：`ReindexService.processDoc` 里 `docRepository.persistToOs(doc)`
-  原本在 `skipExisting && fullyIndexed` 判断**之后**，于是 `?force=false` 时 2 份文档全被 skip、
-  **`pm-ai-docs` 索引根本没被创建**（日志：`OS 文档枚举失败… HTTP 404（POST /pm-ai-docs/_search）`），
-  OS 驱动检索直接查空。**语义纠正：`skipExisting` 只表示"切片已齐、不必重算"，不表示"OS 产物已存在"**。
-  已把补写前移 + 加回归测试 `reindexBackfillsOsArtifactEvenWhenDocumentSkipped`（ai-backend **305 例全绿**）。
-- **修复 2（部署工具）**：`scripts/lib/Pm.Tools.ps1` 的 `Invoke-PmSsh`/`Invoke-PmScp` 直通分支
-  `& ssh @all` / `& scp @all` 的输出会混进函数返回值（`$r` 变成数组），`StrictMode 3.0` 下
-  `$r.ExitCode` 抛"在此对象上找不到属性 ExitCode"——导致 `deploy` 在 **main 成功后中断、AI 没升级**。
-  两处补 `| Out-Host`。**（该修复尚未经真实部署复验）**
-- **待办**：修复 1 需随 **v1.2.15** 出包验证 `?force=false` 也能建/补 `pm-ai-docs`（当前线上仍是 v1.2.14，
-  存量已由 `?force=true` 补齐，不影响现网检索）。
-
-
-### docs-1.10 — AI 无状态化 MS2/MS3 实施方案定稿（2026-11-05，**只写方案、不改源码**）
-
-把「MS2 = 批 3」从一句话清单变成可直接照做的定稿（写入
-[`docs/AI服务无状态化与真负载均衡改造方案.md`](docs/AI服务无状态化与真负载均衡改造方案.md) **§八 11 个小节 + 附录实测记录**，
-§九 为 MS3 预告）。**调研中推翻了原计划的三个技术判断**，这是本轮最有价值的部分：
-
-- **① 租约不需要新建列**：原计划写"任务指派/租约需 V21 新建 `assigned_instance`/`lease_expire_time`/`heartbeat`"，
-  实查 `V15__ai_pipeline_flow.sql` —— `claimed_by VARCHAR(64 CHAR)` / `claim_expires_at TIMESTAMP`
-  与索引 `idx_att_ai_task_claim (status, priority, claim_expires_at)` **早就有了**。
-  缺的不是列，而是"**续约 / 启动清理 / 对账**"三件事，于是 **MS2 不新增任何迁移**。
-- **② M1 不只是改回调 URL**：实测 `app.lhim.com` → `10.254.208.80 / .60`（两台池），
-  `:8180` **只收 HTTPS**（明文直接 `400 The plain HTTP request was sent to HTTPS port`），
-  证书**自签**（`subject/issuer = CN=lhim.com`，`2026-05-12 ~ 2046-05-07`，**无 SAN**），
-  `curl -sk https://app.lhim.com:8180/api/health` = **200 + `db:up`**，假 token 打 `/api/ai/query/projects`
-  返回**主系统原文 401**（路由通、只差真 token）。而 `BizQueryClient` 建 `HttpClient` 时
-  **没有任何 `sslContext`/hostnameVerifier** ⇒ 换成 https 域名必然 `SSLHandshakeException`。
-  故方案必须包含 AI 侧 trust-all `SSLContext` + `AI_CALLBACK_INSECURE_TLS` 开关，并要求错误文案带
-  `SSLHandshakeException`/`certificate` 关键字（否则"证书问题"会被说成"没数据"）。
-- **③ 多副本真正的阻塞点不是"缺指派"，而是对账只问一台**：`AiTaskService.syncPendingTasks()` 只调一次
-  `ai.listTasks()`，`applyRemote(task, null)` 直接置 `FAILED` 并改 `attachment.ai_index_status`
-  ⇒ 双副本下会把**另一台正在正常跑的任务判死并落库污染**。这与"要不要上双副本"无关，**现在单副本也在写坏数据**，
-  故被提为 **8.1 缺陷 A** 排在所有新能力之前（与缺陷 B 启动全量判死、缺陷 C 租约从不续约并列）。
-
-- **§八 结构**：8.0 前提核对（计划假设 vs 实际现状 4 行对照）→ **8.1 三个必修缺陷**（按"错误代价 × 触发频率"排序，
-  缺陷 C 修复用"**事件即心跳**"零新线程：在 `stages`/`artifacts`/`events` 三个入口 renew，回收挂到
-  `syncPendingTasks()` 入口，租约建议 600s；**明确禁止给回收加定时器**）→ **8.2 M1**（4 处改动 + 2 条 trust-all 理由 +
-  中期换 SAN 证书的退出路径）→ **8.3 M4 reindex 单写者三层**（AI 侧 OpenSearch `op_type=create` 抢占、**409 = 已有**、
-  `finally` 删锁 + `expires_at` 自愈 + **明确不建 `ai_reindex_job` 表**（会要求 AI 连主库、破坏"AI 只认主系统 HTTP 契约"边界）
-  → main 代理端点 `/api/ai/admin/reindex` + `@RequireRole(ADMIN)` + 固定实例 → AI `/admin/**` 入站 `Bearer ${AI_TOKEN}`）→
-  **8.4 least-loaded**（`AiInstanceRegistry` 的 per-instance `inFlight` 原子计数、被动 30s 半开摘除、**不新增探活定时器**；
-  如实登记局限"in-flight 只是本 main 实例视角，属局部最少"，并说明为什么不上共享计数器；`submitParse` **不可跨实例重试**
-  因为 multipart `InputStream` 已消费）→ **8.5「88% 进度缺口」口径待确认**（全仓仅 3 处提及、代码无该常量，
-  `UploadTask.STAGE_RANGE` 是 5/20/95/96/99/100；给两种可能与各自落点，明确"确认前其余四项可先做"）→
-  **8.6 新增配置 9 键**（全部可选、缺省 = 现状，按配置分层标 L1/L2/部署事实）→ **8.7 不需要新迁移**（审计先落已有 `operate_log`）→
-  **8.8 验收口径 15 条**（逐条可测）→ **8.9 工作量与顺序 5~6.5 人天 / 出包 v3.7.20 + v1.2.15** → **8.10 风险与回退 5 条**。
-- **同步改动**：`ITERATION.md` 功能完成度行与「后续待办」第 15 条按新口径重写（前置段已成事实、批 3 内容改为引用 §八、
-  88% 标注待确认）；顺带修正功能完成度里过期的"迁移 V1~V15"→ **V1~V20**。
-- **不改源码**：本轮 `backend/**`、`ai-backend/**`、`frontend/**`、`scripts/**`、`deploy/**` 一行未动。
+| 项 | 内容 |
+| --- | --- |
+| 定位 | 单位内部政府信息化项目全生命周期管理（硬件 / 软件两类项目） |
+| 前端 | React 18 + TypeScript + Vite + Ant Design 5（`frontend/`） |
+| 后端 | Java 17 + Spring Boot 3.3.5 + MyBatis-Plus + 自研迁移 Runner（`backend/`） |
+| 数据库 | 崖山 YashanDB（Oracle 模式）主备集群（主 10.254.212.106 / 备 10.254.212.107:1688，库/schema `PM`，业务账号 `pm`；v3.0 起，替代 MySQL 8 + Flyway）；迁移脚本 `db/migration-yashan/` **V1~V20**（**V21** 已由 `code-1.45` 预留：`ai_ask_log.answer_payload`，尚未落地） |
+| 认证 | JWT + BCrypt，角色 ADMIN / MANAGER / VIEWER（v3.7.x 起五角色体系，开放厂商 / 监理） |
+| 附件存储 | 抽象 `AttachmentStorage`：默认本地盘，可切**华为 OBS**（`app.storage.type`）；归属分四类 `PROJECT` / `PROJECT_PHASE` / `CONTRACT` / `PAYMENT`；**AI 解析产物另存 OBS `pm-ai-docs`**（`code-1.43` 起，检索以 OS 为事实源） |
+| 需求基线 | `docs/政府信息化项目管理系统-设计方案.md`（设计与实现同步稿，Q1–Q15 处置状态见 §11） |
+| 脚本清单 | `scripts/README.md`（发版打包 / 演示数据 / 开发机数据库工具 / 文档体检 `check-docs.mjs`） |
+| 当前版本 | **v3.7.19**（2026-11-05，`code-1.43/1.44`）：AI 无状态化 **MS1 上线**——解析产物 OBS 持久化（`pm-ai-docs`）+ 检索/清单 OS 驱动 + 会话系统（**V20**），86/87 已部署验收。下一包 **v3.7.20**（`code-1.45`：88% 进度缺口修复 + 对话工作台重构，含唯一一次 DDL **V21**，**尚未实施**） |
+| ai-backend | **`ai-1.2.14`**（2026-11-05）：Java 版 AI 能力服务（Spring Boot 3.3.5 / Java 17，**与主系统同栈**），**独立构建与部署**（默认 8100、独立镜像与发版，不动主系统）；附件解析 + 平台 OCR + 文档库/问答 + **检索链路（Embedding 召回 + Reranker 精排，向量后端可切 `local`/`opensearch`）** + **结构化引用 `citations`**（答案按 `[n]` 标注、可跳附件第 N 页）；接口 `/analyze`、`/documents`、`/upload-tasks`、`/chat`、`/admin/reindex`、`/admin/search`；**发版链路与主系统对齐**（`make-release.ps1 -Project ai`，见 v3.6.2）；见 `ai-backend/README.md`。原 Python 版 `ai-service/` **已删除**（知识资产迁入 `ai-backend/docs/`） |
+| 仓库 | GitHub `ggbonds6/project-manager`（main 分支，全程 git 管理） |
 
 ## 迭代总表
 
-| 迭代 | 日期 | 主题 | 交付摘要 | 对应提交（Git） |
-| --- | --- | --- | --- | --- |
-| v0.1 | 2026-09-02 | 需求与设计 | 设计方案评审稿 + 静态 Demo（Mock 20 项目，9 张逻辑表） | `1e3d95d` |
-| v0.2 | 2026-09-02 | 前后端骨架 + 认证 | Spring Boot + MyBatis-Plus + Flyway；前端骨架/登录/主布局；健康/字典接口 | `cc30866`、`0926947` |
-| v0.3 | 2026-09-02 | 项目核心（M3/M4） | 项目 CRUD/筛选分页/自动编号/阶段推进/附件/付款/日志；前端列表卡片与详情五页签 | `abfd7f6`、`c4e4578`、`f9e8780` |
-| v0.4 | 2026-09-02 | 演示数据与环境 | 本机环境配套 + seed-demo（10 项目）；修复自动编号撞唯一索引 | `d8aec3c` |
-| v0.5 | 2026-09-02 | UI 优化与缺陷修复 | Hooks 崩溃修复；附件中心按归属分组/过滤/直达上传；迭代记录机制 | `2fd16fd`、`23f511c` |
-| v0.6 | 2026-09-02 | 瀑布流 UI + 附件 Mock | 详情页瀑布流还原；seed-attachments 为各阶段补齐 255 附件（pdf 可预览） | `4fcf1fb` |
-| v0.7 | 2026-09-02 | 工作台 + 统计（M5） | /api/dashboard 与 /api/stats/*；工作台页与统计页（ECharts，筛选联动） | `9c9e120`、`896e920` |
-| v0.8 | 2026-09-02 | 系统管理（M6） | 管理接口（仅 ADMIN）：用户/部门/字典/阶段模板/操作日志；前端系统管理页 | `4f9e2b9`、`221c31d` |
-| v0.9 | 2026-09-02 | 界面与交互评审调整 | 移除部门维度；搜索按钮化；付款节点可设置/清除；附件折叠分组+在线预览；日志评论样式 | `a65dc2a` |
-| v1.0 | 2026-09-02 | 清理部门 + 标签/付款/预览升级 | 数据库/后端彻底移除部门（V3）；付款收敛管理员；付款节点横幅；标签字典 tagDict；筛选草稿化 | `c0dce44` |
-| v1.1 | 2026-09-02 | 文档实时性机制 | 设计稿升级"设计与实现同步稿"（§0/§13/§14）；README/ITERATION 同步约定 | `59d440d` |
-| v1.2 | 2026-09-02 | 一键启动 + 附件全屏 | start-dev.cmd/stop-dev.cmd；附件预览全屏（Esc/按钮退出，保留下载） | `9c7d4f8` |
-| v1.3 | 2026-09-02 | 父子项目 + 合同模型 | Flyway V4：parent_id、contract 表、contract_id；合同可覆盖多子项目；统计口径=核算单元；前端折叠树/合同面板；种子 v2 | `4727858`、`7f625ef`、`7d0f56f`、`88385a0` |
-| v1.4 | 2026-09-02 | 独立合同口径 + 容器化 UI | 合同一律独立（多覆盖拒绝）；顶层=汇总容器（隐藏流程/资金，展示子项目汇总）；二级列表分组卡片；seed v3 | `969f9c2` |
-| v1.5 | 2026-09-07 | 评审迭代整理（本机） | 子项目/子项目页签卡片网格；资金情况"合同-付款"折叠父子结构+金额实时同步；合同附件与附件中心互通；列表/附件筛选多选；移除甲方单位筛选；部署按平台分类+Docker 一体化；SSH 指引；文档维护硬化 | `9a8e387`、`6f02c99` |
-| v1.6 | 2026-09-07 | 附件：文件类型字典/白名单 + 在线预览扩展 | FILE_TYPE 字典（V5）与上传白名单；全局类型颜色组；集成 docx-preview / SheetJS / react-markdown 实现 docx/xlsx/md 预览；doc/ppt/pptx/ofd 等明确提示"暂不支持预览请下载"；存储位置与预览加载策略评估并写入文档 | `9f8c7bc` |
-| v1.7 | 2026-09-07 | 附件预览试扩展（OFD / .doc） | 试集成 `@sharp9/ofdjs`（OFD 首页 Canvas）与 `.doc` 内容嗅探（实为 docx 才渲染）；不稳定/失败自动回落"请下载查看"，不影响其他格式 | `1609b79` |
-| v1.8 | 2026-09-08 | 项目概览：README 式介绍 + 功能模块清单 | 新表 `project_overview`（V6：intro_md + modules_json）；详情接口带 overview；项目信息页新增"项目介绍(Markdown 渲染)/功能模块(两级)"展示与编辑；提供演示概览 mock SQL | `cc7a0c4` |
-| v1.9 | 2026-09-08 | 流程模板线性化完善（看效果版） | 模板页按类型(HW/SW)线性维护增强：阶段上移/下移调序、复制阶段、权重合计提示、列表按顺序号排序；后端同类型阶段重名校验与项目类型校验 | `0069485` |
-| v2.0 | 2026-09-08 | 流程模板设计器：Tab 多模板 + 画布/列表双视图 | V7：`phase_tpl` 多套模板（内置 HW/SW 默认 + 自定义），`phase_template.tpl_id` 归属回填；接口：模板 CRUD/复制/设默认 + 整模板阶段批量保存；前端系统管理「流程模板」改为设计器：Tabs 展示多套模板、新增模板（可选复制起点）、画布视图（节点拖拽排序 + 点击节点配置）、列表视图双切换；项目创建按类型默认模板生成阶段 | `d0289b4` |
-| v2.1 | 2026-09-08 | 阶段说明/关键材料/画布布局（数据层） | Flyway V8：`phase_template.guide`(阶段说明)、`key_materials`(关键材料)；`project_phase` 快照同字段（创建项目时随模板带入，详情阶段 VO 透出）；`phase_tpl.flow_json`(draw.io 式节点坐标+连线)；模板保存/复制同步字段；模板 GET/{id} 与 PUT flow 接口 | `ec38485` |
-| v2.2 | 2026-09-08 | X6 画布编辑器 + 模板展示/列表折叠 + 详情阶段说明折叠 | 前端：流程模板画布改为 **AntV X6**（节点自由拖放/连线/点击节点配置，配置新增"阶段说明 guide/关键材料 key_materials"；保存按连线拓扑/位置确定阶段顺序）；视图增加「展示」（竖向+折叠查看说明/材料）；「列表」改折叠卡片同显描述；项目详情「流程进展」阶段卡片新增「阶段说明·关键材料」折叠区 | `0f3aa67` |
-| v2.3 | 2026-09-08 | 去除画布、纯阶段列表 + 全面阶段说明 | 移除 X6 画布及相关代码与依赖；流程模板只保留 Tab 多模板 + **折叠阶段列表**（面板默认收起，展开显示 说明/做什么/关键材料/常用附件/操作）；清理 SystemPage 遗留旧模板代码；新增 `scripts/demo-phase-guides.sql` 为内置 HW/SW 共 20 阶段补齐"目的/主要工作/要点/完成标准/注意/关键材料"演示数据 | `741de1c` |
-| v2.4 | 2026-09-08 | 阶段表单弹窗修复 + 冗余清理 | useFormModal 默认宽度加大、阶段表单标签改短并把提示说明放到输入框下方（不再被输入框遮挡）；阶段列表去掉"有说明"标签；移除画布遗留代码/接口与 `phase_tpl.flow_json` 字段引用（含 GET/{id}、saveFlow） | `0739c77` |
-| v3.0 | 2026-09-09 | 数据库国产化：MySQL → 崖山 YashanDB（Oracle 模式） | 依赖/配置/Java 方言/7 处手写 SQL 全量改造；`db/migration-yashan/` V1~V8（yashan 方言：VARCHAR(n CHAR)/CLOB/TIMESTAMP/NUMBER/identity）自研 `YashanMigrationRunner` 替代 Flyway；驱动 `yashandb-jdbc-1.9.3.jar` 本地引入（system scope）；主备驱动级 primary+TAF 高可用连接；deploy/README/docs 全面清理 MySQL 痕迹；PoC 关键项实库验证通过；11 张表数据全量迁移核验一致、本机 MySQL 下线 | `295d1b0` |
-| v3.1 | 2026-09-09 | 附件存储对象化（华为 OBS） | 新增 `AttachmentStorage` 抽象（`app.storage.type=local\|obs`，默认 local）；OBS 走 esdk-obs-java（path-style + 忽略证书校验），对象置于桶内 `uploads/` 前缀（与本地相对结构一致）；`AttachmentController` 存储无关化 + 流式下载；`file_path` 即对象相对 key、存量附件已上传桶、元数据零迁移、前端零改动；compose/.env 透传 `APP_STORAGE_*`；存量上传工具 `UploadExistingToObs`（test scope）；对象 key 对齐桶内 `uploads/` 前缀 | `8374e54`、`75877a7` |
-| v3.1.1 | 2026-09-10 | 部署资产整理与库名口径修正 | **服务器不存源码**模型定稿：新增 `deploy/docker/docker-compose.deploy.yml`（无 `build:` + `pull_policy: never`），发布包以 `docker-compose.yml` 之名下发，运行目录只需该文件 + `.env`（实测裸目录启动 db:up / 前端 200）；清理 `demo/`（静态原型，零引用）与 `deploy/linux/`（无执行场景）净删 1779 行；崖山库名 `project_manager` → **`PM`** 全仓库统一（含 application.yml / compose / .env.example / README / 两本手册）；deploy/README 重构为生产-本地-源码三段 | `e7f9754` |
-| v3.2.0 | 2026-09-10 | 附件后台上传 + 大文件体验修复 | **超时根因（三层叠加）**：axios 全局 `timeout` 30s（最先触发）+ nginx `proxy_read_timeout` 60s + OBS 客户端 `socketTimeout` 60s，大文件同步写对象存储必超时。**改为两段式**：`POST /attachments/upload` 先把文件暂存服务端（`app.upload-tmp-dir`）并登记任务后**立即返回**，后台线程池（2~4）推存储并回写进度；新表 `attachment_upload_task`（迁移 **V9**）即上传记录，新增 `GET /attachments/upload-tasks[/{id}]`；`AttachmentStorage.save` 增 `ProgressCallback`（OBS 用带 `ProgressListener` 的重载，本地按流计数）；服务启动把残留任务标失败。**超时放宽**：上传 axios 10 分钟、nginx `client_body_timeout/proxy_*_timeout` 300s、OBS `socketTimeout` 300s。**前端**：上传弹窗显示"传输进度 → 后台进度"两段并内置上传记录列表，可关闭不中断；预览 >10MB 先提示"较大、可能较慢"并给「下载 / 仍要预览」二选一，各加载态显示文件大小。**本机 local 附件读不到（目录不匹配）**：Docker 用独立命名卷 `docker_pm_uploads`，而历史 498 个附件在宿主机 `backend/uploads`，已 `docker cp` 迁入卷（现 499 个），下载校验字节数与库中 `file_size` 一致 | `4c5153a` |
-| v3.3.0 | 2026-09-10 | 上传体验修复：上限提高 + 入口独立化 + 升级脚本自动切版本 | **上限**：实测 110MB 文件报 `FileSizeLimitExceededException`（原 `max-file-size=100MB`）→ 提到 **500MB**（请求 600MB），nginx `client_max_body_size` 同步 200m→**600m**；`GlobalExceptionHandler` 新增超限友好提示（原先落到通用 500「系统繁忙」），并在通用分支识别异常链里的超限特征。**入口独立化**：上传不再要求保持弹窗打开——新增全局 `UploadTaskProvider`（`store/uploadTask.tsx`）持有任务状态与轮询，新增 `UploadTaskCenter`（按钮+弹窗，置于附件中心「上传附件」同级）统一展示进度与历史，含**所属阶段标签**（后端 `upload-tasks` 批量补齐 `phaseName`）与**文件类型标签**、状态/进度/失败原因；`AttachmentUploadModal` 精简为"选文件+类别"即关窗；任务成功后项目详情页自动刷新附件列表。**升级脚本**：`pm-upgrade.sh` 原先不更新 `IMAGE_TAG`（load 完仍按旧版本启动 = 升级无效，须手工改 .env），改为从镜像包名解析版本并自动备份+写入 `.env`。**实测**：110MB 上传 4.24s 返回任务、后台推送 0.8s 完成、下载 110000000 字节 cmp 一致；阶段归属上传返回 `phaseName:"终验"` | `bf1cc96` |
-| v3.3.1 | 2026-09-11 | 修复表单弹窗编辑回显错位 + 开发机一键重建脚本 | **回显 bug**：`useFormModal.open()` 在 `setState` 之后**同步**调 `form.resetFields()`，此刻 React 未重渲染、Form 的 `initialValues` 仍是上一次的 → 重置回旧值；而 rc-field-form 在 `initialValues` 变化时只更新内部记录、**不自动填充已有字段**，导致编辑时总显示第一次点开的数据。修复：把「`resetFields()` + `setFieldsValue(initial)`」移入 `useEffect`（依赖 state），待 Form 以新 `initialValues` 渲染完再执行。**该 hook 有 4 处复用**（SystemPage 用户管理/基础字典、FlowTemplateDesigner、ProjectDetailPage 合同弹窗）一并修好。**新增 `scripts/dev-reload.sh`**：开发机一键重建镜像+重启（`all\|backend\|frontend`，实测只重建一端时另一端保持不动），与发版脚本 `make-release.sh`/`pm-upgrade.sh` 职责分离 | `2b36154` |
-| v3.4.0 | 2026-09-17 | 合同管理 tab + 项目分工 tab | **合同管理**：一个项目（含子项目）可签多份合同——施工合同（主合同）/ 第三方测评 / 方案评估 / 监理服务 / 项目设计 / 预算编制。迁移 **V10** 为 `contract` 扩充政府合同常见字段（合同类型、甲方、签订·生效·工期起止日期、合同状态、收款户名/开户行/账号、验收标准、质保期/质保金、结算金额；**乙方沿用 `vendor_name`** 不再另设 `party_b` 以免冗余）；新增字典 `CONTRACT_TYPE`(7 项)、`CONTRACT_STATUS`(5 项)。**项目分工**：新增 `project_division` 表——`parent_id` 支持「模块 → 子模块」层级，记录负责方（甲/乙/双方）、甲乙负责人、计划开发·调试·上线日期、进度 0–100、状态、备注；新增字典 `DIVISION_STATUS`(4 项)。**前端**：项目详情页新增两个 tab（置于「资金情况」之后）——「合同管理」用**折叠列表**（收起只露 类型/状态/编号/金额/已付/乙方，展开依次为 ①合同双方 ②**付款账户**（黄底高亮、账号等宽字体，付款前必核）③金额·质保·验收标准 ④该合同的付款节点），「项目分工」用**树形表格**（负责方标签、甲乙负责人两行、三阶段计划、进度条、状态标签；操作列支持「编辑 / 加子模块 / 删除（级联）」）；配色统一在 `config/tagDict.ts`（`CONTRACT_TYPE_TAGS` / `CONTRACT_STATUS_TAGS` / `DIVISION_STATUS_TAGS` / `OWNER_SIDE_TAGS`），与字典 code 一一对应。**后端**：`Contract` 实体/DTO/`apply()` 扩展 14 个字段；新增 `ProjectDivision` 实体 + Mapper + Controller（列表返回**扁平结构**由前端组树；删除**级联子模块**；校验上级同项目且**防循环引用**）。**实测**：V10 迁移执行成功（共 **10** 个脚本）、两个新字典就位；分工新增「数据采集模块」+「数据校验子模块」并正确返回层级；合同新字段映射正常 | `5ce3467` |
-| v3.5.0 | 2026-09-17 | 资金/合同职责重划分：资金情况改为以付款为主线 + 合同附件独立归属 + Mock 数据充实 |**问题**：两个 tab 都在讲合同（资金情况以合同为父节点折叠、合同管理也挂付款明细），职责重叠、各自都不完整。**重划分**——「资金情况」= 一笔付款一条记录，「合同管理」= 合同登记 + 合同附件。**迁移 V11**：`payment` 补付款过程字段（`pay_method` 付款方式 / `handler` 经办人 / `invoice_no` 发票号 / `voucher_no` 记账凭证号 / `payee_name`·`payee_bank`·`payee_account` **收款账户快照**，付款当时留痕）；新增字典 `PAY_METHOD`(5 项) 与 `PAY_REQUIRED_ATTACH`（报销所需附件清单，界面据此做缺件提醒）；`ATTACH_TYPE` 扩 8 项（发票 / 付款审批单 / 法务意见书 / 合同会签表 / 授权委托书 / 履约保函 / 合同变更协议 / 供应商资质）；**历史合同附件归位**（`attach_type=CONTRACT` 且挂在项目/阶段上的，统一改挂 `biz_type=CONTRACT` + `biz_id=合同id`）；`attachment` 新增 `(biz_type,biz_id)` 索引。**后端**：`Payment` 实体 / `PaymentSaveRequest` / `PaymentVO` / `apply()` 扩 7 字段；附件 `BIZ_TYPES` 增加 `CONTRACT`；`GET /projects/{id}/attachments` 汇总本项目**合同链**（自身+各级父项目）上的合同附件并补 `bizName`（合同名），上传记录接口同步补 `bizName`。**前端**：「资金情况」弃用「合同为父的折叠面板」，改为**表格 + 可展开行**——列 = 付款节点（含触发条件）/ 状态 / 实付·计划金额 / 付款日期 / 付款方式 / 关联合同（类型标签）/ 收款方 / **报销凭证 n/4** / 操作；展开行只放**关联信息**（付款明细与留痕、本次付款的收款账户快照、报销所需附件清单带缺件红标与逐项上传、已上传凭证列表）；顶部汇总卡 + 筛选（状态 / 合同 / 关键词）+ **风险提示条**（未关联合同的付款、已付款但报销缺件）；「合同管理」把付款明细表换成**付款进度结论**（节点数 / 已付 / 待付 / 已付笔数，并指向资金情况），新增**合同附件区**（按 合同正本 / 法务与审批 / 招标与投标 / 担保与保证 / 其他 分组展示 + 上传，`bizType=CONTRACT`）；附件中心新增「合同：xxx」分组；付款登记表单补付款方式 / 经办人 / 发票号 / 凭证号 / 收款账户（**新增时默认从合同带入**）；配色新增 `PAY_METHOD_TAGS`。**Mock 数据**：`seed-demo.mjs` 重写为 v4——每个核算单元 **2~4 份合同**（施工主合同 88% + 监理 2.5% + 第三方测评 3.5% + 预算编制 1.2%，供应商档案含收款账户与乙方项目经理）、主合同 **5 个付款里程碑**（30/40/20/7/3）含部分付款与差额场景、**项目分工**按 HW/SW 模板生成模块与子模块（含风险阻塞项）；`seed-attachments.mjs` 扩为三类附件（阶段 / 合同 / 付款凭证），并**故意让约 2/5 的已付款少传一类凭证**用于验证缺件提醒。**🔴 顺带修掉一个结构性缺陷（V12）**：原先把「项目挂合同」交给 `project.contract_id` **单个指针**，导致**一个项目实际只能有一份合同**——再登记第二份会覆盖指针、把上一份变成孤儿，而 `cleanupOrphanContracts` 下次会把它**悄悄逻辑删除**（数据会丢）。V10 的「一个项目多合同」其实只做了一半（灌数据时暴露：9 个项目只留下 9 份合同）。**迁移 V12** 新建 `project_contract` 关联表作为**权威关联**（一个项目 N 份合同，一份合同 1 个项目），回填历史并**排除已逻辑删除的项目**；`project.contract_id` 保留但语义收窄为「主合同」指针，由新增的 `ContractLinkService.syncPrimaryContract` 自动指向 MAIN 类型合同（无 MAIN 取最早一份），使项目卡片/统计里既有的「合同金额」口径继续表示主合同。新增 `module/project/service/ContractLinkService` 统一承载「某项目可见哪些合同 / 某合同覆盖哪些项目 / 重建与解除关联 / 清孤儿合同」，并改造 `ContractController`（列表 MAIN 优先排序、增删改走关联表）、`PaymentController`（付款归属校验，多合同时不允许「猜」归属）、`AttachmentController`（合同附件可见范围）、`ProjectService`（级联删除解除关联、孤儿清理按关联表且在用项目）、`StatsService`（合同年度归集、已付汇总）。**实测（修后）**：V11 / V12 迁移均成功（共 **12** 个脚本）；同一项目 **3~4 份合同**（施工主合同 + 监理 + 第三方测评 + 预算编制），全库 **25 份合同 / 77 笔付款 / 128 条项目分工 / 399 个附件**（阶段 217 · 合同 102 · 付款凭证 80），主合同指针与关联表一致（有效关联 25 条 = 合同 25 份） | `9b43b60` |
-| v3.5.1 | 2026-09-17 | 修复前端 React #310 + 演示数据补全 + 死代码清理 | **🔴 React #310（hook 顺序）**：v3.5.0 新加的 6 个 hook（`payNodeOrder`/`contractById` 两个 `useMemo`、三个筛选 `useState`、`filteredPayments`）被放在了组件里 `if (!detail) return …` **之后**——首屏（`detail` 为 null）走提前 return 少调这些 hook，加载完成后再调，数量不一致即抛 `Rendered more hooks than during the previous render`（#310）。修复：全部**前移到提前 return 之前**，并加注释说明"hook 必须在任何提前 return 之前"。已加结构性自检：组件内提前 return 之后 hook 数为 **0**（共 34 个 hook 全在其前）。**演示数据补全**：合同补 `contractStatus`（按推进度自动给 DONE/CHANGED/ACTIVE）、`settleAmount`（结算后才有）、`remark`、服务类合同的 `scopeRemark/验收标准`；新增 **4 份"方案评估"合同（状态=待签订、无付款记录）**用于演示状态标签与"零付款节点"的合同；核算单元合同数由 2~4 份扩到 **2~5 份**。**新增开发机工具**：`scripts/demo-reset.sql`（**物理**清空演示数据，解决"逻辑删除导致库里堆积 `deleted=1` 历史行、翻库时误以为当前数据缺字段"）、`scripts/db-sql.sh` + `scripts/jdbc/RunSql.java`（开发机无 yasql 客户端时手工查/改库，连接信息自动从容器环境变量或 `.env` 取，**口令不打印不落盘**）、`scripts/README.md`（脚本清单与用法）。**死代码清理**：前端 `tsc --noUnusedLocals --noUnusedParameters` **清零**（ProjectDetailPage 的 `Timeline`/`Typography`/未用 `useWatch`，以及 FlowTemplateDesigner/PhaseEditModal/ProjectOverviewPanel/StatsPage/SystemPage 的既有未使用导入）；后端未使用导入 **8 处清零** + 删掉死方法 `ContractController.normalize`（另 3 个疑似死方法是 `this::method` 方法引用，经核对**保留**）；`seed-attachments.mjs` 删掉只写不读的 `nameCache`。**实测**：清库重灌后 **29 份合同 / 77 笔付款 / 128 条项目分工 / 412 个附件**（阶段 217 · 合同 114 · 付款凭证 81）；`contract` 表 `deleted=1` 行数 **0**、在用合同字段缺失 **0**（仅 `settle_amount` 有 21 份为空——未结算，符合业务）；合同状态分布 ACTIVE 16 / DONE 6 / DRAFT 4 / CHANGED 3；类型分布 MAIN 9 / SUPERVISE 9 / EVAL 4 / TEST 4 / BUDGET 3。**约定（两条，用户明确要求）**：① 前端改动不再由 AI 起浏览器做端到端验证（结构性检查 + 数据/接口核对即可，交互效果由用户刷新确认）；② **不主动重建镜像**（`dev-reload.sh`/`make-release.sh` 耗时且会重启容器，需要时先问）。两条已写入部署手册 §2.1、`scripts/README.md` §5 与项目记忆。**文档补齐（用户指出「没更新完」）**：`ITERATION.md`「各迭代明细」补 11 个缺失版本（v1.7 / v2.1~v2.4 为历史遗留，v3.2.0~v3.5.1 为本轮相关），现**总表 33 行 == 明细 33 段**；「项目速览」「功能完成度」「运行方式速查」「后续待办」同步重写。《设计方案》逐章同步：§5.3 附件归属改四类、§5.4 补付款留痕与收款账户快照、**新增 §5.5 合同字段**、§6.2 页签五→**八**、§8 表数 **11→14**（补录 `attachment_upload_task`）、§13 差异清单时点 v3.0→**v3.5.1** 并补 21~32 条（第 27 条显式修正第 8 条的旧口径）、§14 维护约定补「总表与明细两处版本须一一对应」；修正目录 4 条失效锚点。 | `e76a183`、`7e65171` |
-| ai-0.4.0 | 2026-09-18 | **ai-service：移除本地 OCR + P0 规范化** | **只走内网平台 OCR**：同页实测平台 `PaddleOCR-VL-1.6-0.9B` 金额（`7,780,000.00`/`5,446,000.00`/`2,334,000.00`）与大写「柒佰柒拾捌万元整」**全对**，本地 RapidOCR **金额全丢**（只有合同编号）→ 删除 `ocr_engine.py`、`scripts/selfcheck_ocr.py` 与 `rapidocr-onnxruntime`/`pillow`/`[paddle]` extra，`OCR_PROVIDER`/`OCR_DPI`/`OCR_WORKERS` 废弃，平台不可用**报错不降级**，镜像去掉 `libgl1`/`libglib2.0-0`/`libgomp1` 与构建期 OCR 自检（改为只校验包能导入）；**P0 规范化**：ruff（lint+format）+ pytest（大写金额解析 / 平台 OCR 响应解析 / 任务状态机 / `calculate` 白名单）+ 依赖加上下界 + `print`→`logging`，新增 `[dev]`/`[scripts]` extra 与 `scripts/check.sh`/`check.cmd`（**本机优先、Docker 兜底**；Python 装于 `E:\env\python-3.11.9`、venv 在 `E:\env\venvs\pm-ai`，`ruff check + format --check + pytest` 本机 **0.2 秒**跑完）；工具集 **4→3**（删 `list_documents`）、`calculate` 改 `Decimal`（**返回字符串** `result`/`rounded_2`，避免 JSON 浮点丢分位）并去掉 `**`/`//`/`%`；版本 `0.1.0`→**`0.4.0`**；**Java 迁移最大障碍（本地 OCR 无 Java 等价物）随之消失**，但时机不变（等检索层与接口冻结） | `9e7ea27`（四份文档归档）、`0440563`（v0.4.0）；v0.3 基线 `4240363` |
-| ai-0.5.0 | 2026-09-18 | **ai-service：检索链路接通（Embedding 召回 + Reranker 精排）** | 平台已部署 **Qwen3-VL-Embedding-8B**（**固定 4096 维**；⚠️ 平台实际部署**不支持 MRL 降维**，传 `dimensions` 实测 **HTTP 400**，故 `VEC_EMBED_DIMENSIONS=0` 表示**不传**）与 **Qwen3-VL-Reranker-8B**（网关 `http://10.254.208.35:8090/v1`，与千问对话/平台 OCR **共用同一把 sk**，手册 `ai-service/Qwen3-VL-Embedding-Reranker调用手册.md`）；新增 `vec_client.py`（纯 urllib：`/embeddings`、Jina 风格 `/rerank`、`GET /models` 探活、`cosine`）、`retrieval.py`（**三步链路**：向量召回 + 关键词召回（字符 2-gram + IDF，原在 `tools.py`，本轮**搬迁**）→ 按 (doc_id, page_no, 文本 sha1) 去重融合 → Reranker 精排取 top_k）、`scripts/vec_try.py`（`--health` / `--selftest` / `--ingest` / `--search` / `--top-k` / `--doc-id` / `--offline`）、`tests/test_retrieval.py`（5 条离线用例：精排顺序生效 / 向量不可用降级关键词且 note 写明 / 切片向量走缓存（第二次只为 query 编码）/ 切片键随内容变化 / **`VEC_BACKEND=opensearch` 显式报错**）；`tools.search_documents` 改为**委托** `retrieval.search()`（工具签名不变，返回体新增 `retrieval`/`reranked`/`note`）；新增配置 `VEC_BASE_URL`/`VEC_API_KEY`（默认复用 `LLM_*`，`VEC_TIMEOUT=300`）/`VEC_EMBED_MODEL`/`VEC_RERANK_MODEL`/`VEC_EMBED_DIMENSIONS=0`（**不传 dimensions**；平台不支持 MRL 降维，实际 4096 维）/`RETRIEVAL_RECALL=50`/`RETRIEVAL_TOP_K=5`/`VEC_BACKEND=local`/`OPENSEARCH_*`（索引 `pm-ai-chunks`）；`GET /health?with_vec=true` 返回 `vec` 块（ok/detail/models/backend/embed_model/rerank_model/dimensions）；向量缓存在 `work/vectors/<doc_id>.json`（含 model/dimensions，切片内容变了自动失效；**向量与索引都是可重建物，不进主系统**）；向量服务不可用时**降级为关键词检索**并在 `note` 写明原因（与 OCR 降级性质不同：答案仍带页码来源）；**实测**：开发机跑通**离线接线演练**（`--offline`：解析一个文本型 PDF → 1 个切片 → 混合检索命中并带页码与分数），质量门 **55 用例**全绿 + `ruff check` / `ruff format --check` 通过；**未验证（如实）**：开发机连不上政务内网网关（`URLError: timed out`），真实向量化/重排/语义判别**尚未验证**，需在有内网访问的机器上跑 `python scripts/vec_try.py`（默认自检）；**检索层存储选型统一为 OpenSearch**（崖山内核自带向量能力仅作备选、不作选型基线），**适配层尚未实现**（`VEC_BACKEND` 只支持 `local`，配置成 `opensearch` 会显式报错而非静默降级），**下一步：部署 OpenSearch 并补适配层** | `2e729e9` |
-| ai-1.0.0 | 2026-09-20 | **AI 能力服务全量 Java 化：`ai-service`（Python/FastAPI）→ `ai-backend`（Spring Boot 3.3.5 / Java 17）** | 与主系统**同栈**、仍**独立构建与部署**（默认 8100）。四类能力全部移植：**平台 OCR**（`PlatformOcrClient`：批量 ≤16 页/请求、并发 12、"批量响应 blocks 在 `results[i]` 不在顶层"的坑、失败页占位**不兜底**、健康探针带 TTL 缓存）、**PDF 解析**（PDFBox 3 替代 PyMuPDF：页数 / 逐页文本 / 按 DPI 渲染 JPEG q85）、**确定性校验**（`Checks`：`BigDecimal` 大写金额解析与互校、比例合计容差 ±1、数值写法规整、答案数字可溯源；Java 正则显式 `UNICODE_CHARACTER_CLASS`，`BigDecimal` 一律 `compareTo` + `stripTrailingZeros` 归一）、**大模型**（`LlmClient` / `Prompts`（提示词**逐字照搬**）/ `ToolAgent`（8 轮工具循环 + 轮数用尽禁用工具再问）/ `QaService`（单条 system 必须在最前）/ `AnalyzeService`）、**检索链路**（`VecClient` + `RetrievalService`：字符 2-gram + IDF 关键词 + 向量召回 → 去重融合 → Reranker 精排；向量缓存 `work/vectors/`；向量/重排不可用**降级关键词并写 note**）；新增 `OpenSearchIndex` kNN 适配层（**未实测**：集群未部署；配 `opensearch` 时**显式报错、不静默降级**）。接口层：`/health`（`with_ocr`/`with_llm`/`with_vec` 三探测）、`/analyze`、`/ocr/pdf-info`、`/ocr/file`、`/documents`（增删查）、`/upload-tasks`（**先返回、后台解析**、状态机、取消/移除、重启把残留标失败）、`/chat`；响应形状与 Python 版**逐字段一致**（成功 `{code,data}`，失败 HTTP 状态码 + `{"detail"}`）。**踩坑（都已写进代码注释）**：Lombok 注解处理器必须显式配 `annotationProcessorPaths`（否则满屏"找不到符号"、看着像缺类）；`@Async` 自调用走不到代理（改显式线程池提交）；`StoredDoc.PageInfo.page_no` 必须 `@JsonProperty`（否则页码静默丢失、整页被误判成空白页）；`.env` 需 `spring.config.import` 才等价于 Python 的 dotenv。**实测（真实内网网关 `10.254.208.35:8090`）**：扫描件平台 OCR 正确识别《中标通知书》正文；`/analyze` 8.73s（tokens 1375+779）输出带 `[P1]` 来源与置信度的结构化 markdown；上传任务 `QUEUED→DONE` 1.47s；`/chat` 10.27s、工具轨迹 `search_documents×2 → read_page`，对上"中标金额"给出金额并主动标注"千分位是中文逗号、**存疑**请核对原件"，对"付款方式"如实回答**文档中未找到**并给出依据。**74 个 JUnit 用例全绿**（`ai-1.0.1` 收口时为 81）；`Checks` 与 Python 版做过 **35 个用例的逐字段差分对照，完全一致**。Python 侧代码/脚本/文档的清理见下一轮 | `7f232c9` |
-| ai-1.0.1 | 2026-09-20 | **清理与回归单一主线：删除 Python 侧 `ai-service`，知识资产迁入 `ai-backend`** | Python 侧代码/脚本/测试/文档整体删除（`ai-service/` 50 个受控文件：2 份手册迁入 `ai-backend/docs`、其余 48 个删除），只保留**仍然有价值的知识**并迁入主线：两份只读接口手册（`平台OCR调用使用手册.md`、`Qwen3-VL-Embedding-Reranker调用手册.md`）与四份规划文档（架构评估与规范化、知识库总体架构与演进路线、知识库落地实施方案、embedding 端点部署方案）落 `ai-backend/docs/`，另新增《平台能力实测结论》把散落在 Python README 里的实测数字与踩坑结论固化下来（含平台 OCR 渲染参数/印章编造/并发、置信度四层口径、思维链吃光额度、单条 system、Embedding 不支持 MRL 降维、Rerank 返回入参下标、质量门用例数）；合成样本迁到 `ai-backend/work/samples` 并同步 `verify-e2e.ps1`；**保真修正**：PDFBox 逐页文本换行归一（`\r\n`→`\n`）且整页空白回空串，使 Java 与 PyMuPDF **逐字节一致**（电子版 182==182、扫描件 0==0，此前是 191 vs 182 / 1 vs 0）；旧 Python 服务容器退役（端口让给 Java 版）；全部相对路径引用（手册位置、样本路径、curl 示例）同步更新；**OpenSearch 仍待集群部署**（适配层已就绪、配 `opensearch` 显式报错） | `4301cf6` |
-| docs-1.0 | 2026-09-20 | **文档与脚本集约化重整（跨主系统 + AI 能力服务）** | ① **修表格格式**：ITERATION 总表内夹了空行，导致 `ai-1.0.0`/`ai-1.0.1` 两行被"踢出"表格（Markdown 里**空行即结束表格**）——已去除；全仓脚本体检另修 1 处单元格裸竖线（厂商手册表格里**裸竖线 → `\|`**）。② **建两张地图**：新增 [`docs/README.md`](docs/README.md)（**唯一文档地图**：按角色导读 + 权威文档清单 + 已核减登记 + 维护约定）、重写 [`scripts/README.md`](scripts/README.md) 为**脚本与操作唯一清单**（场景速查表 + Shell 要求 + 分组明细；如实记录本机**无 Git Bash**、`scripts/*.sh` 暂时跑不了，并给出两条替代路径）。③ **核减过程性文档**（理由：一次性/已完成/已被取代的计划留在仓库只会制造歧义）：崖山两份（可行性分析 + 迁移实施方案）压缩为《崖山数据库与迁移约定》、知识库两份合并为《知识库实施方案与路线》、附件智能处理自测方案压缩为《附件智能处理-验收标准与现状》、双机 ARM 与 Gitea 两份并入《部署与发布全流程手册》附录 A/B、删除《embedding 端点部署方案》（平台已直接提供）《架构评估与规范化方案》（结论已在迁移对照表与 ITERATION）《流程模板图形化评估》（功能已于 v2.3 移除）。④ 根 `README.md` 增加"两张地图"入口，并把"文档地图同步""Markdown 表格两禁忌"写入硬性维护约定。 | `fc179f5` |
-| docs-1.1 | 2026-09-20 | **重要文档同步性审计 + 目录整理（仓库上移）+ AI 前端方案评估** | ① **同步性审计**（README / ITERATION / 设计方案 vs 现状）：发现并修 **2 处**——根 README「当前版本」仍写 v3.5（改为 主系统 v3.5.1 ｜ AI ai-1.0.1 ｜ 文档 docs-1.0）、设计方案 §7 页面结构里的项目详情页签仍是 5 个（与 §6.2 的"v3.5 起最多 8 个"不一致，已统一为 8 个）；核对无误的项：数据模型 **14 张表**（V1 建 9 张含 `sys_dept`、V3 已删 → 实存 14，与设计稿一致）、崖山/MySQL 表述均已是历史口径、脚本与端口与 `scripts/README.md` 一致。② **Python 残留排查**：全仓**无** `.py`/`pyproject.toml`/`requirements*`/`__pycache__`/`.venv`/`.pytest_cache`/`.ruff_cache`；构建资产（Dockerfile/compose/yml）里无 Python 基础镜像与依赖；仅剩 Java 注释与文档中的**历史溯源提及**（如"移植自 `checks.py`"）。③ **目录整理**：删除 `project/` 下无用内容（最初静态原型 `demo/`、已被现设计稿 §11 覆盖的 `设计方案-v0.1`、npm 缓存 `.devtools/` 1660 项、跑服务留下的 `work/`、0 字节文件），把**本机专用资产**（数据库导出/口令清单/SSH 公钥 + 两个本机启动助手）收进仓库内 **`local/`（已 gitignore）**；仓库由 `Desktop\project\project-manager` **上移到 `Desktop\project-manager`**，旧 `project\` 已删除；启动助手的 `ROOT` 改为相对路径 `%~dp0..`。④ **AI 前端方案**：新增 [`docs/AI前端与集成方案.md`](docs/AI前端与集成方案.md)——评估三条路线后**否决"独立 React 前端"**，推荐**并入主系统前端**（新增「AI 与知识库」菜单 + **全局悬浮对话图标**），含知识库面板五页签设计、主系统代理与 V13（`attachment_ai_task`/`ai_index_status`/`ai_ask_log`）、nginx 同源与鉴权边界、P0~P3 分期（P0 3~5 人日）与风险对策。⑤ 新增 `scripts/check-docs.mjs` 回显扫描根（默认扫当前工作目录，在仓库外执行会扫错对象） | `cc73509`（§⑤ 为 `a4cb785`） |
-| v3.6.0 | 2026-09-20 | **AI 与知识库 P0：并入主系统前端 + 主系统代理层（V13）**| ① **前端**：新增「AI 与知识库」菜单 `/ai`（文档库／任务队列／服务自检三个**真正可用**的页签，不放占位）；**全局悬浮问答 Drawer**（与 `/ai` 页**共用同一份对话组件**，顶部显式显示并默认跟随页面范围：项目详情页=该项目）；**引用可点击跳原文第 N 页**——为此给 `AttachmentPreviewModal` 加**纯增量**可选参数 `pageNo`（仅 PDF 拼 `#page=N`，不传时行为不变），`attachmentId` 由主系统回填、映射不到则显示"附件已删除"而不做坏链接；附件中心加索引状态标签（未解析／解析中+进度／已可检索／解析失败+原因）＋重新解析＋批量补解析；🔴 自查修掉**React #310 回归**（新增的 `useMemo` 落在 `if (!detail) return` 之后，首屏与加载后 hook 数不一致——`tsc`/`vite build` 发现不了的崩溃型缺陷）＋ `useLocation` 死引用（并纠正 `location.search` 依赖不随路由变化的问题）。验证：`npm run build` EXIT=0、`--noUnusedLocals` 清零。② **主系统后端**：**迁移 V13**（`attachment_ai_task`、`attachment` 加 `ai_index_status`/`ai_doc_id`/`ai_indexed_at`（全可空、存量零影响、NULL 归一到 NOT_PARSED）、`ai_ask_log` 审计留痕）+ `module/ai/**`（`AiServiceClient` 唯一适配 AI 原始契约且双超时、`AiScopeResolver` **权限与作用域在主系统收口**、`AiAnswerAdapter` 含 citations 回填 attachmentId、`AiChatService` 问答+留痕、`AiTaskService` 触发/重试/状态回写、`AiTaskRecoveryRunner` 启动清理残留任务、`AiHealthService` 永远给结论）；AI 不可用时 `/chat` **严格 503 不降级成"未找到"**，读接口用主系统自有记录作答；`citations` 缺失一律空数组、**绝不从 `trace.brief` 抠页码**。验证：`mvn -o test` 66 例全绿（全 mock），过程中修掉 4 个真实缺陷（含 **4xx 被误判成"AI 服务不可用"**的产品缺陷）。④ **上传后自动触发解析**（方案 §3.3 要求）：在 v3.2 两段式上传的**后台推送线程**里、附件落库成功**之后**发布事件，由**独立单线程执行器**（有界队列 200 + CallerRunsPolicy，刻意不复用上传池以免大文件解析挤掉后续上传）异步触发；**AI 失败绝不影响上传**（三层保证：监听者吞异常 + 事件单向 + 发布方再包一层 try，专门有测试钉住）；开关 `pm.ai.auto-parse`（`AI_AUTO_PARSE`，默认 true）**关闭时连事件都不发**；失败时置 `FAILED`+原因（而非 `NOT_PARSED`，否则界面显示"未解析"、没人会去查为什么没解析成）；顺带修掉一个真问题——后台线程没有 `AuthContext`，自动解析的留痕会记成"操作人为空"，故给 `OperationLogService` 加显式传操作人的重载（自动/手动/重试分别记 `AI_AUTO_PARSE`/`AI_PARSE`/`AI_RETRY`）。③ **工具集评估**：新增《AI工具集与检索编排评估》——结论是 3 个工具一个都不能删（平台给的是无状态能力，工具解决有状态编排与本地数据；平台没有"语料库"概念），但要重排分工（检索默认服务端预取、诊断字段不下发模型、未来 4 个业务查询 RPC 在模型侧合并成 1 个工具），并明确**不引入** LangChain4j/Spring AI。 | `7299404` |
-| ai-1.1.0 | 2026-09-20 | **`/chat` 结构化引用 + 请求字段名对齐（AI 服务）** | 前端"引用可点击跳原文"的前置条件：`/chat` 原先只返回 `{answer,trace,scope,llm,stopped_reason,error}`，**页码/片段/分数全被丢掉**。新增请求级 `CitationRegistry`——命中在**模型看到时就带 `cite` 编号**（`doc_id+page_no` 去重、按首次命中顺序分配、只增不改、同页重命中只刷新分数），提示词要求句末按 `[cite]` 标注，响应**追加** `citations:[{index,doc_id,filename,page_no,snippet,score}]`（既有键顺序与语义一字未动，键顺序不作契约）。**顺带修掉"静默丢参"真 bug**：契约写 `doc_ids` 而 Java 字段实为 `docIds` → 按文档发 `doc_ids` 会被静默忽略、检索范围退化成"答全库"（不报错的最危险一类），已用 `@JsonProperty("doc_ids")+@JsonAlias("docIds")` 两种都收并写进契约文档；同时清掉提示词里推荐**已删除工具** `list_documents` 的旧文案。验证：`mvn -o test` **94 例全绿**（既有 81 例未改 + 新增 13 例）；**真实内网网关 e2e** 两种字段名都真的被解析（用不存在的 docId 反证），`citations` 页码与 snippet 与原文逐字一致；`verify-e2e.ps1` 修字段搬家缺陷 + **新增 citations 断言**，整脚本真跑 EXIT=0。**遗留**：AI 服务**无任何入站鉴权**（依赖网络隔离，独立待办，不在主系统侧假装修好）。 | `7299404` |
-| docs-1.2 | 2026-09-20 | **开发机脚本 PowerShell 化 + 文档与脚本收口**| ① `docs-1.0` 遗留项落地：`scripts/{make-release,dev-reload,db-sql}.sh` → **Windows 原生 `.ps1`** 并删除 `.sh`（`pm-upgrade.sh` 与 `ai-backend/scripts/check.sh` 因只在 Linux/CI 跑而保留）；必须偏离 bash 的地方（无 `gzip.exe` → `.NET GZipStream`；`java -D…` 裸参数被按 `.` 拆参；PS 5.1 对原生命令 `2>$null` 抛终止性错误；`curl` 是别名）已写进脚本注释。② **编码定案**：`scripts/*.ps1` 一律 **UTF-8 带 BOM + CRLF**（实测 PS 5.1 对无 BOM 的 UTF-8 按 GBK 解析，中文字面量**在解析期就坏**；"无 BOM+中文+5.1 可跑"三者不可兼得），写入 `scripts/README.md` §0.2 并明确"别顺手改成无 BOM"。③ **验证**：三脚本 × (PS 5.1 + PS 7) 解析校验 6/6；`db-sql.ps1` **真实执行**（只读查询返回 11 行，走 `.env` 档，口令只打印长度、不打印不落盘）；`make-release.ps1`/`dev-reload.ps1` 因本机 Docker 引擎未启动**未实际执行**（只做逐段比对 + 隔离探针），其 gzip 产物的 `docker load` 闭环**登记为待验证项**。④ **文档收口**：`scripts/README.md`／根 `README.md`／`deploy/README.md`／`docs/部署与发布全流程手册.md`（§2.3 手工打包整段改为"等价说明、不可照抄"的 PowerShell 步骤，`\| gzip` 与 `ls -lh` 清零）／`jdbc/RunSql.java` 与 `demo-reset.sql` 注释／本文件 4 处失效的"当前用法"；新增《AI工具集与检索编排评估》并登记进 `docs/README.md`；`docs/AI前端与集成方案.md` 增 §9 冻结契约与 §10 前端工程规范，并**修正"nginx 加 `/ai-api/` 直连 AI 服务"的自相矛盾结论**（会让浏览器绕过主系统权限解析）。收尾：`check-docs` 19 份 / 0 问题（体检本轮真抓到 2 处自己引入的问题并已修）。 | `7299404` |
-| docs-1.3 | 2026-09-20 | **专项论证：要不要引入 LangChain4j（文档处理 / 会话记录）** | 结论**不引入**，并把依据落到《AI工具集与检索编排评估》§7（原 §5 的"不做"改为指向它）：① **逐环节对照**——解析（通用 Tika 路径拿不到"文本层 vs 平台 OCR"路由与页级失败语义，等于用未验证行为替换已验证行为）、切片（换默认切分必须重测召回，而我们还没有评测集）、检索（`OpenSearchEmbeddingStore` 官方只写 exact kNN + metadata filter，**混合检索仍是社区 PR**，而我们已实测"混合召回 → Reranker 精排"分数序）、重排/OCR（框架无关）→ 净收益为负或接近零；② **会话记录三条硬伤**（官方文档自证）：**只有 memory 没有 history**（要完整历史得自己存）、**被淘汰的消息会从 `ChatMemoryStore` 一并删除**（与"审计留痕不得被窗口淘汰"直接冲突）、**会把状态放进 AI 服务**（破坏"主系统是唯一事实源、AI 服务无状态"这条已定边界）——为省几十行样板代码破坏边界不划算，P2 会话管理应在主系统建会话/消息表，与 `ai_ask_log` 同一条数据；③ **量化重估触发条件**（第二家模型/网关、工具数 >8 或需并行工具调用、需接 MCP、文档格式超出 PDF+扫描件、团队愿以可复现性换开发速度）；④ 给出**不返工的三条接缝**（`SearchPort`/`DocumentReader`/`Tools`）与**三条底线**（平台 OCR 路由与页级校验、引用编号与出处、主系统权限/口径/留痕）；⑤ 明确真正的短板是**评测集**而非框架：先做 10~20 条迷你评测集，再做限时 spike（同文档同问题对比代码行数/延迟/引用页码准确率/依赖体积/审计明细可得性）再用数字决定。 | `26072ad` |
-| v3.6.1 | 2026-09-20 | **部署配置补全：把 AI 接入参数真正贯通（否则服务器上 AI 必然不可用）** | v3.6.0 交付了 AI 功能，但**部署资产没接**：两个 compose 都没给 backend 传 `AI_*`，容器里的 `AI_SERVICE_BASE_URL` 会是默认 `127.0.0.1:8100`（=后端自己），**AI 功能一定不可用**；而 `AI_AUTO_PARSE` 应用内默认 `true`，会让每次上传都记一条"解析失败"。本轮修：① `deploy/docker/docker-compose.yml` 与 `docker-compose.deploy.yml` 的 backend 增 6 个 `AI_*` 变量 + `extra_hosts: host.docker.internal:host-gateway`（Linux 上容器访问宿主机必须映射）；② `.env.example` 新增 AI 段（逐项说明、"**绝不能填 127.0.0.1**"、首部署建议 `AI_AUTO_PARSE=false`、AI 集中部署的建议）；③ 新增 [`ai-backend/docker-compose.deploy.yml`](ai-backend/docker-compose.deploy.yml)（服务器专用：无 `build:`、`pull_policy: never`、`AI_BIND_IP` 绑内网、`work` 卷持久化、healthcheck、日志限额）；④ 文档：`deploy/README.md` 新增 §1.1（三个变量 + 部署顺序 + 两条边界）并修过期数字（`V1~V9`→`V13`、**11 张→16 张**、补"迁移无回滚、升级前先备份"）、部署手册（§3 `.env` 清单加 AI 段、§8.1 **构建平台必须与目标机一致**（ARM 服务器上 amd64 镜像会 `exec format error`）、§8.3 新增"服务器无源码部署 AI 服务"三步 + 主系统接入 + 双机应集中部署、§5 验收加 A7/A8、质量门 81→**94 用例**）、`崖山数据库与迁移约定.md` 与根 `README.md` 的 `V1~V12`→`V1~V13`。**验证**：四个编排文件 `docker compose config --quiet` 全部 **exit 0**，且 `docker compose config` 确认 `AI_*` 与 `extra_hosts` 确实解进了 backend 服务。 | `5cff88f` |
-| v3.6.2 | 2026-09-23 | **构建提速（222s→24s）+ AI 服务获得与主系统对等的发版链路** | ① **构建提速**（实测："改了代码 → 出发布包"从 ~7 分钟降到**几十秒**）：三个 Dockerfile 的编译阶段改 `FROM --platform=$BUILDPLATFORM`（`mvn`/`npm` 跑**构建机原生架构**，只让最终镜像层是目标架构）＋ BuildKit **cache mount** 复用依赖（`/root/.m2/repository`、`/root/.npm`；挂 `repository` 子目录而非 `/root/.m2`，否则会把镜像加速的 `settings.xml` 遮掉）。**实测**：后端 `mvn package` **222s → 47.3s（首次）/ 24.3s（改代码后稳态）**、前端 `npm run build` **218s → 103s**、AI 镜像首次构建 **44s**；三个镜像仍为 `arm64/linux`（换构建阶段**没有**漏进最终镜像）。② **AI 服务发版链路与主系统对齐**：`make-release.ps1` 新增 `-Project main\|ai`，AI 目标产出 `dist/pm-ai-release-<版本>/`（镜像包 + 服务器专用编排 + `.env.example`（预填 `AI_IMAGE_TAG`）+ `服务器部署步骤-ai.txt`）；`dev-reload.ps1` 新增 `-Project ai`；`ai-backend/README.md` 补"四条链路"对照表。③ **主系统"只重建改动那一端"**：`-Only backend\|frontend [-ReuseTag <旧版本>]`（未改的一端 `docker tag` 复用并**打印来源 tag**；复用镜像做架构校验，避免混架构包；来源校验在构建之前，写错立刻失败）。④ **闭环历史遗留**：主系统包与 AI 包的 `docker save`→`docker load` **双双实机验证通过**（此前挂在 Backlog 两次）。验证：三套流程真机跑通（整包 72.9s、`-Only` 打印"复用 pm-frontend:v3.6.2 → v3.6.3"、AI 包 122.3MB）；AI 镜像起容器 `/health` 返回 `code:0`；脚本干跑 16 例 × 两壳 + docker 桩 11 场景 × 两壳（BAD=0）。 | `c13a054` |
-| v3.6.3 | 2026-09-23 | **服务器"一个根 + 两个隔离项目 + 一个统一入口"：`main/` + `ai/` + `pm.sh`** | 起因是 6 条现状问题：目录假设过时（主系统 `pm/app`+`pm/releases`，AI 又写在 `pm-ai/…`，两个项目散在两棵树）、`pm-upgrade.sh` 只认主系统（只切 `IMAGE_TAG`、只认 `pm-backend`）、没有统一启停、本地一键启动不含 AI、两套发布包内容不一致、路径散落多处。改动：① **服务器布局**：`/home/lhim/pm/{pm.sh, main/, ai/}`，每个项目目录含 compose + `.env` + `.env.example` + 部署步骤 + `releases/` 镜像包，**发布包按同一树形产出**（`scp -r dist/<包>/* …:/home/lhim/pm/` 一次到位）；② **新 `scripts/pm.sh`（716 行，取代并删除 `pm-upgrade.sh`）**：唯一入口 `start\|stop\|restart\|status\|logs\|upgrade <main\|ai> <镜像包>\|help`，**start 先起 ai 再起 main、stop 反序**，`upgrade` 自动 load + 切对应 `.env` 的 `IMAGE_TAG`/`AI_IMAGE_TAG`（备份 `.env.bak`）+ 重启 + 健康检查；main 的健康检查**要求 body 含 `"db":"up"`**（`/api/health` 恒 200，只看状态码会把"库不通"误报成可用）；两包装错会被拒绝（exit 2）；**工程名=目录名**（不传 `-p`，与手工 `docker compose` 同一工程）；③ **本地一键启动含 AI**：`start-dev.cmd` 第 4 步拉起 AI（失败只警告不拖垮主系统、缺 `.env` 给提示），`stop-dev.cmd` 加 8100；④ **模板/编排**：`.env.example` 补 `AI_IMAGE_TAG`/`AI_BIND_IP`/`AI_WORK_DIR`，`ai-backend/docker-compose.deploy.yml` 去掉写死的 `name: pm-ai`（否则"工程名=目录名"对 AI 不成立）；⑤ **文档**：手册新增 **§0.4 从旧布局迁移**（工程名变化会撞固定容器名、必须搬旧 `.env`、**别用 `cp -r` 覆盖新编排**）并全篇改口径，`deploy/README`、`ai-backend/README`、根 `README` 同步。**验证**：`pm.sh` 在容器 Ubuntu bash 里 `bash -n` exit 0（本机无可用 bash：WSL 默认发行版没有 `/bin/bash`）+ 参数分支逐条实测；**不重新构建**（`SKIP_BUILD=1`）重打两个包，两棵树逐项核对（`pm.sh` 与源逐字节一致、compose 与源逐字节一致、`AI_IMAGE_TAG` 已预填且无 BOM）、gzip 解压 CRC 通过；顺手修掉步骤文本里 `${WEB_PORT:-8080}` 被 PowerShell 当变量展开成空串的真 bug。 | `abbb0bb` |
-| v3.6.4 | 2026-09-23 | **部署流程"一页纸"重排（消除"没有明确流程/解释太多/步骤分散"）+ 容器名冲突的现场提示** | 起因是运维在真机上按手册操作时反馈"文档太乱、没有一个明确的流程、太多解释性内容、流程分散"，同时实际踩到 `container name "/pm-backend" is already in use`（`docker stop` 不解开占用；工程名从 `app` 变 `main` 而容器名写死）。改动：① **手册 §0 整段重写为"照抄即可"的线性清单**（0.1 主系统 6 步 / 0.2 AI 服务 5 步 / 0.3 日常操作 / 0.4 旧布局迁移 4 条命令 / 0.5 最常见 3 个报错 → 一条命令 / 0.6 速查），**不放解释性内容**（要"为什么"再往后翻），原 §0.1~§0.3 的背景与目录约定压缩进 §0.6（实测数字与踩坑结论一条没丢）；② `deploy/README.md` §1 与手册 §0 改为**逐行同一套命令**（含"让主系统连上它"）；③ 补两条易错点：**滚动升级显式成步**（先升一台验收再升第二台）、**AI 自检口径**（`with_ocr=false` 只是探活，完整自检要 `with_ocr=true&with_vec=true` + 界面自检页四项全绿）；④ 修掉 §0 重排后 §2.2/§2.4/§8.4 共 4 处过期交叉引用（`§0.3/§0.1` → `§0.6`）；⑤ `pm.sh` 的 `upgrade` 失败分支原来只给一句"排查：bash pm.sh logs main"，现在**直接把补救命令打出来**（`docker rm -f pm-backend pm-frontend pm-ai-backend`，并说明"`stop` 不解开占用、必须 `rm`" + 本地卷名随工程名变化的提醒）。验证：`pm.sh` 容器内 `bash -n` 通过、补丁段逐行核对；`check-docs` 19 份 / 0 问题。 | `fa4c426` |
-| v3.6.6 | 2026-09-23 | **修生产 500（运行期缺 `reactive-streams`）+ 深度自检 + OBS 缺对象日志** | 生产反馈：手动点附件解析报 **500「系统繁忙」**、自动解析从不产生任务。真机日志根因：`NoClassDefFoundError: org/reactivestreams/Publisher` —— 后端 AI 代理用 Spring 6.1 `RestClient` 走 multipart，而 `MultipartBodyBuilder` 的常量池本身就引用 `Publisher`，项目只依赖 `spring-boot-starter-web`（无 webflux/reactor）→ 该类在运行期链接失败（**问答 `/chat` 同一条路径也会 500**）。**教训**：66 个单测全绿却线上炸，真因不是"mock 掩盖"，而是 **`AiServiceClientTest` 从未覆盖 `submitParse`（multipart）这条路径**；故修法 = `backend/pom.xml` 补 `org.reactivestreams:reactive-streams`（版本由 BOM 管 → 1.0.4）**＋ 新增真 socket 回归测试**（JDK `HttpServer` + 真 `RestClient`，5 例；实测"修依赖前 3 条红、修后全绿"）。另修：① 服务自检三个模型从「未知」改为**三态（可用/不可用/未探测）+「深度自检」按钮**（`GET /api/ai/health?deep=true` → `with_llm&with_vec`，深探走长超时）；② OBS 缺对象时 WARN 打出 **bucket + 完整 object key + file_path + 核对提示**（用户可见 404 不变）。验证：`mvn -o test` **75 例全绿**、前端 build 0 错、镜像内运行期自检 `Publisher` 加载成功（旧镜像 `ClassNotFoundException`）、两个镜像均 arm64。 | `5c0bcc4` |
-| v3.7.0 | 2026-09-23 | **P2 受控查询：结构化事实走主系统受控查询 RPC + 口径同源 + 评测集** | 需求来自用户实测：问"某项目某阶段有几个附件"，**模型只数出已入库的 1 个**——AI 侧只有 `search_documents / read_page / calculate`，**看不到任何业务数据**。定案走 **B 方案（受控查询 + 口径 + 评测集）**：AI 不直连库、不生成 SQL，结构化事实一律反向回调主系统的受控查询接口，并把"口径"与"验收量尺"一并做出来。**为什么不做 A 方案（把"项目事实块"注入提示词）**：注入的是**一次性快照**，用户一改数据答案就错，且模型无法回答"具体某一阶段/某一笔付款"这类需要收窄的追问；快照还会随会话膨胀、把事实源搬到 AI 侧，与"主系统是唯一事实源"的既定边界相反。① **主系统**：4 个 RPC（`projects`/`contracts`/`payments`/`stats`）+ `scope_token`（同 `JWT_SECRET`、`typ=ai_scope`、`jti`、上限 **300s**，越权**在 mapper 之前**拒绝且对库查询 **0 次**）；口径抽 `ProjectMetricsService` 复用（与详情页**逐位一致由构造保证**，不是靠约定）；`AiQueryEntity` 字段白名单**即 400 提示原文**；`operate_log` 逐次留痕 + `ai_ask_log` 记查询次数/entity（**迁移 V14**）；附件预览加 `Cache-Control: private` + `ETag` + 304（并修掉 `file_size` 为空时发字面量 `"null"` 的 Content-Length 缺陷）；`stats` 支持 `projectIds` 收窄。② **AI 侧**：条件注册的**第 4 个工具** `query_business_data`（**不传 `biz_query` 时行为与本版本前逐字节一致**）+ 四条路由铁律（A 系统事实必须查系统／B 文档内容仍走文档并给 `[cite]`／C 引用系统数字必须带口径与数据时间、混用分开陈述／D 不许用 `calculate` 反推系统已有数字）+ 错误映射（403/4xx/空结果/5xx 四类话术，明确"**空结果 ≠ 调用失败**"），工具超时 **20s**。③ **前端**：系统数据区块（值 + 口径 + 数据时间，与文档引用**视觉区分**）、问答超时 **180s**、全屏预览**不再重建 iframe**（不再重复下载）。④ **评测集**：`eval/smoke-30.json` 35 题 + `scripts/eval-ai.mjs`（真值取自**页面接口**、`--scope-token` 交叉校验、`--dry` 数据集体检、漂移快照）。**验证**：backend **147 例**、ai-backend **129 例**、前端 build **0 错**、`check-docs` **0 问题**、三镜像 **arm64**、两个包 **`docker load` 成功**、`--list-truth` **20/20**。**未验证**（照实登记）：真机 nginx 反代下回调连通性、崖山 `FETCH FIRST n ROWS ONLY` 实际执行、`operate_log/ai_ask_log` 真实落库、V14 在真库的 ALTER、OBS `getObjectMetadata` 的 ETag 取值、180s 长问答后段仍能查（目前只有单测推理）、`/api/ai/chat` 全链路未打真实系统（评测用 mock 跑通判定链）、§11 交叉校验因拿不到 `scope_token` 恒 `n/a`。 | `0b49917` |
-| docs-1.5 | 2026-09-23 | **AI 模型调用配置评估 + 并发上限推导 + 「统一管理 + 任务环境隔离」队列方案（只评估，不改源码）** | 需求来自用户三问：① 调用配置是否合理 ② 能否提高并发 ③ 要不要加统一管理 + 环境隔离的任务队列。新增 [`docs/AI模型调用与任务队列评估.md`](docs/AI模型调用与任务队列评估.md)，逐调用点给出**真实配置值 + 代码位置**（超时/重试/并发/批量/上限），并做量化推导。**结论**：① 配置"能用但不合理"——四类模型共用一个网关与**一个 300s 超时**、`LlmClient` 的 `timeoutSeconds` 参数**未生效**（`ping(15s)` 实际按 300s 发）、除 OCR 外**无任何并发上限**、rerank 一次打 **75 对**不分批、**全链路重试 0 次**；② 并发**能提，且不用加机器**：问答上限今天 **≈0.16 QPS（≈10/分钟）且由重排单点决定**（75 对 × 2 次检索 ÷ 实测 24 对/s），**recall 50→20 即到 ≈0.4 QPS（约 2.5×）**；向量化今天只跑出平台能力的 **~12%**（串行批 32 ≈18.5 条/s），改并发 8 为 **147.9 条/s（≈8×）**，3,000 切片补算 **162s→20s**；`OCR_CONCURRENCY=12` 对典型文档**根本不生效**（`workers = min(12, 批数)`，8 页文档只有 1 批在飞）；③ **队列值得做，但要做薄**：隔离与背压是真缺口，但**不要在 AI 侧再建持久化队列**（会与 `attachment_ai_task` 形成两个事实源——今天的 `work/tasks.json` 就是教训），改为"**主系统 DB 唯一事实源 + 抢占式领取 + 公平调度**，AI 侧只留**每模型信号量 + 交互/批量两条通道**"。**量化触发点**：本地"进程内向量"在 **≈4,000 切片**时给每次提问加 **+1s**、15,000 切片 **+3.8s**（实测单切片向量 JSON **38,333 字节**，本轮真机读数），4 并发问答常驻 980MB，且 `local` 是**进程内状态 → AI 必须单实例**（需要 2 实例时 local 立刻不成立）⇒ 建议 OpenSearch 从 P2 **上提为 P1**。**P0 五项**：超时对齐（chat 150s/embed 30s/rerank 20s，且 < 调用方 180s）、重排降配、向量化并发化或前移、队列满**诚实失败**（今天队列满 → 500 + 任务**永久 QUEUED** + `work/tmp` 残留）、每模型信号量。**未确认项 11 条照实登记**（含"支持降维"前提与本仓库实测 HTTP 400 的冲突、OCR 并发曲线自相矛盾、rerank 34ms 语义）。**无源码变更** | `81ff293` |
-| docs-1.6 | 2026-09-23 | **为两台新服务器出 OpenSearch 部署与接入文档 + 部署资产（含 2 节点 quorum 明账与升级路径）；架构 x86_64 + 按官方 Docker 文档对齐（含 REST TLS 取舍）；最终路线：tar.gz + systemd（无 Docker）；部署根 /home/opensearch/（D 方案＝专用账号家目录，程序/配置/数据/日志/备份分离）；并新增 OpenSearch Dashboards（同机 5601 + systemd unit + "快照必须含系统索引"的修正）；版本 3.1.0（按 3.x 官方重核：k-NN 引擎/查询语法变更）+ 安装包目录统一 /home/opensearch/ + 仓库资产落位对照表（属主/权限/install 命令）+ 两条省事路径 + 落位/权限 7 项补齐 + 收口 4 条 + **修订六：主线去分支（删校验与搬运叙述）、按真机现状写成唯一路径，章节重排（§0~§11 + 附录 A/B/C）** + **修订七：防火墙提前到宿主准备（先收暴露面再起服务）、去强调词、附录 B 增 B.2** + **修订八：修 `chmod 664` 范围错误（导致 `status=203/EXEC`）+ 新增 §4.5 可执行位恢复与 §8.5 排障条目** + **修订九：由部署记录改写为傻瓜式部署手册（前置条件 + 20 步四件套 + 总清单）** + **修订十：补 Dashboards 侧同源漏洞（`status=126` + 恢复块 A + 两棵树判据）** + **修订十一（docs-1.7）：把 步骤 19 从占位句写成可复制的真实步骤（5 步固定顺序 + 不静默降级 503 + 建索引两种方式的取舍 + 参考 C 同步落定）** + **修订十二：把 步骤 16 / 附录 E 的手工建索引参数对齐到代码（`ef_construction` 128→**100**、`refresh_interval` `-1`→**`1s`**，并写明"以本节参数为准；索引一旦存在不会被服务改写，建错了要 `DELETE` 重建"），收掉"照手册手工建出的索引与代码不一致且永远不会被自动纠正"这处分叉；步骤 19 ①-1 的取舍说明随之简化** | 新增 [`docs/OpenSearch部署与接入.md`](docs/OpenSearch部署与接入.md)（照《部署与发布全流程手册》§0 的"照抄即可"线性清单写）+ 三个配套资产（Docker 路线：`docker-compose.yml` / `.env.example` / `os.sh`，**已在【修订二】中删除**）。**关键决策**：① **定稿单节点**（`10.254.212.110`，8 核/16GB/200GB；`discovery.type: single-node`、`-Xms8g -Xmx8g`、`bootstrap.memory_lock: true`、索引 **1 主分片 + 0 副本**、健康检查期望 **green**）；② **2 节点 quorum 明账**——选举需多数派，`N=2` 时 quorum = **2 票** ⇒ 挂一台即**失去 master、集群不可写**（副本=1 只保证不丢数据、不保证可用），故 **2 节点相比单节点几乎换不到可用性却多一倍运维复杂度，明确不推荐**；真 HA 必须第 3 台（dedicated cluster-manager，届时只改 `discovery.seed_hosts` 与 `cluster.initial_master_nodes` 两个参数，见附录 A）；③ 第二台 `10.254.212.111` 定为**冷备 + 演练机**（同一套编排默认停着 + 每晚快照 `rsync` + 七步恢复演练、RTO 分钟级）；④ 安全取**内网 HTTP + basic auth 强口令**（`DISABLE_INSTALL_DEMO_CONFIG: true`，TLS 为可选并列明两种选择的代价）；⑤ 容量口径——4096 维 float32 ≈16KB/条，**2 万切片 ≈350~400MB、10 万 ≈1.8GB、100 万 ≈18GB**（估算），对比现有 `local` 实测 **38,333 字节/切片（9.36 字节/维）**，故**不需要量化/on_disk**；⑥ mapping 把 `project_id`/`phase_code`/`attachment_id`/`security_level` 等 `keyword` 设计进去（"先过滤再检索"），并**如实写明这些字段当前无人写入、切片也没有元数据**（属应用改动，不在本轮）；⑦ 接入侧落地 `VEC_BACKEND=opensearch` + `OPENSEARCH_URL/INDEX/USER/PASSWORD`、**全量重建索引**（含 147.9 条/s 口径的耗时估算与"以 `chunk_key` 为断点续跑"）、灰度与**秒级回滚到 `local`**、以及**降级口径定死为"明确报错、不许静默换检索方式"**。**本轮只写文档与部署资产**：`scripts/**`、`deploy/**`（仅新增 opensearch 目录）、`ai-backend/**`、`frontend/**`、`backend/**` 应用代码一行未改 | `58ef5cb`、`814f2e7`、`f0b410a`、`018c3bf`、`c875660`、`fa8975b`、`69c074c`、`81ec178`、`2c3fbca`、`b4de707`、`403662b`、`85a8ff8` |
-| ai-1.2.0 | 2026-09-23 | **AI 能力服务接入 OpenSearch 向量后端 + P0 模型调用参数与效率优化** | 需求来源两条：① **接 OpenSearch 提高检索规模/HA**（《AI模型调用与任务队列评估》量化触发点：进程内 `local` 在 ≈4,000 切片即给每次提问 +1s、15,000 切片 +3.8s，且 `local` 是**进程内状态 ⇒ AI 必须单实例**，需要第 2 个实例时立刻不成立）；② 同文档的 **P0 五项**（超时对齐 / 重排降配 / 向量化并发化或前移 / 队列满诚实失败 / 每模型信号量）。**改动四块**：① **OpenSearch 接入**（**原生 REST，不加 OpenSearch Java Client**；索引自建 3.x 写法 4096/cosinesimil/`engine: lucene`/HNSW m16·ef100/1 分片 0 副本 + 6 个 keyword 元数据字段 + `created_at`；`_bulk` 幂等 `_id=chunk_key`；kNN 带**作用域硬 filter**；`/admin/reindex` 全量重建含进度/断点续跑/取消；集群不可达**不回退**（503 + 明说）；`/health?with_vec=true` 的 `vec.ok` 取集群真实状态）；② **P0 七条**（分级超时 chat150/embed30/rerank20/ocr600 + 调用方预算 180 + 启动校验超时链；修 `LlmClient` 忽略入参；每模型信号量 4/12/8/2；幂等重试退避；**向量化前移**（`DocIndexer`，批 32/并发 8）；OCR 并发语义修正（共享池 + 动态批页）；队列满诚实失败（429 + FAILED + 清临时文件，无永久 QUEUED））；③ **指标**（micrometer/actuator：`ai.model.*` / `ai.upload.*` / `ai.vector.*` / `ai.retrieval.*` + `/health?with_metrics=true` 聚合）；④ **召回档位与比对工具**（`RETRIEVAL_RECALL_MODE=baseline\|low\|custom`，**默认仍 50**、`low`=25 带 WARN；`TopKCompareTool` top-k 一致性比对，**不进 `mvn test`**）。**刻意偏差与已对齐项（如实登记）**：唯一刻意偏差是 `k` 用**生效召回数**（50/25）而**不是** `TOP_K`（否则废掉精排）；`ef_construction=100` 与 `refresh_interval=1s` 原先与手册 步骤 16 示例（128 / `-1`）不同，**已随 `docs-1.7 修订十二` 把手册两处对齐到代码**（两者都是官方默认值），不再构成偏差。**未验证清单（如实登记）**：未对真集群（`10.254.212.110:9200`）跑过建索引/`_bulk`/kNN；top-k 比对工具未真跑；**P1-3（`/chat` 请求级 `doc_ids` 一路接到 Tools/QaService）未做**（当前只把"模型给的 `doc_id`"下推成硬 filter）；召回降配未改默认、未跑评测；hybrid 未启用；OCR 超出 180s 是有意例外；队列满只做了服务层验证。`mvn -o test` **180 例全绿**；发布包 `pm-ai-release-v1.2.0`，镜像 **aarch64**（**若应用服务器 `uname -m` 是 x86_64 需按 amd64 重出一次**） | `d72f608`（应用代码）、`bf2ccb1`（文档） |
-| docs-1.8 | 2026-09-23 | **全链路 RAG 完整性评估：五环节现状 / 主流对照 / 缺口清单 / 技术栈评判（只评估，不改源码）** | 需求来自用户原话"整个流程，解析，清洗，切分，召回，生成。流程是否完善，企业主流的流程，当前项目是否有缺失，技术栈是否合理"。新增 [`docs/RAG流程完整性评估.md`](docs/RAG流程完整性评估.md)：① **五环节评级**（解析 B / 清洗 **D＝无独立清洗阶段** / 切分 C / 召回 B- / 生成 B）并逐条给**可证伪判据**；② 现状盘点全部落到 `文件:行`（含 `DocumentReader` 的"整份平均字符二分、混合型 PDF 不逐页回退"、`DocStore` 的 500 字不跨页无重叠、`RetrievalService` 的双路融合与降级、`Prompts` 的六条铁律、`QaService` 的 6 轮历史与 8 轮工具循环）；③ **逐环节主流企业做法对照表**（判定：有/部分/无/不适用 + 差距 + 影响 + 优先级）；④ **22 条缺口清单**（现象→影响→建议→工作量级（标注估算与假设）→P0/P1/P2）；⑤ **技术栈逐项评判**（合理/勉强/该换）与 **9 个量化触发点**（切片数、QPS、索引容量、HA、文档数、质量门禁等）；⑥ 明确不做/推迟 13 项与未确认项 14 条。**本轮首次登记的代码级发现**：`RetrievalService.java:440-442` 在**每次检索**里把当前作用域全部切片 `_bulk` 重写一遍（估算 **≈575 MB/问**，假设 15,000 切片 × 38,333 字节/切片）、请求级 `doc_ids` 未下推检索层、混合型 PDF 无逐页 OCR 回退、`/chat` **无上下文预算**（`LLM_MAX_INPUT_CHARS` 只作用于 `/analyze`）且**答案侧无机器校验**（数字可溯源与 `[cite]` 合法性都只靠提示词）、`OPENSEARCH_HYBRID` 打开会混 BM25 与 cosine 量纲、密级不是 `SearchScope` 维度、`SCANNED_CHAR_THRESHOLD` 疑似死配置。**与既有四份评估的边界已在文首写明（不重复结论）**；`node scripts/check-docs.mjs` 0 问题（23 份 Markdown、总表 53 行 == 明细 53 段）；**未改任何应用代码** | `793846c`（文档本体）、`6d29946`（哈希回填）、`71ee908`（口径收紧） |
-| docs-1.9 | 2026-09-23 | **RAG 流水线设计与并发管理（只设计，不改源码；参考 data-classification 的交互）** | 需求来自用户四条原话（HTTP 客户端选型 / 任务流+落库+可溯源 / 统一并发管理模块 / 流程环节要设计好）+ 补充的参考项目 `C:\Users\yjc\Desktop\data`（data-classification）。新增 [`docs/RAG流水线设计与并发管理.md`](docs/RAG流水线设计与并发管理.md)（§1~§8）。**§2 技术选型**：平台四模型调用 **保持 JDK HttpClient**（瓶颈是模型信号量 4/12/8/2 与重排 24 对/s，不是 HTTP 出口；换客户端要重写 `ModelRegistry.retryable()` 的异常判定）、**OpenSearch 保持原生 REST 但必须改掉"每次调用现建 HttpClient"**（`OpenSearchIndex.java:782-786` 连接池完全不生效）、`opensearch-java` **本阶段不引并留 `OS_CLIENT` 开关**（POM 实测 14 个新增 artifact：httpclient5 5.5 / httpcore5 5.3.4 / httpcore5-h2 / commons-logging / jsr305 / parsson / json.bind-api / annotation-api 1.3.5 / yasson 等，估算 8~9 MB 离线预置；版本钉 3.1.0 与服务端同轨）。**§3 流水线**：七阶段契约（PARSE/CLEAN/CHUNK/EMBED/INDEX/RETRIEVE/GENERATE，逐阶段输入/输出/产物/幂等键/重试/可续跑/超时预算）、清洗阶段落地（8 条规则 C1~C8 + **`clean_rev` 三层防护**并入切片键与向量缓存校验，闭合 T7/G1）、切分改进（表格整块、重叠 10~15%、结构感知、父子块 small-to-big）、解析改进（混合型 PDF 逐页 OCR 回退、页级缓存、docx/xlsx 路径）、召回与生成（作用域硬下推含密级、history-aware 改写、RRF 归一、四类缓存、`/chat` 上下文预算与答案侧 `verification` 机器校验）、**两张 mermaid 时序图**（入库 7 个落库点 + 问答与溯源链 9 个落库点）、超时预算总表。**§4 任务流/落库/可溯源**：**V15 DDL 草案全文**（`attachment_ai_task` 扩 **13 列**：content_hash/pipeline_rev/clean_rev/task_type/priority/stage_key/stage/stage_done/stage_total/elapsed_ms/attempts/claimed_by/claim_expires_at + 新建 **3 表** `ai_pipeline_stage`/`ai_pipeline_artifact`/`ai_pipeline_event`，风格照 V13/V14：`VARCHAR(n CHAR)` + 表外 `COMMENT ON`）、任务级 7 状态 + 11 条合法迁移（新增 PARTIAL/CANCELLED/DEAD）、阶段级 7 状态、"谁写状态"四方案取舍（**AI 回调为主 + 主系统投影兜底，AI 不直连库**）、溯源链 6 跳（`[n]` → citations → **新增 `chunk_key`** → 切片全文 → 原始页 → 附件第 N 页）+ 新增 7 个主系统接口（API-1~API-7）、解析质量六项指标 Q1~Q6、保留与清理（DB 只存摘要 ≤4000 字符、全文留 work/、重建按 rev 跳过）、前端任务流视图（阶段条 + 阶段卡片 + 产物抽屉 + 质量徽标）。**§5 统一并发管理**：**L1 业务并发（新，AI 服务内 `PipelineGate`）→ L2 模型并发（已有 `ModelRegistry`）两级单向**、三条防死锁硬规则 H1~H3、五类通道与优先级/老化/公平、全局限流与诚实失败、10 项指标、热更新取舍、落地位置与双机 LB 抢占式领取、8 条验收指标 V1~V8。**§4.9/§5.10 参考项目对照**：逐项列 data-classification（`scheduler/JobScheduler.java` 等 13 个后端文件 + 4 个前端文件，**只读未改**）做了什么 → 可借鉴什么 → 必须改造什么，并给 **8 条"照搬会出错"否决清单**（第二套线程池/信号量与 `ModelRegistry` 重复、`CallerRunsPolicy` 破坏"先返回后解析"、JPA 运行期建表破坏迁移唯一入口、它的并发数字与"串行"用到交互式等）。**§6 分期**：P0-α 3~5 人日 / P0-β 8~12 / P1-α 10~16 / P1-β 8~12 / P2 15~25（均标估算与假设）。**§7 不做/推迟 19 项**、**§8 未确认 18 条**（含参考项目"未读到"的部分如实登记）。**本轮首次登记**：`OpenSearchIndex` 每次现建 HttpClient、V15 任务流数据模型与状态机、两级并发分层、以及参考项目的可借鉴/否决清单。未改任何应用代码（`ai-backend/**`、`backend/**`、`frontend/**`、`scripts/**`、`deploy/**` 一行未动） | `8155cb6`（文档本体）、`4b2490d`（哈希回填）、`007857c`（口径收紧：§1.2 的 V15 扩列数 12→13 列） |
-| code-1.0 | 2026-10-13 | **RAG 流水线 P0-α 落地：删查询侧全量 `_bulk` + 请求级作用域硬下推 + OpenSearch 出口改单例共享** | 依据 [`docs/RAG流水线设计与并发管理.md`](docs/RAG流水线设计与并发管理.md) §6.1/§9 实施三项"不做会出错"的改动（**只动 `ai-backend/**`**，主系统与前端未改）。**① 删掉查询侧全量 `_bulk`（G2）**：改造前 `RetrievalService.recallByOpenSearch` 在**每次 `search()`** 里把当前作用域**全部**切片 upsert 一遍（作用域为空即全库；估算 15,000 切片 × 38,333 字节/切片 ≈ 575 MB/问）——现在先查 `existingChunkKeys`、**只补"算出向量但索引里还没有"的切片**，补写走 `indexChunks`（带 doc 级元数据、`_id` 幂等）且为 **best-effort**（失败只 WARN 不阻断本次检索；正常应为 0，计数仍由 `ai.vector.lazy_backfill` 反映）。**② 请求级作用域硬下推（G3+G17）**：作用域是**上界**，模型给的 `doc_id` 与它**取交集**，越界返回结构化 `scope_violation`（**不退化成"在请求作用域内检索"**）；`SearchScope` 新增第四维 **`securityLevels`（密级）** 与 `intersect`/`provablyEmptyAgainst`，`OpenSearchIndex.clausesOf` 增加 `security_level` terms 子句（缺字段不算命中）；`Tools.searchDocuments`/`Tools.execute`/`ToolAgent.run`/`QaService.ask` 逐层新增带作用域的重载（**老签名保留**，转发到新签名），`/chat` 新增可选 `scope{doc_ids,attachment_ids,project_ids,security_levels}`（snake_case 主名 + camelCase 别名，与 `doc_ids` 同处理，避免静默忽略）。**③ OpenSearch 出口改单例共享 `HttpClient`**：改造前 `execute()` **每次请求 `new HttpClient()`**，连接池与 keep-alive **完全不生效**（每次 kNN/`_bulk` 重付 TCP 握手与 selector 线程创建）——现在构造期建一个进程内唯一实例（显式 `HTTP_1_1`、`followRedirects(NEVER)`、connectTimeout=`min(10s, 单请求超时)`），仍**不发起任何请求**（保留"未启用时不碰网络"语义），并新增 `ai.opensearch.requests` 指标。**测试**：`mvn -o -f ai-backend/pom.xml test` → **189 例全绿**（改造前 181，新增 8 例：`ToolsScopePushdownTest` 6 例 + `ChatControllerRequestTest` 2 例；`RetrievalServiceTest` 补 `existingChunkKeys`/`indexChunks` 替身并增断言"索引已齐时检索路径一次都不写"与"只补缺失的那一片"）。**未做**：真集群压测与 top-k 一致性验证（步骤 19 ①-3）；V15 迁移与任务流/统一并发仍未落地（见设计文档 §9.2/§9.3 的分批计划） | `3de0621`（应用代码）+ `767d328`（文档同步） |
-| code-1.1 | 2026-10-13 | **迁移 V15 落成真实 SQL 文件（解析流水线任务流/产物/事件）** | 把设计文档 §4.3 的 DDL 草案落成 `backend/src/main/resources/db/migration-yashan/V15__ai_pipeline_flow.sql`：**① `attachment_ai_task` 扩 13 列**（`content_hash` 幂等指纹 / `pipeline_rev` 流水线版本 / `clean_rev` 清洗版本 / `task_type`+`priority` 任务分类与优先级 / `stage_key`+`stage`+`stage_done`+`stage_total`+`elapsed_ms` 任务流展示 / `attempts` 重试次数 / `claimed_by`+`claim_expires_at` 双机抢占租约），并新增 3 个索引（领取热路径、task_type、content_hash）；**② 新建 3 张流水线表**：`ai_pipeline_stage`（一行=一任务一阶段，`uk(run_id,stage_key)` 唯一 ⇒ 重跑更新同一行、attempts+1；status 含 PENDING/RUNNING/DONE/PARTIAL/SKIPPED/FAILED/CANCELLED）、`ai_pipeline_artifact`（只 INSERT、`artifact_rev` 递增 ⇒ 支持两次解析对比；五类 artifact_type：page_digest/clean_diff/chunk_manifest/embed_batch/index_result；`content_json ≤4000` 只存摘要 + `object_key` 指全文）、`ai_pipeline_event`（状态迁移审计：from/to/reason/operator）。风格与 V13/V14 逐条一致（`VARCHAR(n CHAR)`、identity 主键、表外 `COMMENT ON`、表外 `CREATE INDEX`、不做"列已存在则跳过"的方言判断）。**只加列与加表**⇒ 存量行零影响；**回滚口径 = 停止写入 + 前端隐藏视图**（不需要 DROP）。**表数 16 → 19**，迁移推进到 **V1~V15**。**验证**：`mvn -o -f backend/pom.xml -DskipTests package` 通过，`jar tf` 确认 `BOOT-INF/classes/db/migration-yashan/V15__ai_pipeline_flow.sql` 已随包发布。**未验证**：未在真实崖山库执行（下次启动/部署由 `YashanMigrationRunner` 应用并登记 `schema_version`）；库外只做了语法与风格对照。**文档同步**：设计文档 §9.1 加 I5、`docs/崖山数据库与迁移约定.md`（版本表 + 表数 19 + 下一个版本号 V16）、设计方案 §0/§8（19 张表）、`deploy/README.md`、根 `README.md`、`docs/OpenSearch部署与接入.md` 的迁移口径 | `b251ee7` |
-| code-1.3 | 2026-10-13 | **前端「解析流水线」任务流视图 + 可溯源交互 + 轻量质量看板** | 依据 [`docs/RAG流水线设计与并发管理.md`](docs/RAG流水线设计与并发管理.md) **§4.9（含 §4.9.3 组件骨架）** 与 §4.5~§4.8，参照 `C:\Users\yjc\Desktop\data`（data-classification，**只读未改**：`JobCenterModal.tsx`/`JobProgressModal.tsx`/`useJobTracker.ts`/`App.tsx`）的交互落地，**只改 `frontend/**`**。**① 任务流视图**：`/ai` 页**新增「解析流水线」签 + 进行中角标**（5s 只取计数、失败熔断），**进行中/历史两段** + "只看失败" + 失败数角标 + 失败行红底；行内「详情」打开 **`PipelineFlowDrawer`（宽 920）**——五段 `Steps` 阶段条（每段状态色 + 耗时 + 计量；`PARTIAL` 橙色感叹号**与 `DONE` 绿色对勾明确区分**、`SKIPPED` 显示跳过原因、`DEAD` 深红）+ 顶部 6 张统计卡 + 阶段卡片（`Descriptions`：计数/耗时/尝试次数"已重试 N 次"/输入输出摘要/`counters` 键值表/错误红字）+ **产物抽屉**（五类产物：摘要 `content` 结构无关递归渲染、`artifact_rev`/`item_count`/`char_count`/`sha1`、`object_key` 可复制并明说"主系统不代理下载"）。**② 轮询**：列表 3s（仅当有进行中）、详情 **1.5s**，**打开抽屉即重取全量**（列表只给表头）、终态/失败即停、**页面不可见暂停**、**连续 3 次失败自动停**（`useVisiblePolling`）。**③ 可溯源**：问答引用旁新增「溯源」入口（**不动**原有点击语义=打开原文），`CitationTraceDrawer` 按 §4.5.1 展示四跳：引用项 → **`chunk_key`**（`chunkKey`/`chunk_key` 兼容读）→ 该附件的产物摘要（`page_digest`/`clean_diff`/`chunk_manifest`；命中切片在 `chunk_manifest` 里有逐片记录时另行展示）→ 原文第 N 页（复用既有 `AttachmentPreviewModal` 跳页 + `attachmentUrl(id,'inline')#page=N` 新窗口），**每一跳缺数据都写"该环节未上报：<缺什么>"**。**④ 质量看板**：页级空页率 / 清洗剔除字符比 / 切片数与平均长度 / 向量化成功率 / 失败阶段分布，**字段来源逐项写进卡片 tooltip**，后端没给就"暂无数据"（不做阈值判红黄、不做跨项目聚合——API-6 未实现）。**⑤ 失败与取消**：失败原因/尝试次数展示齐全；冻结契约**无流水线级重试/取消端点 ⇒ 只读展示**（`api/ai.ts` 末尾标注待接端点，不摆点不动的按钮）。**契约**：`types/ai.ts` 新增流水线类型 + **snake_case 主名/camelCase 兼容**归一化，`api/ai.ts` 新增 `pipelineRuns`/`pipelineRunDetail`。**不新增 npm 依赖**。**验证**：`cd frontend && npm run build` **0 错**（tsc + vite build）；`tsc --noEmit --noUnusedLocals --noUnusedParameters` **无输出**。**未验证**：`/api/ai/pipeline/*` 后端由主系统侧并行实现，**尚未在浏览器里连真实接口跑过**（当前只能看到"读取失败/暂无数据"的降级外观，运行时正确性待端到端验收）。**文档同步**：设计文档 §9.1 加 I6、§9.2/§9.3 更新（含 §4.9.3 落地差异登记）、`docs/AI前端与集成方案.md` §3.1 页签清单 + §9 接口表 #11/#12 与枚举、根 `README.md` 版本行；`node scripts/check-docs.mjs` **0 问题** | `c7a4fec`（应用代码）+ `093b3c0`（文档同步） |
-| code-1.4 | 2026-10-13 | **RAG 流水线主系统侧落地：V15 三表回调写库 + 状态机强校验 + 抢占式领取 + 服务间鉴权 + 只读投影兜底** | 依据 [`docs/RAG流水线设计与并发管理.md`](docs/RAG流水线设计与并发管理.md) **§4 与 §5.3/§5.4**，按任务书"冻结契约"逐字实现，**只改 `backend/**`**（编号取未占用的 **code-1.4**：`code-1.2` 由 AI 侧并行分支占用（阶段上报 + L1 闸门），同号会让总表出现两义）。**① 10 个端点**（`/api/ai/pipeline/**`）：`claim`（**空队列 404**）、`heartbeat`（**租约失效 409**）、`release`、`stages/{stage_key}`（**幂等 upsert：同键 1 行 + attempts+1**）、`artifacts`（**只 INSERT + artifact_rev 自增**）、`events`（只追加审计）、`finish`（终态以主系统为准：非法迁移 400 + 允许目标、并发冲突 409、同态幂等）、`GET /runs/{run_id}`、`GET /runs`；第 10 条"投影兜底"是详情里的**只读**标记（`display_status=STALE` + `projection_note`，**不改库**）。**② 抢占式领取**：`UPDATE … WHERE id=? AND status='QUEUED' AND (claim_expires_at IS NULL OR claim_expires_at < now)`，**受影响行数=1 才算领到**，每次领取前回收 T7 过期行（记 `STALE_CLAIM`）；**刻意不用 `SELECT … FOR UPDATE`**（崖山 Oracle 模式会把行锁绑到分钟级长事务）。**③ 状态机强校验**：T1~T11 写成 11 条规则表（边表派生，T9 两个来源 ⇒ 12 条边），非法迁移报错带"允许的目标状态"；既有对账/恢复路径**不加**这层（要兼容 V15 前的存量形状）。**④ 鉴权双向不通用**：新过滤器只认 `X-AI-Service-Token`（常量时间比较、未配置即 **fail closed**），用户 JWT 调该前缀 401、AI 令牌调用户接口进不了业务链、运行级 `pipeline_token` 当不了用户 JWT。**⑤ 与既有链路分工**：**文件仍走推送**（`/upload-tasks` 是唯一交付字节的通道），**归属权统一走 claim 同一把锁**——提交成功后主系统立刻用同一条条件 UPDATE 登记 `RUNNING`+租约，AI 侧便领不到它（推送/拉取互斥的落点）。**⑥ 提交即写 V15 列**：`content_hash`（**边推流边算 sha1**）、`pipeline_rev`/`clean_rev`/`task_type`/`priority`；`run_id=run-<taskId>` 与 `task_key=sha1(content_hash+pipeline_rev)` **不落库**（无需 V16）。**⑦ 前端只读入口**：`GET /api/ai/runs`、`/api/ai/runs/{run_id}/pipeline`（**与冻结契约同形状**）+ 任务/附件/产物/阶段字典若干；既有 `GET /api/ai/tasks` 的 VO **只增**阶段字段。**验证**：`mvn -o -f backend/pom.xml test` **245 例全绿**（改造前 147，新增 98）；10 个端点的真实请求/响应样例（含 401/400/404/409）由 `AiPipelineEndpointTest` 落 `backend/target/pipeline-endpoint-samples.txt`。**本轮抓到并修掉两个真缺陷**：`content_hash` 算了两遍 sha1（新增 `digestHex` 唯一入口）、MP 3.5.7 的 `getParamNameValuePairs()` 构造期为空导致单测桩失效（改连续返回值 + 拆 `claim`/`claimNext`）。**未验证**：V15 未在真实崖山库执行、10 端点未在真库真 HTTP 上端到端跑过、AI 侧上报链未联调、公平调度/背压/DEAD 判定/投影写入侧/API-3~API-7 **均未做**；**前端仍调 `/ai/pipeline/runs*`（会 401），需改 2 行到用户侧同形状入口**；本轮未加演示数据（`scripts/**` 不在允许改动范围内）。**文档同步**：设计文档 §9.1 加 I7~I12、§9.2/§9.3 勾销与新增、§9.4 缺陷登记、§4.5.2 两条路径说明；`docs/AI前端与集成方案.md` §9 #11/#12 更正 + 新增 **§12 回调契约**；设计方案 §0 + §13 第 44 条；根 `README.md` 版本行；`check-docs` **0 问题** | `1573d7b`（应用代码）+ `c65b487`（文档同步） |
-| code-1.2 | 2026-10-13 | **AI 侧落地：五阶段边界上报（§4）+ L1 业务并发闸门 `PipelineGate`（§5）** | 依据 [`docs/RAG流水线设计与并发管理.md`](docs/RAG流水线设计与并发管理.md) §4.4.3 与 §5.2~§5.8，**只改 `ai-backend/**`**（可改文档同步行）。**① 五阶段边界上报**（`PARSE → CLEAN(SKIPPED) → CHUNK → EMBED → INDEX` → `/finish`）：新增 `module/pipeline/**`（`PipelineReporter` 门面、`PipelineReportClient` 七条契约出口、`RunContext`、`StageKey`/`StageStatus`/`StageReport`/`ArtifactType`）；`run_id`/`pipeline_token` 全程贯穿、`run_id` 写日志 MDC；**上报失败不影响主流程**（best-effort + WARN + `ai.pipeline.report_failed`），**只有终态重试**（`finish-retries=2`）；`CLEAN` 如实上报 `SKIPPED` 并写明"本批尚无清洗阶段（G1 属 P1-α）"；五类产物只传**摘要**（`page_digest`/`clean_diff`/`chunk_manifest`/`embed_batch`/`index_result`）；`RETRIEVE`/`GENERATE` 是在线阶段、不落阶段行。字段名 snake_case 与主系统契约**逐字一致**（`code-1.4` 的 10 端点）。**② `pipeline_rev`/`clean_rev` 进幂等键与向量缓存校验**（设计 §3.3.3/T7）：新增 `PipelineRev`（`chunkKey`/`parseChunkKey`/`pipelineRev`/`taskKey`）；切片键可切到 `d=<docId>:p=<pageNo>:h=<sha1>:c=<cleanRev>:k=<chunkRev>`（**解析器兼容旧三段**，**默认仍是 legacy** ⇒ 升级不使既有索引/缓存失效）；向量缓存头部增 `clean_rev`/`chunk_rev`，不匹配即**整体失效重算**（含"接入前写的、没有这两个字段的老缓存"）。**③ L1 `PipelineGate`**：五通道准入上限、`有效优先级 = 任务优先级 + 通道权重 + 老化`、按 `project_id` 轮转 + 每项目在飞上限、队列上限 + 等待超时 + **诚实失败**（深度/上限/原因/建议，绝不"接受了但永远不跑"）、软闸门（交互式有人等时**只暂停派发**新的 `BATCH.PARSE`）、10 项 `ai.gate.*` 指标、`/health?with_metrics=true` 的 `queues.gate`/`queues.pipeline`、启动期 **L1↔L2 交叉校验**；**三条防死锁硬规则可检**：H1 由 `ModelRegistry` 的 H1 守卫**立刻抛错**（`ai.model.h1.violations` 正常恒 0）、H2 由"L1 排队只在任务开始前"保证、H3 L2 恒为公平信号量；`/chat` 仍是 **503 快速失败**（1.5s）、取消后 permit **立即**归还。**④ 两后端一致**：L1 在检索之外，`local` 与 `opensearch` 走同一个闸门。**验证**：`mvn -o -f ai-backend/pom.xml test` → **Tests run: 239, Failures: 0, Errors: 0**（改造前 **189**，新增 **50**：`PipelineGateTest` 16（含"批量持 L2 等 L1"的**死锁反例**：屏障 + 25s 超时断言 + 压测后 L1/L2 在飞全回 0）+ `PipelineReporterTest` 12 + `PipelineRevTest` 6 + `VectorCacheRevisionTest` 4 + `UploadTaskStageReportTest` 4（端到端：真 HTTP 桩 + 真闸门 + 真线程池）+ `ChatGateTest` 5 + `AiSettingsBindingTest` 3（**yml 键必须真绑到 `AiSettings`**））；用既有 `StubHttpServer` 做上报桩，**未连真主系统/真集群**。**未做（如实）**：① AI 侧 `/claim` 轮询领取**未开启**（七条契约客户端已实现并测试，含心跳 409；开启会与既有推送入口形成两条路，按 §5.7 分工不开）；② `BATCH.REINDEX`/`BATCH.EMBED`/`BATCH.EVAL` 三条通道**已实现并测试但没有业务调用点**（重建仍走 `ReindexService` 单线程 + 启动期 409；批量向量化在 PARSE 内部完成）；③ §5.6 的 `/admin/gate/config`、`/admin/gate/pause-batch` 两个运行时端点**未开**（只有内存开关）；④ 未与真主系统联调、V1~V8 真机压测未做；⑤ 真集群 top-k 一致性验证仍未做（沿用前批） | `d01b60e`（应用代码，34 files / +4021 −213）、`8c4a0e6`（文档同步，4 files / +155 −6） |
-| code-1.5 | 2026-10-13 | **RAG 切片前的独立清洗阶段（§3.3 G1 + T7 三层防护）+ 切片改进（§3.4 G11/G12）+ 检索级评测入口** | 依据 [`docs/RAG流水线设计与并发管理.md`](docs/RAG流水线设计与并发管理.md) **§3.3（含 §3.3.3 的 L1/L2/L3）与 §3.4**，**只改 `ai-backend/**`**（另同步文档）。**① 独立清洗阶段 `module/clean/**`**（`TextCleaner` 接口 + `RuleBasedTextCleaner` 默认实现 + C1~C8 规则 + `CleanOptions/CleanContext/CleanResult/CleanWork`）：规则清单/每条开关/阈值全可配（`ai.clean.*`），**默认关闭** ⇒ `CLEAN` 上报 `SKIPPED` + 原因且 **counters 一个都不给**、页面文本**逐字不变**（`clean_rev=0`，回归用例钉住）；启用后 `CLEAN` 报 `DONE`/`PARTIAL` 并带 `removed_chars_ratio`/`removed_lines`/`rules_fired`/`rules_hit`/`pages_all_removed` 等 counters，`clean_diff` 摘要（≤4000 字符）进 DB、**前后对照全文**落 `work/clean/<docId>.json`；规则**只作用于文本层与平台 OCR markdown 两路**（未知来源原样传下去并计 `pages_skipped`）；清洗是**纯函数**（同输入 + 同 `clean_rev` ⇒ 同输出）。**② T7 三层防护补齐 L3**：新增只读 `GET /admin/reindex/plan`（按向量缓存头部算 `stale_docs`/`fresh_docs`/`unknown_docs` + `needs_rebuild` + 建议；**只读、不连集群**、明写 `index_checked=false`），重建任务行增版本快照 `pipeline_rev`/`clean_rev`/`chunk_rev`/`clean_enabled`/`chunk_improved`；`ReindexService.fullyIndexed` 与 `RetrievalService.loadChunks` 改用**同一切分口径**。**③ 切片改进 `module/chunk/**`**：结构感知（标题/条款边界优先，"标题总是边界"）、**表格整块不截断**（超硬上限按行切 + 每片重复表头/分隔行 + `【表格：…】` 前缀）、**重叠 0.12（10%~15%）**按句回退且只在本页内（表格片与结构边界处不加）、超长段落按句二次切、**硬上限 2000**（验收：无 >2000 字符切片）、元数据补齐（`order_in_page`/`parent_key`/`is_table`/`table_rows`/`section_path`/`char_len`/`source` 进 OpenSearch mapping 与文档）、**父子块同页邻块形态**（父块 = 一页，命中现算 `parent_summary`，`work/chunks/<docId>.json` 带 `parents[]`）；原切法**逐字保留**为回退口径（`ai.chunk.improved=false`），并有"与 `DocStore.iterChunks` 逐字一致"的回归用例。**④ 检索级评测入口**：指标计算在主源码 `module/eval/RetrievalEval`（纯函数），CLI 为 `src/test/java/.../tools/RetrievalEvalTool`（不进 `mvn test`，口令只从环境变量读）；**`citation_pages=null` ⇒ 记 `SKIPPED_UNLABELED`（跳过而不是失败，退出码 0）**，指标分母只算已标注题、全未标注打印 `n/a`。**验证**：`mvn -o -f ai-backend/pom.xml test` → **Tests run: 292, Failures: 0, Errors: 0, Skipped: 1**（改造前 **240**，新增 **52** 例）；CLI 离线实跑真实 `eval/smoke-30.json` → 35 题全 SKIP、指标 `n/a`、**退出码 0**；`node scripts/check-docs.mjs` **0 问题**。**未做（如实登记）**：**没有一次真机端到端**（未连真平台网关/真 PDF/真集群）；**文档题页码仍待人工标注**（用户的任务，故 recall@k/MRR/命中率当前全是 `n/a`）；`c5` 的 bbox 匹配、`c8` 的高频行、`c1` 白名单未做；父子块**只做同页邻块**（章节树父块 = P2，接缝已备）；`/admin/reindex/plan` 在 `opensearch` 后端不核对索引里的 `chunk_key`（`index_checked=false`），改版本后的**真实重建未跑** | `a25b3c0`（应用代码，35 files / +5624 −92）、`7f3fe71`（文档同步，4 files / +137 −5） |
-| code-1.6 | 2026-10-26 | **发版门槛：端口 8080→8180 全联动 + 两个保守默认值 + 流水线 demo 脚本 + 出包 v3.7.1 / v1.2.1** | 按本轮任务书逐条落地。**① 端口（只改对外发布口，容器内部 8080 不动）**：`deploy/docker/.env.example` 的 `WEB_PORT=8180`（注释写明"宿主机发布口，与容器内部 8080 无关"）、两个 compose 的 `${WEB_PORT:-8180}`、`AiProperties.queryCallbackUrl` 默认值与 `application.yml` 的 `PM_AI_QUERY_CALLBACK_URL` 兜底改为 `http://host.docker.internal:8180/api/ai/query`（同步 3 处单测断言：`AiServiceClientTest`×2、`AiChatServiceTest`）、`pm.sh` 的 main 端口兜底改 8180（健康检查/提示一律读 `main/.env` 的 `WEB_PORT`，无硬编码）、开发脚本 `start-dev.cmd`/`stop-dev.cmd`/`start-project-local.cmd`/`stop-project-local.cmd` 改 8180 并用 `SERVER_PORT` 覆盖（**`application.yml` 的 `server.port: 8080` 保留**；`expose: 8080`、容器 healthcheck、nginx `proxy_pass http://backend:8080` 一律不动）、`vite.config.ts` 代理改 8180；文档当前态（根 README、部署手册、AI 前端方案、deploy/README、scripts/README、eval/README、ai-backend/README）同步；**ITERATION 历史行未改**。**② 两个保守默认值（三处一致）**：`AI_CHUNK_IMPROVED=false`（`ai-backend/src/main/resources/application.yml` + `.env.example` + `README.md`，并写明"先有 `eval/smoke-30.json` 的 `citation_pages` 标注与 recall@5 基线，再开 `true` 并跑 `POST /admin/reindex?force=true`"；`AiSettings.Chunk.improved` 代码默认同步 `false`）；`pm.ai.pipeline.lease-seconds` **90 → 1800**（backend yml + `deploy/docker/.env.example` 新增 `PM_AI_PIPELINE_LEASE_SECONDS=1800` + 手册/README；`AiPipelineProperties` 默认同步 1800 并新增 1 例单测）。**③ `reclaimStaleClaims` 驱动结论**：全仓**只有一个产品调用点**（`AiPipelineClaimService.claim`），**没有任何 `@Scheduled`/`@EnableScheduling`/`TaskScheduler`/cron/Quartz**（grep 证据见明细）；已在 `claim`/`reclaimStaleClaims` 注释写明"不要加定时任务"及后果（RUNNING 被提前放回 ⇒ 同一文件二次解析）。**④ `scripts/pipeline-demo.mjs`**（Node 18+、零依赖、无硬编码口令/令牌、日志不打印令牌）：`--dry` 只 `GET /api/health`；非 dry 登录拿用户 JWT → 选任务 → 用 `X-AI-Service-Token` 上报五阶段（`CLEAN=SKIPPED` 带原因）+ 五类产物 + `finish DONE` → 用户 JWT 调 `GET /api/ai/runs` 与 `/api/ai/runs/{runId}/pipeline`，断言 5 阶段与产物；打印"步骤/请求/HTTP/关键字段/结论"表，退出码 0/1，401/403/404/409/400 各给下一步命令。**⑤ 出包**：`dist/pm-release-v3.7.1/`（`pm.sh` + `main/`，镜像包 158,403,022 B）与 `dist/pm-ai-release-v1.2.1/`（`pm.sh` + `ai/`，130,654,505 B）；三个镜像均 `arm64/linux`；**`docker rmi` 后 `docker load` 实测 ID 与构建产物一致**：`pm-backend:v3.7.1` `sha256:b6c49109ab41…`、`pm-frontend:v3.7.1` `sha256:f44a39a410f1…`、`pm-ai-backend:v1.2.1` `sha256:9f912b09d8ba…`。**验证**：`mvn -o -f backend/pom.xml test` → **246 例全绿**（245 + 新增"默认租约 1800"1 例）；`mvn -o -f ai-backend/pom.xml test` → **292 例全绿（Skipped 1）**；`node scripts/check-docs.mjs` **0 问题**；`pipeline-demo.mjs` **真跑通过**（task 68 / run-68：20 项检查全 200、`stages=5 artifacts=5`、退出码 0）；V15 在本机启动时**已应用到 `10.254.212.106` 崖山库**（"迁移检查完毕，共 15 个脚本"），demo 的写入即三表可用的运行期证据。**未验证**：生产两台服务器未实机验证（`pm.sh status`/网关/nginx）；demo 打的是已有 DONE 任务，`finish` 走"DONE→DONE"幂等分支，**`QUEUED→RUNNING→DONE` 未走到**；AI 主动 `/claim` 轮询仍未开启，故 AI 侧租约 90 那条路径未真机验证；aarch64 镜像由 QEMU 构建、未在真 ARM 机运行。 | `9ecbfca` |
-| code-1.7 | 2026-10-26 | **跨存储附件可见标识：批量"可用性"探测接口 + 前端标签与交互降级 + "本地不要上传附件"写进文档与脚本 + 顺手修掉流水线列表把阶段级 PENDING 当任务级筛选的真机 400** | **起因**：库是**共享**的（开发机连的就是生产崖山库），而 `local` 存储的附件字节只在本机 ⇒ 本地用 local 传的附件到服务器上必然"文件缺失"（历史事故：**412 条孤儿附件**，服务器点预览/下载一律 404），而此前界面完全不标。**① 后端 `GET /api/attachments/availability?ids=1,2,3`（用户 JWT）**：返回 `{"code":0,"data":{"items":[{"id":12,"available":true,"size":12345,"reason":null},{"id":13,"available":false,"size":null,"reason":"当前存储中不存在该附件文件"}]}}`；实现为逐个 `AttachmentStorage.stat(filePath)`（`stat != null` ⇒ 可用），**单条失败不影响其它条**（异常 → 该条 false + 通用原因）；**单次 ≤50 个 id**，空/非法/超上限 → **真实 HTTP 400 并说明上限**；别名 `attachmentIds`（与 `ids` 同时给时以 `ids` 为准）；元数据**一次批量查**（`selectBatchIds`，不循环查库）；`size` 只取存储侧值、**不回落** `attachment.file_size`；**不泄漏**（只给三句通用中文原因，响应与日志都不含 OBS 端点/AK/SK/对象 key 全名与堆栈，日志只记 id + 异常类型）；**仅本接口 60 秒内存缓存**（键 = `id + filePath + 存储类型`，类注释写明理由与"重启即清空"）。**② 前端**：新增 `hooks/useAttachmentAvailability`（按 50 切块、列表加载后批量问一次、**失败静默降级为不显示标签**）、`components/AttachmentAvailabilityTag`（`Tag color="warning"` + Tooltip 完整说明）、`api.get` 新增 `silent`（静默实例，失败不弹全局 toast）+ `timeoutMs: 8000`；`available=false` 的附件在**附件中心 / 阶段卡片芯片 / 合同附件 / 付款凭证 / 预览弹窗**显示 **「本地附件·当前存储不可读」**，点**下载**直接拦下不导航、点**预览**仍开弹窗但**一个取字节请求都不发**（只给同一句说明）；可读/未知的附件**不显示任何标签**；AI 引用与文档库打开预览前追加一次单条探测（失败静默）。**③ 文档与脚本限制**：`scripts/README.md` 新增硬约定 4「**本地不要上传附件**」（local + 共享库 ⇒ 孤儿附件；真跑上传必须用独立库；判断口诀"共享库 + local 存储 ⇒ 别传附件；要传就换独立库"）；`scripts/pipeline-demo.mjs` 的 usage/`--help` 写明"本脚本不上传附件；如需真跑上传请用独立库"；`docs/部署与发布全流程手册.md`（附件存储段 + §5 A3）与 `docs/附件与预览方案.md`（新增 §6）写入"跨存储上传的附件会在服务器不可读，界面会标『本地附件·当前存储不可读』"。**验证**：`mvn -o -f backend/pom.xml test` → **Tests run: 260, Failures: 0, Errors: 0, Skipped: 0**（基线 246，新增 14 例 = 附件可用性 9 + 状态筛选 5）；**真机 curl（源码实例 8181，同库）**：`status=RUNNING`/`QUEUED,RUNNING` → 200、`status=PENDING` → **400 且消息点明"阶段级"**、`availability` 在真实库+本地盘上给出 available=true/false 混合、51 个 id → 400、无 token → code 401；`cd frontend && npm run build` **0 错**、`tsc --noEmit --noUnusedLocals --noUnusedParameters` **无输出**；`node scripts/check-docs.mjs` **0 问题**。**未验证**：未在真 OBS 上验过可用性探测（桩存储覆盖语义，真实 HEAD 延迟/权限失败形态未实测）；未出包（`v3.7.1` 之后等指令出 `v3.7.2`）；界面标签未由人眼在浏览器里确认（数据链路已真机验过） | `e5d7dcc`→`17f7151`（状态筛选修复）、`d1523a1`（附件可用性 + 文档/脚本） |
-| code-1.8 | 2026-10-26 | **两个真机缺陷：AI 文档库列表遇"孤儿文档"必 500（不可变 Map `.get(null)` NPE）+ AI 镜像部署时自带运行期 `work/`** | **① Bug1（阻塞级）**：`GET /api/ai/documents?page=1&size=10` 返回 HTTP 200 但 `{"code":500,"message":"系统繁忙"}`，堆栈落在 `AiDocumentService.list()` 的 `projectNames.get(pid)`。根因：**孤儿 AI 文档**（AI 侧有、`attachment.ai_doc_id` 无匹配）时 `pid=null`，而 `scopeResolver.projectNames()` 在"一个项目都没查到"时返回 `Map.of()`（不可变 Map），`MapN.get(null)` 抛 NPE——这也解释了它为何逃过既有单测：只要还有一个附件能算出项目，返回的就是可变 `LinkedHashMap`，`get(null)` 只是返回 null。修法：`pid == null ? null : projectNames.get(pid)`；`toVO` 的 `projectName` 不再伪造 `"未知项目"`，算不出就输出 null（前端显示空态）。**同类审计**全仓 24 处 `Map.of()`/`Map.copyOf()`/`Collectors.toMap` 产出点：另修 2 处同类风险（`AiQueryService.payments` 的 `Payment.projectId` 经 contractId OR 分支匹配时可为 null；`AttachmentController` 单条上传任务 `bizId` 为 null 时 `phaseNameOf` 返回 `Map.of()`），其余 21 处已有 `x == null ? null :` 守卫或键恒非空（清单进明细）。**② Bug2**：容器里 `ls /app/work` 有 `docs/ chunks/ pages/ samples/ vectors/ tasks.json`（日期 2026-09-20）。查证结论与任务书措辞不同：**镜像本身没有 `app/work`**（`docker export` 列镜像根文件系统只有 `app/app.jar`），那些文件来自本机 `ai-local` 编排的 bind mount（`${AI_WORK_DIR:-./work}` → `ai-backend/work`）；但 **`.dockerignore` 之前确实没生效**——AI 镜像的构建上下文是**仓库根**（Dockerfile 里是 `COPY ai-backend/...`），`ai-backend/.dockerignore` 不参与，仓库根 `.dockerignore` 又没排除 `ai-backend/work`/`target`。修法：仓库根 `.dockerignore` 增 `ai-backend/work`、`ai-backend/target`、`ai-backend/.env`；`ai-backend/.dockerignore` 补"`work/` 是运行期数据，绝不能进镜像"注释；Dockerfile 写明"刻意不 COPY work/"。**验证**：`mvn -o -f backend/pom.xml test` **265 例全绿**（基线 260，新增 5）；把修复行临时改回旧写法后新用例**复现** `ImmutableCollections$MapN.get` NPE（2 例 ERROR），改回即绿；出包 `v3.7.3` / `v1.2.2` 并本地重启，真机 `GET /api/ai/documents?page=1&size=10` → `code=0` 且 total>0、孤儿文档在列且 `projectName=null`，`GET /api/ai/runs?status=QUEUED,RUNNING` → 200 | `b99acb9` |
-| code-1.9 | 2026-11-03 | **H1 守卫跨线程缺陷：附件解析全量失败（扫描件 + 文本 PDF）** | 根因：守卫判据是"本线程"的 ThreadLocal，而 OCR / 向量化跑在自建池里；池线程看不到任务线程的 L1 上下文 ⇒ 合法解析被判违规。新增两态 `GateContext`（准入/旁路）+ `wrap` + `withL1Bypass`，三个池提交点接入，重建/抽取/同步入库补准入；`mvn -o test` **298 例 / 0 失败**（+6 跨线程用例）；真网关冒烟 `/health?with_llm=true` → `ok=true`、`/ocr/file` → 文本非空；出包 `pm-ai-backend:v1.2.3` | `0ccb7e6` |
-| code-1.10 | 2026-11-03 | **P1 上报链路打通：run_id 透传 + 开关固化 + 空阶段如实说明** | 主系统提交解析时带 `run-<taskId>` 与 `project_id`；AI 按主系统给的 run_id 上报五阶段/产物/终态（**没给就不上报并 WARN**，不再发注定 400 的请求）；`.env.example` 把 `AI_PIPELINE_ENABLED` 置 true 并写清令牌**双向**语义（主系统侧 fail closed）；流水线详情对"零阶段"给出三个自查点（**不伪造阶段行**）。`ai-backend` **300 例**、主系统 **265 例**全绿；本地桩端到端收到 5 阶段 + 5 产物 + 事件 + 终态，全部挂在 `/runs/run-7/` 下 | `ca10c36` |
-| code-1.11 | 2026-11-03 | **部署自动化：`.env` 三态合并 + 开发机一键发布** | `pm.sh` 新增 `env-merge` 并在 `upgrade` 时自动执行：模板新增键补齐、没改过的默认值跟随、**密钥与自定义值永不覆盖**、拓扑/存储/端口类不跟随、模板已删的键只报不删、改写前备份（留 5 份）；新增 `scripts/deploy.ps1`（scp → 远端 upgrade → status → 拉日志，`-Follow` 持续跟踪）；出包 `v3.7.5` / `v1.2.5` | `390fb2a` |
-| code-1.12 | 2026-11-03 | **部署入口重构：原子动作 + 双端菜单 + 可回滚** | 拆出 `scripts/lib/Pm.Tools.ps1`（ssh/scp 安全参数、脱敏、配置）与 `Pm.Actions.ps1`（构建/上传/升级/日志/回滚）；新增 `pm.ps1` 统一入口（**强制 PowerShell 7**、9 项菜单 + `-Action` 单步、主/AI **两条版本线**分开）；`pm.sh` 新增 `history/rollback/menu`：每次 upgrade 成功后记录**运行态 .env 快照**，回滚 = 切回该版本镜像 + 恢复当时的 .env + 重启 + 健康检查（回滚本身也可回滚）；`deploy.ps1` 退化为薄封装 | `e2d3d9e` |
-| code-1.13 | 2026-11-03 | **部署工具与应用包解耦：`pm.sh` 独立成包（`dist/pm-tools/`）** | `make-release.ps1 -Project tools` 产出**固定目录**（pm.sh + 部署说明，无版本号）；`main/`、`ai/` 应用包**不再携带 pm.sh**，服务器部署根下只保留一份，消除"两套包各带一份、后传覆盖"；`pm.sh` 新增 `PM_TOOL_VERSION` 与 `version` 子命令；`pm.ps1` 构建时顺手刷新工具包、上传时先传工具（缺失则明确报错）；手册/README/包内部署步骤同步"先工具、后应用" | `051da29` |
-| code-1.14 | 2026-11-03 | **部署工具包补齐 Windows 端（`win/`）+ 脱离仓库可运行** | `-Project tools` 产物增加 `win/{pm.ps1, deploy.ps1, lib/*.ps1}`；`Pm.Tools` 不再假定"脚本一定在仓库里"：发布包目录按 `-DistDir` / `PM_DIST_DIR` / 上次配置 / 工具包位置推断，配置与日志目录在仓库外走用户级/包目录；工具包内"构建"明确拒绝（没有源码与 make-release）；doctor 打印发布包目录 | `087d067` |
-| code-1.15 | 2026-11-03 | **双击入口 `pm.cmd` / `deploy.cmd`（修"双击 .ps1 闪退"）** | `.cmd` 包装器：自动找 `pwsh`、`chcp 65001`、**无参数时 `pause`**（双击不闪退）、带参数时不暂停（可脚本化）；没装 PowerShell 7 时直接给 `winget` 安装命令；`.cmd` 保持 **ASCII**（cmd 按 OEM 码页解析批处理，非 ASCII 会乱码/截断），中文界面全部留在 ps1；工具包 `win/` 一并携带 | `00729d3` |
-| code-1.16 | 2026-11-03 | **自检升级为真连通性检查（SSH / SCP / 远端 docker）+ 未配置服务器不再报错** | 菜单 9 / `-Action doctor`：未配服务器时只做本机检查并打印"配 SSH 四步"（不再抛 `缺少服务器地址`）；配了则实测 SSH（BatchMode）→ **上传探针文件验证 SCP 可写** → 检查远端 `docker compose` / `pm.sh` / 部署根可写；失败按 OpenSSH 报错给出下一步（公钥未装 / 指纹变更 / 端口不通 / 网络不可达）。同时 `make-release` 遇到"旧目录删不掉"改为警告 + 覆盖写入，不再中断打包 | `a078488` |
-| code-1.17 | 2026-11-03 | **多台服务器 + SSH 522 端口 + `pm.sh` 执行权限自愈** | 起因：`10.254.208.86` 的 SSH 是 **522**（连默认 22 → `Connection refused`）、服务端 `./pm.sh` 报 `Permission denied`（`-rw-rw-rw-` 缺 `x` 位）、且 `dist/pm-tools/win/lib` 两个 lib 未随仓库刷新。① 服务端 `pm.sh` 升 **1.1.0**：`version` 打印路径/权限/执行位自检、`help`/`menu` 给出 `chmod 755` 修法（一条命令自证"是不是旧版"）；② `New-PmTarget` 支持每台 `user@host:端口` 覆盖全局，`Split-PmServers` 多台逗号分隔，`pm.ps1` 改 `Get-CurrentTargets` 让上传/升级/日志/状态/doctor/一键**逐台串行**（回滚先选目标，不一次动两台），`deploy.ps1` 同步；三个入口默认端口改 **522**；③ `Invoke-PmUpload` 上传后自动 `chmod 755 $RemoteRoot/pm.sh`，doctor 增执行位检查；④ SSH hints / 四步提示改 cmd 版 `%USERPROFILE%` + `-p 522`，明确"`scp -P 522`、两台装同一把公钥、不用重新生成密钥"；⑤ `部署说明.txt`、部署手册 §0/§2.4/§4.2/§6、`scripts/README.md` 同步；重新 `-Project tools` 打包并逐文件哈希核对 | `33e70e8` |
-| code-1.18 | 2026-11-03 | **发布菜单：版本自动检测 + 工具包内"构建"友好降级** | 起因：在 `dist/pm-tools/win` 点菜单 1 直接 FAIL"工具包不含源码"、菜单头部 `main/ai=（未设置）` 要手填版本。① 新增 `ConvertTo-PmVersionKey`（语义比较，`v3.7.10 > v3.7.9`）/ `Get-PmVersionList` / `Get-LatestPmVersion`：扫 `dist/pm-release-*` 与 `pm-ai-release-*` 取最新；② `pm.ps1` 默认 `VersionAuto/AiVersionAuto=true`，启动即自动填最新（头部显示"自动/手动"），菜单 8 输入具体版本锁定、输入 `auto` 恢复；`Get-VersionMap` 与 `deploy.ps1` 同样兜底自动取，找不到才提示"先出包"；③ 工具包内菜单 1 改为说明"需回仓库执行"并给命令（不再抛红字），菜单项文案同步标注；④ 顺手修 `-Action rollback` 仍调用已改名 `Get-CurrentTarget` 的残留 bug；⑤ 重打 `pm-tools` 与 `v3.7.5`/`v1.2.5` 应用包（`SKIP_BUILD=1` 复用镜像，不重建） | `61e5a91` |
-| code-1.19 | 2026-11-03 | **工具包内也能构建（上溯三级定位仓库）+ 空服务器自检崩溃修复** | 用户指出 `dist` 与代码目录是固定相对位置，工具包内不该拒绝构建。① `Get-PmRepoRoot` 增第②分支：`<repo>/dist/pm-tools/win` **上溯三级**即仓库根，判据是根下确有 `scripts/make-release.ps1`（工具包被拷到仓库外仍正确返回空，不误判）；② 新增 `Test-PmInsideToolsPack`，`Do-Build` 在工具包内**跳过工具包自刷新**（`-Project tools` 会删 `dist/pm-tools`，而进程正在其中）只出应用包，仓库内行为不变；③ 修 `Get-CurrentTargets` / `Do-Doctor` 未用 `@()` 包 `Split-PmServers`（空数组被展开成 `$null`）导致未配服务器时 `[FAIL] 找不到属性 Count`；④ `Import-PmConfig` 增用户级回落，工具包放进仓库后不会丢早期保存的服务器；⑤ `部署说明.txt` / `scripts/README.md` / 部署手册同步，并补齐模板里两处缺 `-P 522` 的 `scp` | `6d9a25d` |
-| code-1.20 | 2026-11-03 | **空库 dashboard 修复（空 IN () 崖山兜底）+ 用户-项目数据权限（V16）** | 86 现场三问题：① `/api/dashboard` 报"系统繁忙"（HTTP 200）——清空工作空间后项目表为空，`StatsService.dashboard` 我的待办生成 `project_id IN ()`，崖山报 `YAS-04213`；② 新增用户-项目分配（MANAGER/VIEWER 只能在被分配项目+子孙范围内读写）；③ AI 解析排查——链路本身通（当天 14:29 曾成功写入 OS 8 条），"没解析成功"是清库只清了主系统、未重新触发解析所致。明细见下 | `14df4ce` |
-| code-1.21 | 2026-11-03 | **五角色体系：开放厂商/监理（多方协同）+ 领导全量只读** | 政府项目管理系统要开放给厂商开发/管理人员与监理。角色从三档扩为五档（ADMIN/MANAGER/VIEWER/VENDOR/SUPERVISOR，纯枚举扩展零迁移）；权限矩阵：厂商/监理=分配范围内推进阶段+上传交付物/报告+触发解析（不可碰合同/付款/分工/项目信息/删除）；领导 VIEWER 未分配项目时可见全量（只读）；管理员账户管理模块沿用（用户增删改/重置密码/分配角色/分配项目）。明细见下 | `49a6ce6` |
-| code-1.22 | 2026-11-03 | **修子项目建错 / AI 悬浮窗报错 / 解析后 chunks 查不到三连** | 86/87 部署 v3.7.6 后用户现场三问题：① 新建项目「所属总项目」字段时有时无、详情页新建子项目建成普通项目——字段条件渲染 + 详情弹窗漏传候选；② 点 AI 悬浮窗选项目报 `e.warning is not a function`——main.tsx 缺 antd `<App>` 包裹，`App.useApp()` 拿不到 message；③ 附件解析 DONE 但 pm-ai-chunks 查不到——索引 refresh_interval=-1（旧版本建索引遗留），写入永不刷新；任务 docId=null——AI 终态上报缺 doc_id。修复见明细 | `0e09e5c` |
-| code-1.23 | 2026-11-03 | **pm.sh 1.2.0：升级免手输（自动扫描 releases/ 选包）** | 用户提出部署/升级尽量少输入。新增 `pick_tarball`/`list_releases`：菜单 8 自动扫描 main+ai 的 releases/*.tar.gz 按时间新→旧列出（带工程标签/大小/时间），**回车=最新**、序号自选、工程由包名自动判定（不再问"哪个工程"）；保留 m) 手动输入路径与 CLI `upgrade <工程> <包>` 两条口子；选包后确认一次才执行。五个输入场景（序号/回车/手动/取消/非法）逐一模拟验证 | `360dd48` |
-| code-1.24 | 2026-11-03 | **pm.sh 1.3.0：服务隔离修正 + 全部升级 + 启停重启工程选择** | 用户指出 v1.2.0 把两工程包混在一个列表按时间排序：只部署了 ai 时回车会误升级 ai（最新上传 ≠ 要升级的服务）。重构：菜单 8 先选工程（展示当前 .env 版本 vs 最新包，**回车=全部按最新 main→ai 串行**），单工程模式只列该工程自己的包（回车=该工程最新），m 手动输入跨工程包直接拒绝；启动/停止/重启加工程选择（回车=all）。无包时 m 手动输入不再被提前 return 挡住。六场景模拟验证全过 | `1cb9eca` |
-| code-1.25 | 2026-11-03 | **问答历史回看（V17）+ 双机 AI 数据分裂清理** | ① 部署 v3.7.7/v1.2.6 后验证 docId 回填成功（新上传附件 DONE 即带 doc_id ✓）；② 问答历史：ai_ask_log 加 answer CLOB（V17）存完整答案，新接口 GET /api/ai/ask-logs（当前用户、projectId 联动、倒序 30 条），AiChatPanel 加「历史」抽屉（点击展开完整答案+引用数+降级标记）；③ 双机数据分裂清理：两台各跑一个 AI 导致 work/docs 与附件关联分裂（"出处已查不到"即点到了孤儿文档），已删 OS 中两个孤儿 doc 的 16 条切片，保留两个有效文档（概算批复↔1339、施工合同↔1340） | `9914a24` |
-| code-1.26 | 2026-11-03 | **附件删除级联清理 AI 产物 + 删除策略盘点** | 用户问「合同更新删旧传新，OS 会不会存两份导致幻觉」。结论：检索不会错（作用域按 READY 附件解析，已删附件自动排除），但旧 doc 的切片会残留、文档库会一直显示孤儿。修复：① AI 删文档时级联删 OS 切片（delete_by_query）+ 向量缓存；② 主系统删附件时级联调 AI 删文档（best-effort，按 docId 反查不到走既有孤儿清理分支）。另产出全表删除策略盘点（见明细） | `b3b1677` |
-| code-1.27 | 2026-11-04 | **删除链路测试 + 向量知识库架构评估文档（调研）** | ① 附件删除三层级联的自动化测试（AttachmentDeleteCascadeTest 6 用例 + storage.delete 用例 + 既有测试补桩，26/26 过）；② 调研 2025 企业级 RAG 生产实践（6 来源交叉），产出 docs/向量知识库架构评估与优化路线.md：五环节与问答链路逐项对照主流（骨架合规、领先点=RBAC 前置过滤/确定性清洗留痕；三大差距=无评估体系/切分 legacy/结构化问答模板覆盖有限），定义 P1~P7 优化路线（P1 评估体系最优先，P2 清洗已完成，P3 解析产物持久化，P4 切分改进，P5 Agentic 问答增强） | `cfc9ea5` |
-| code-1.28 | 2026-11-04 | **RAG 优化六问：可行性分析与改造方案（调研）** | 用户六问逐条评估：① 评估体系（golden set 30 条+跑批+回归门槛，2~3 人天，企业用 ragas/LangSmith）；② 切分实测 87 env `AI_CHUNK_IMPROVED=false` 未开启，基线=recall@5/MRR/faithfulness 前后对比；③ bbox 布局分析——**平台 OCR 已返回 blocks(label+bbox) 存在 work/docs 但清洗未用**，补块级表格/页眉剔除与行归属（3~5 人天）；④ RRF 非纯配置：现状是应用层串行拼接，需改代码+配置化（1~1.5 人天）；⑤ 引用核验复用 rerank 打分（不引新模型），+0.2~0.5s，弱引用标记；⑥ biz_query 现状 4 entity+过滤+预定义 stats，安全模型正确，优化=扩 stats 口径/扩 entity/语义层/自校验/受限 NL2SQL（最后评估） | `24d46b4` |
-| code-1.29 | 2026-11-04 | **评估体系落地：30 条真实问答测试集草案** | 基于 87 上两个已解析附件（概算批复 7 页 / 施工合同 30 页）生成 34 条（fact 8 / table 10 / clause 8 / cross_page 3 / refusal 3 / biz_query 2 待定），每条含预期文件与**页码标注**、参考要点；产出 ai-backend/eval/qa-checklist.md（人读）+ smoke-30.json（机器可读，status=draft 待确认）。门槛定稿 recall@5=0.8 / MRR@10=0.7 / faithfulness=0.9 / 拒答=0.8 / 引用准确率=0.9。四个决策：bbox 先试点、弱引用标黄、内网可开库读（仍只读 SELECT-only） | `9176801` |
-| code-1.30 | 2026-11-04 | **测试集定稿 36 条（含陷阱题）+ 附件与数据库融合问答方案** | ① 核对合同原文：四期付款 30%/40%/20%/剩余；用户所说「10% 质保金」实为 4.4 条**履约保函**（¥3,725,630）——#30 改为 trap 陷阱题，新增 #35 履约保函/#36 质保期；② 项目 66 灌入演示数据（合同 37,256,300 + 四期付款），结构化题 #33/#34 启用；③ 新增 docs/附件与数据库融合问答方案.md（语义路由/混合引用 dataRefs/跨源冲突以库为准/受限 NL2SQL 六条约束，S1~S5 路线）；④ 解析精度核查：页码完整（page_no 1~30）、内容无遗漏，但发现 26 处 LaTeX 装饰噪声（数值与公司名被 `$ \underline{\text{X}} $` 包裹）→ 提案清洗规则 c9 | `c29fb0f` |
-| code-1.31 | 2026-11-04 | **清洗规则 c9~c11 + 评估链路（/admin/search + 跑批脚本）** | 对照市面常见 PDF 清理缺陷，新增三条规则：c9 LaTeX 装饰剥离（实测合同 26 处把公司名/比例/金额包在 LaTeX 里）、c10 软连字符与连字归一（U+00AD、ﬁ/ﬂ/ffi）、c11 装饰分隔行清理；同时把默认规则清单从硬编码 c1~c7 改为空（按 defaultEnabled 自动启用，新规则免改配置）。评估链路：AI 新增 `POST /admin/search`（top-k 切片带 page_no），`scripts/eval-run.mjs` 算 recall@5/MRR/答案命中/拒答/陷阱/引用准确率并落盘；单测 32/32、全量 303 通过 | `ed0d330` |
-| code-1.32 | 2026-11-04 | **配置治理与环境变量收敛方案（含清洗规则设计评审）** | 用户批评：清洗规则不该靠 env（应用责任链/装饰器），env 过多。评估结论：① 规则对象 + 有序列表已是责任链等价实现（顺序即链、逐环留痕），**真正的问题是启用集合从 env 来**——规则清单是代码契约，应回 `defaultEnabled`；装饰器不适用（清洗是顺序变换非包裹增强）。② env 实测：AI 侧 **91 项**、主系统 24 项；四分：必填 15 / 可调应收敛 35 / 代码契约 10 / 内部细节外泄 10。③ 目标四层模型（L0 代码常量 → L1 凭据 → L2 策略集中文件 → L3 feature flag），env 收敛到 ~25 项。④ 给出逐项迁移清单与 C0~C4 计划，并明确"做 L4 受限 NL2SQL 前必须先完成 L0/L2 分层" | `13a12e8` |
-| code-1.33 | 2026-11-04 | **清洗规则语义化命名（阿里规范）+ env 契约类收敛 12 项** | ① 命名：11 个规则类 `C1HeaderFooter`→`HeaderFooterRemovalRule` 等，规则 id `c1~c11`→`header-footer/page-number/whitespace/line-merge/table/dedupe/encoding/watermark/latex/ligature/decorative`（配置/指标/clean_diff 同步），DisplayName 一并语义化；② env 从 **91 → 79 项**：删除 `AI_PIPELINE_CHUNK_KEY_FORMAT/PARSE_REV/CLEAN_REV/CHUNK_REV`、`AI_CLEAN_RULES`、`OCR_SEAL*`/`OCR_PLATFORM_*`/`SCANNED_CHAR_THRESHOLD`、`VEC_EMBED_DIMENSIONS`（只删绑定占位符，字段与读取路径未改，默认值=线上值；cleanRev 常量化为 2）；三处同步（yml/example/87 .env，已备份）；全量测试 **303 通过**。修改清单与 6 条后续注意事项见 `docs/配置治理与环境变量收敛方案.md` §9 | `7915136` |
-| code-1.34 | 2026-11-04 | **部署 v1.2.9/v1.2.10 + v3.7.9，评估基线达标（recall@5=1.0）** | 部署：87 的 AI v1.2.9→v1.2.10（闸门修复）、87/86 主系统 v3.7.9（V17 已执行）；force reindex（clean_rev=2）→ 48 切片、清理旧 13 条。**基线（legacy 切分 + 新清洗）：recall@5=1.000、MRR@10=0.901、答案命中=1.000、拒答=1.000、陷阱=1.000、引用准确率=1.000，全部达标、0 失败题**（`eval/results/baseline-legacy-chunking.json`）。同时改进跑批脚本（并发池/数字为主判据/`--rejudge` 离线重判/存全文答案），修正测试集 3 处页码 | `3072a7a` |
-| code-1.35 | 2026-11-04 | **切分改进对照实验：测试集饱和，维持 legacy** | 开  → 清空索引重建（48→**186 切片**）→ 同批 39 题对照 → recall@5 均 1.000、答案命中/拒答/陷阱/引用均 1.000，**MRR 0.901→0.893（略降）**；另补 3 道难题（总投资汇总、细粒度表格行、条款长句）两种切法**都答对** → 无质量收益、索引与 embed 成本 ×3.9 → **回退 legacy**（已恢复 48 切片）。结论：当前测试集只能防回归、不足以区分优化，需真实难题/扩大文档集后再评估切分 | 见下方明细 |
-| code-1.36 | 2026-11-04 | **L1 语义路由 + S1 扩 stats 统计口径（部署 v3.7.10/v1.2.11）** | 主系统新增 3 个统计口径：contract_amount_total（合同金额合计+合同数，按主键去重）、payment_progress（合同总额/已付/未付/执行率+未付节点）、project_status_count（按状态计数，含中文标签）；AI 侧补 kind 清单与判定规则「可精确计算的值先用 stats，不要用附件条文推算」。线上验证三问全部准确，合同金额题自动对照原文「与系统登记一致」；39 题回归全绿 | `1ba7556` |
-| code-1.37 | 2026-11-04 | **L2 混合引用接通（systemData 回传）+ AI 无状态化方案** | 前端「来自系统数据」区块早已就绪但后端 `systemData()` 是空实现：本轮让 AI 工具轨迹带 `query_business_data` 结构化结果、主系统逐字段拆 label-value（字段中文名映射 + 口径/数据时间/范围 + 单位按字段类型）。线上验证：一次提问回传 7 条系统数据（合同总额 37,256,300 元、已付 0、执行率 0.0%、付款节点 4 个…），与附件引用并列互证。另产出 `docs/AI服务无状态化与真负载均衡改造方案.md`：**粘性路由解决不了数据隔离**，需 A 解析产物持久化 / B 检索 OS 驱动 / C 任务去本地 / D doc_id 内容哈希（3.5~4.5 人天 + 2 次基线回归） | `32550a2` |
-| code-1.38 | 2026-11-04 | **L3 冲突规则 + S3 扩 entity（phases/attachments）+ S5 跨源题** | ① L3：业务路由规则新增"系统数据与文档冲突时以系统为准并说明差异"（条件拼接，不影响未开受控查询的场景）；② S3：受控查询实体 4→6，新增 `phases`（含逾期判定）与 `attachments`（含解析状态，按业务归属逐类查询合并），主系统与 AI 侧清单/描述/字段白名单同步；③ S5：测试集加跨源一致性题，共 40 条；④ `AiQueryServiceTest` 24/24 通过、两侧编译通过。**本批未部署**（含 v3.7.12 单位修正一起攒到下次发版） | `346334d` |
-| code-1.41/42 | 2026-11-04 | **附件归属治理（V18/V19）+ 检索恢复** | project_id 冗余列 + 归属判定单一事实化；40 题回归恢复（recall 1.0/命中 0.946） |    |
-| code-1.39 | 2026-11-04 | **L4 受限 NL2SQL + 问答历史升级** | 主系统新增 SQL 安全壳（只读/单语句/表白名单/范围内 project_id 字面量/ROWNUM≤200/5s/审计）+ AI 工具 `query_by_sql`（违规只许修正一次）；前端历史「载入到对话继续追问」+ 答案「复制」。部署 v3.7.13/v1.2.13 | `f3769cc` |
-| code-1.43 | 2026-11-04 | **AI 无状态化 MS1（批 1 + 批 2）** | 解析产物 OS 持久化（`pm-ai-docs`，读写 + 删除级联 + reindex 回填）+ 检索/清单 OS 驱动（`chunksOfScope` 含候选上界、`AI_RETRIEVAL_SOURCE` 开关、只 embed 查询）+ 会话系统（V20 + 会话 CRUD + history 由库组装 + 前端会话抽屉）；ai-backend 303 例全绿、前端 tsc 0 错。待构建 **v3.7.19/v1.2.14** 部署测试 |  |
-| code-1.44 | 2026-11-05 | **MS1 上线部署 + 实测验收（含两处修复）** | 87 部署 main v3.7.19 + ai v1.2.14、86 部署 v3.7.19；V20 迁移两台均登记（共 20 脚本）；env-merge 自动补 `AI_RETRIEVAL_SOURCE=os` 等 3 键。实测 4 项全过：OS 驱动检索（`note` 明示）、force reindex 48 切片 + `pm-ai-docs` count=2、会话 CRUD、**86→87 端到端问答**（引用 P9）。发现并修复：① `ReindexService` 的 `persistToOs` 被 `skipExisting` 绕过（`pm-ai-docs` 建不出来）→ 前移 + 回归测试，ai-backend **305 例全绿**；② `Pm.Tools.ps1` 直通分支缺 `Out-Host` 致 `ExitCode` 异常、deploy 在 main 后中断 |  |
-| docs-1.10 | 2026-11-05 | **AI 无状态化 MS2/MS3 实施方案定稿（只写方案，不改源码）** | 改造方案新增 **§八（11 小节）+ §九 + 附录实测记录**：8.1 **三个必修缺陷**（对账只问一台会把另一台正常任务判死 / 启动全量判死 / 租约只登记不续约，修复用"事件即心跳"零新线程）、8.2 M1 回调改 `https://app.lhim.com:8180`（含 AI 侧 trust-all 自签证书）、8.3 M4 reindex 单写者三层（OS `op_type=create` 抢占，409=已有；不建 `ai_reindex_job` 表）、8.4 main 端 least-loaded（`AiInstanceRegistry`，被动摘除）、8.5「88% 进度缺口」**口径待确认**、8.6 新增配置 9 键、8.8 **验收 15 条**、8.9 **5~6.5 人天 / 出包 v3.7.20 + v1.2.15**。**推翻原计划三处**：租约无需 V21（V15 已有列）、M1 必须 https + trust-all（实测 `:8180` 只收 HTTPS、自签无 SAN）、真正阻塞点是对账只问一台。**MS2 不新增任何迁移** |  |
+> **「工程」列＝这一轮影响哪些交付物**（按 `git show --name-only` 的实际改动文件判定，不是编号）：`main` 主系统镜像 / `ai` AI 能力服务镜像 / `main+ai` 两侧都改 / `tooling` 部署与脚本工具链（不出镜像）/ `docs` 纯文档。
+> 「交付摘要」只写结论（做了什么 + 关键数字 + 出包版本，控制在 150 字内）；过程、根因、踩坑与未验证项一律放「各迭代明细」。编号规则见文末「变更记录说明」。
 
-> 各迭代的完整交付说明见下方「各迭代明细」。
+| 迭代 | 日期 | 工程 | 主题 | 交付摘要 | 提交 |
+| --- | --- | --- | --- | --- | --- |
+| v0.1 | 2026-09-02 | docs | 需求与设计 | 设计方案评审稿 + 静态 Demo（Mock 20 项目，9 张逻辑表） | `1e3d95d` |
+| v0.2 | 2026-09-02 | main | 前后端骨架 + 认证 | Spring Boot + MyBatis-Plus + Flyway；前端骨架/登录/主布局；健康/字典接口 | `cc30866`、`0926947` |
+| v0.3 | 2026-09-02 | main | 项目核心（M3/M4） | 项目 CRUD/筛选分页/自动编号/阶段推进/附件/付款/日志；前端列表卡片与详情五页签 | `abfd7f6`、`c4e4578`、`f9e8780` |
+| v0.4 | 2026-09-02 | main | 演示数据与环境 | 本机环境配套 + seed-demo（10 项目）；修复自动编号撞唯一索引 | `d8aec3c` |
+| v0.5 | 2026-09-02 | main | UI 优化与缺陷修复 | Hooks 崩溃修复；附件中心按归属分组/过滤/直达上传；迭代记录机制 | `2fd16fd`、`23f511c` |
+| v0.6 | 2026-09-02 | main | 瀑布流 UI + 附件 Mock | 详情页瀑布流还原；seed-attachments 为各阶段补齐 255 附件（pdf 可预览） | `4fcf1fb` |
+| v0.7 | 2026-09-02 | main | 工作台 + 统计（M5） | /api/dashboard 与 /api/stats/*；工作台页与统计页（ECharts，筛选联动） | `9c9e120`、`896e920` |
+| v0.8 | 2026-09-02 | main | 系统管理（M6） | 管理接口（仅 ADMIN）：用户/部门/字典/阶段模板/操作日志；前端系统管理页 | `4f9e2b9`、`221c31d` |
+| v0.9 | 2026-09-02 | main | 界面与交互评审调整 | 移除部门维度；搜索按钮化；付款节点可设置/清除；附件折叠分组+在线预览；日志评论样式 | `a65dc2a` |
+| v1.0 | 2026-09-02 | main | 清理部门 + 标签/付款/预览升级 | 数据库/后端彻底移除部门（V3）；付款收敛管理员；付款节点横幅；标签字典 tagDict；筛选草稿化 | `c0dce44` |
+| v1.1 | 2026-09-02 | docs | 文档实时性机制 | 设计稿升级"设计与实现同步稿"（§0/§13/§14）；README/ITERATION 同步约定 | `59d440d` |
+| v1.2 | 2026-09-02 | main | 一键启动 + 附件全屏 | start-dev.cmd/stop-dev.cmd；附件预览全屏（Esc/按钮退出，保留下载） | `9c7d4f8` |
+| v1.3 | 2026-09-02 | main | 父子项目 + 合同模型 | Flyway V4：parent_id、contract 表、contract_id；合同可覆盖多子项目；统计口径=核算单元；前端折叠树/合同面板；种子 v2 | `4727858`、`7f625ef`、`7d0f56f`、`88385a0` |
+| v1.4 | 2026-09-02 | main | 独立合同口径 + 容器化 UI | 合同一律独立（多覆盖拒绝）；顶层=汇总容器（隐藏流程/资金，展示子项目汇总）；二级列表分组卡片；seed v3 | `969f9c2` |
+| v1.5 | 2026-09-07 | main | 评审迭代整理（本机） | 子项目/子项目页签卡片网格；资金情况"合同-付款"折叠父子结构+金额实时同步；合同附件与附件中心互通；列表/附件筛选多选；移除甲方单位筛选；部署按平台分类+Docker 一体化；SSH 指引；文档维护硬化 | `9a8e387`、`6f02c99` |
+| v1.6 | 2026-09-07 | main | 附件类型字典/白名单 + 在线预览扩展 | FILE_TYPE 字典（V5）+ 上传白名单 + 类型配色；docx/xlsx/md 在线预览，doc/ppt/ofd 明确提示下载 | `9f8c7bc` |
+| v1.7 | 2026-09-07 | main | 附件预览试扩展（OFD / .doc） | 试集成 `@sharp9/ofdjs`（OFD 首页 Canvas）与 `.doc` 内容嗅探（实为 docx 才渲染）；不稳定/失败自动回落"请下载查看"，不影响其他格式 | `1609b79` |
+| v1.8 | 2026-09-08 | main | 项目概览：README 式介绍 + 功能模块清单 | 新表 `project_overview`（V6：intro_md + modules_json）；详情接口带 overview；项目信息页新增"项目介绍(Markdown 渲染)/功能模块(两级)"展示与编辑；提供演示概览 mock SQL | `cc7a0c4` |
+| v1.9 | 2026-09-08 | main | 流程模板线性化完善（看效果版） | 模板页按类型(HW/SW)线性维护增强：阶段上移/下移调序、复制阶段、权重合计提示、列表按顺序号排序；后端同类型阶段重名校验与项目类型校验 | `0069485` |
+| v2.0 | 2026-09-08 | main | 流程模板设计器（Tab 多模板 + 画布/列表） | V7 多套模板 `phase_tpl` + `tpl_id` 归属；模板 CRUD/复制/设默认/阶段批量保存；设计器支持 Tabs + 画布拖拽 + 列表双视图 | `d0289b4` |
+| v2.1 | 2026-09-08 | main | 阶段说明/关键材料/画布坐标（数据层） | V8：模板加阶段说明 `guide`、关键材料 `key_materials`，`project_phase` 同字段快照；`phase_tpl.flow_json` 存节点坐标与连线 | `ec38485` |
+| v2.2 | 2026-09-08 | main | X6 画布编辑器 + 展示/列表折叠视图 | 画布改 AntV X6（拖放/连线/节点配置，按拓扑定阶段顺序）；新增竖向「展示」视图与折叠列表；详情阶段加说明/材料折叠区 | `0f3aa67` |
+| v2.3 | 2026-09-08 | main | 去除画布，回归折叠阶段列表 | 移除 X6 画布与依赖；流程模板只留 Tab 多模板 + 折叠阶段列表（说明/工作/材料/附件/操作）；补 20 个内置阶段演示数据 | `741de1c` |
+| v2.4 | 2026-09-08 | main | 阶段表单弹窗修复 + 冗余清理 | useFormModal 默认宽度加大、阶段表单标签改短并把提示说明放到输入框下方（不再被输入框遮挡）；阶段列表去掉"有说明"标签；移除画布遗留代码/接口与 `phase_tpl.flow_json` 字段引用（含 GET/{id}、saveFlow） | `0739c77` |
+| v3.0 | 2026-09-09 | main | 数据库国产化：MySQL → 崖山 YashanDB | V1~V8 崖山迁移脚本 + 自研 Runner 替代 Flyway；依赖/方言/7 处手写 SQL 全量改造，主备 TAF；11 张表数据核验一致，本机 MySQL 下线 | `295d1b0` |
+| v3.1 | 2026-09-09 | main | 附件存储对象化（华为 OBS） | 新增 `AttachmentStorage` 抽象（local / OBS 可切），对象置于桶内 `uploads/` 前缀；存储无关化 + 流式下载；存量附件已上传桶，元数据零迁移、前端零改动 | `8374e54`、`75877a7` |
+| v3.1.1 | 2026-09-10 | main | 部署资产整理 + 库名口径修正 | 定稿「服务器不存源码」：deploy compose（无 build、`pull_policy: never`），运行目录只需 compose + `.env`；清理 `demo/` 与 `deploy/linux/` 共 1779 行；库名统一为 `PM` | `e7f9754` |
+| v3.2.0 | 2026-09-10 | main | 附件后台上传 + 大文件超时根治 | 三层超时（axios 30s / nginx 60s / OBS 60s）→ 改两段式后台上传：暂存 + 登记任务即返回，线程池推存储并回写进度（V9）；超时放宽到 10min / 300s | `4c5153a` |
+| v3.3.0 | 2026-09-10 | main | 上传上限 500MB + 上传入口独立化 | 单文件上限 100MB→500MB（nginx 600m）+ 超限友好提示；上传与弹窗解耦（全局 `UploadTaskProvider` + `UploadTaskCenter`）；`pm-upgrade.sh` 自动切 `IMAGE_TAG` | `bf1cc96` |
+| v3.3.1 | 2026-09-11 | main | 修表单弹窗回显错位 + 开发机一键重建 | 修 `useFormModal` 回显错位（`resetFields` 移入 `useEffect`，4 处复用一并修好）；新增 `scripts/dev-reload.sh` | `2b36154` |
+| v3.4.0 | 2026-09-17 | main | 合同管理 tab + 项目分工 tab | V10 扩合同字段（类型/甲方/日期/状态/收款账户/质保/结算）+ 2 个字典；新增 `project_division`（父子模块/负责方/计划/进度）；详情页加两个 tab | `5ce3467` |
+| v3.5.0 | 2026-09-17 | main | 资金/合同职责重划分 + 多合同结构修复 | 资金情况改为「一笔付款一行」+ 展开行（V11 补付款留痕与收款账户快照），合同管理只管登记与附件；V12 新建 `project_contract`，修掉「一个项目只能一份合同」的单指针缺陷 | `9b43b60` |
+| v3.5.1 | 2026-09-17 | main | 修 React #310 + 演示数据补全 + 死代码清理 | 修 #310（6 个 hook 误放在提前 return 之后）；补演示合同含 4 份待签订；新增 `demo-reset.sql` / `db-sql.sh`；前后端死代码清零；定「不做浏览器端到端验证、不主动重建镜像」两条约定 | `e76a183`、`7e65171` |
+| ai-0.4.0 | 2026-09-18 | ai | 移除本地 OCR + P0 规范化 | 实测平台 OCR 金额与大写全对、本地 RapidOCR 金额全丢 → 删本地 OCR 与降级，平台不可用直接报错；补 ruff + pytest + 结构化日志；`calculate` 改 `Decimal` 返回字符串 | `9e7ea27`（四份文档归档）、`0440563`（v0.4.0）；v0.3 基线 `4240363` |
+| ai-0.5.0 | 2026-09-18 | ai | 检索链路接通（Embedding 召回 + Reranker 精排） | 接入 Embedding（4096 维，平台不支持 MRL 降维）+ Reranker，实现「向量 + 2-gram 关键词 → 去重融合 → 精排」；向量不可用降级关键词并写 `note`；55 例全绿，真实网关未验证 | `2e729e9` |
+| ai-1.0.0 | 2026-09-20 | ai | AI 服务全量 Java 化（ai-service → ai-backend） | Python/FastAPI 全量移植为 Spring Boot 3.3.5：平台 OCR、PDFBox 解析、BigDecimal 校验、LLM 工具循环、检索链路；接口与响应逐字段一致；真实网关实测通过，74 例全绿 | `7f232c9` |
+| ai-1.0.1 | 2026-09-20 | ai | 删除 Python 侧，知识资产迁入 ai-backend | `ai-service/` 50 个受控文件删除，2 份接口手册 + 4 份规划文档 + 实测结论迁入 `ai-backend/docs`；修正 PDFBox 换行归一，与 PyMuPDF 逐字节一致 | `4301cf6` |
+| docs-1.0 | 2026-09-20 | docs | 文档与脚本集约化重整 | 修 ITERATION 总表内空行断表；新增 `docs/README.md` 文档地图 + 重写 `scripts/README.md` 脚本清单；核减 7 份过程性文档；维护约定写入 README | `fc179f5` |
+| docs-1.1 | 2026-09-20 | docs | 文档同步性审计 + 目录整理 + AI 前端方案 | 审计修 2 处口径不一致（当前版本、详情页签 5→8）；确认全仓无 Python 残留；仓库上移至 `Desktop/project-manager`；新增《AI前端与集成方案》（否决独立前端，并入主系统） | `cc73509`（§⑤ 为 `a4cb785`） |
+| v3.6.0 | 2026-09-20 | main+ai | AI 与知识库 P0：并入前端 + 代理层（V13） | 新增 `/ai` 菜单与全局悬浮问答（共用同一对话组件）；引用可跳原文第 N 页；V13 建三表 + `module/ai`（作用域与权限在主系统收口）；上传后自动触发解析；`mvn test` 66 例全绿 | `7299404` |
+| ai-1.1.0 | 2026-09-20 | main+ai | /chat 结构化引用 + 请求字段名对齐 | 新增 `CitationRegistry`，响应追加 `citations`（页码/片段/分数）；修 `doc_ids` 与 `docIds` 不一致导致的静默丢参；94 例全绿，真实网关 e2e 通过 | `7299404` |
+| docs-1.2 | 2026-09-20 | docs | 开发机脚本 PowerShell 化 + 文档收口 | make-release / dev-reload / db-sql 转原生 `.ps1` 并删 `.sh`；定 UTF-8 带 BOM + CRLF；三脚本 × 2 版本解析校验 6/6；修正「nginx 直连 AI」的矛盾结论 | `7299404` |
+| docs-1.3 | 2026-09-20 | docs | 专项论证：不引入 LangChain4j | 逐环节对照（解析/切片/检索/重排）+ 会话记录三条硬伤（只有 memory 无 history、淘汰即删、状态进 AI 服务）→ 不引入；给出三条接缝与量化重估触发条件 | `26072ad` |
+| v3.6.1 | 2026-09-20 | tooling | 部署补全 AI 接入参数 | 两个 compose 给 backend 补 6 个 `AI_*` 变量 + `host-gateway` 映射（原先默认 `127.0.0.1` 必然不可用）；新增 ai-backend 服务器专用编排；四个编排 `config` 校验 exit 0 | `5cff88f` |
+| v3.6.2 | 2026-09-23 | tooling | 构建提速 222s→24s + AI 发版链路对齐 | Dockerfile 编译阶段改 `$BUILDPLATFORM` + cache mount：后端 mvn 222s→24s、前端 218s→103s；发版脚本支持选 main 或 ai；两包 load 验证通过 | `c13a054` |
+| v3.6.3 | 2026-09-23 | tooling | 服务器「一个根 + 两个隔离项目 + 统一入口」 | 布局定为 `/home/lhim/pm/{pm.sh, main/, ai/}`；新增 `pm.sh`（启停/升级，自动 load + 切 `IMAGE_TAG` + 健康检查含 `db:up`）；一键启动含 AI；迁移见手册 §0.4 | `abbb0bb` |
+| v3.6.4 | 2026-09-23 | tooling | 部署流程一页纸重排 + 容器名冲突提示 | 手册 §0 改为照抄即用的线性清单（主系统 6 步 / AI 5 步 / 日常 / 迁移 / 报错速查），解释性内容后移；补滚动升级与 AI 自检口径；`pm.sh` 失败分支直接打印补救命令 | `fa4c426` |
+| v3.6.6 | 2026-09-23 | main | 修生产 500（缺 reactive-streams）+ 深度自检 | 解析报 500 的根因是运行期缺 `reactive-streams`（`RestClient` multipart 引用），补依赖 + 新增真 socket 回归；自检改三态 + 深度自检 | `5c0bcc4` |
+| v3.7.0 | 2026-09-23 | main+ai | P2 受控查询 + 口径同源 + 评测集 | 新增工具 `query_business_data`，结构化事实反向回调主系统受控查询（4 个 RPC + 300s `scope_token`，越权在 mapper 前拒绝）；口径抽公共 Service；V14 留痕；35 题评测集 | `0b49917` |
+| docs-1.5 | 2026-09-23 | docs | AI 模型调用配置评估 + 并发上限推导 | 逐调用点给真实配置与量化推导：问答上限 ≈0.16 QPS 由重排单点决定（recall 50→20 可 2.5×）、向量化只跑出平台 12%；结论「队列要做薄」——主系统 DB 唯一事实源 + 抢占领取，不在 AI 侧再建队列 | `81ff293` |
+| docs-1.6 | 2026-09-23 | tooling | OpenSearch 部署手册与部署资产 | 定稿单节点（8 核/16G、1 分片 0 副本）；2 节点 quorum=2 挂一台即不可写，明确不推荐；路线由 Docker 改为 tar.gz + systemd，部署根 `/home/opensearch/`；含容量口径与秒级回滚到 `local` | `58ef5cb`、`814f2e7`、`f0b410a`、`018c3bf`、`c875660`、`fa8975b`、`69c074c`、`81ec178`、`2c3fbca`、`b4de707`、`403662b`、`85a8ff8` |
+| ai-1.2.0 | 2026-09-23 | ai | 接入 OpenSearch 向量后端 + P0 参数优化 | 原生 REST 接 OpenSearch（`_bulk` 幂等 / kNN 作用域硬 filter / reindex 断点续跑，集群不可达 503 不回退）；P0 七条含分级超时、每模型信号量、队列满 429 诚实失败；180 例全绿 | `d72f608`（应用代码）、`bf2ccb1`（文档） |
+| docs-1.8 | 2026-09-23 | docs | 全链路 RAG 完整性评估（只评估） | 五环节评级（解析 B / 清洗 D / 切分 C / 召回 B- / 生成 B）+ 22 条缺口清单 + 9 个量化触发点；首次登记「每次检索把作用域切片全量 `_bulk` 重写」等问题 | `793846c`（文档本体）、`6d29946`（哈希回填）、`71ee908`（口径收紧） |
+| docs-1.9 | 2026-09-23 | docs | RAG 流水线设计与并发管理（只设计） | 七阶段契约（含幂等键/超时预算）、V15 DDL 草案（任务扩 13 列 + 新建 3 表）、任务 7 状态与 11 条合法迁移；L1 业务闸门 + L2 模型并发两级单向；参考 data-classification 给 8 条否决清单 | `8155cb6`（文档本体）、`4b2490d`（哈希回填）、`007857c`（口径收紧：§1.2 的 V15 扩列数 12→13 列） |
+| code-1.0 | 2026-10-13 | ai | RAG 流水线 P0-α（AI 侧三项修正） | 删掉查询侧每次检索的全量 `_bulk` 重写（原估算 575MB/问）、作用域改请求级硬下推（含密级，越界返回 `scope_violation`）、OpenSearch `HttpClient` 改单例；189 例全绿 | `3de0621`（应用代码）+ `767d328`（文档同步） |
+| code-1.1 | 2026-10-13 | main | 迁移 V15（流水线任务流三表） | `attachment_ai_task` 扩 13 列（幂等指纹/版本/阶段/租约），新建 `ai_pipeline_stage` / `artifact` / `event` 三表；只加列加表，表数 16→19，迁移推进到 V15 | `b251ee7` |
+| code-1.3 | 2026-10-13 | main | 前端解析流水线视图 + 引用溯源 + 质量看板 | `/ai` 新增「解析流水线」签 + `PipelineFlowDrawer`（五段阶段条/统计卡/产物抽屉）；引用加「溯源」四跳（引用→chunk_key→产物→原文页）；轮询 1.5~3s 且页面不可见即停；build 0 错 | `c7a4fec`（应用代码）+ `093b3c0`（文档同步） |
+| code-1.4 | 2026-10-13 | main | RAG 流水线主系统侧落地（V15 回调写库） | 10 个 `/api/ai/pipeline` 端点（claim 404 / 心跳 409 / 阶段幂等 upsert / finish 以主系统为准）+ 抢占式条件 UPDATE 领取 + T1~T11 校验 + 服务间令牌隔离；245 例全绿 | `1573d7b`（应用代码）+ `c65b487`（文档同步） |
+| code-1.2 | 2026-10-13 | ai | AI 侧五阶段上报 + L1 业务并发闸门 | 新增 `module/pipeline` 上报五阶段（失败不影响主流程、CLEAN 报 SKIPPED）；`pipeline_rev`/`clean_rev` 进切片键与向量缓存；`PipelineGate` 五通道准入 + 诚实失败；239 例全绿 | `d01b60e`（应用代码，34 files / +4021 −213）、`8c4a0e6`（文档同步，4 files / +155 −6） |
+| code-1.5 | 2026-10-13 | ai | 独立清洗阶段 + 切片改进 + 检索评测入口 | 新增 `module/clean`（C1~C8 可配规则，默认关闭时文本逐字不变）；切片改结构感知 + 表格整块 + 0.12 重叠，原切法保留回退；新增只读 `/admin/reindex/plan` 与 `RetrievalEval`；292 例全绿 | `a25b3c0`（应用代码，35 files / +5624 −92）、`7f3fe71`（文档同步，4 files / +137 −5） |
+| code-1.6 | 2026-10-26 | main+ai | 发版门槛：端口 8180 全联动 + 两个保守默认值 | 对外发布口统一为 8180（容器内 8080 不动），回调/脚本/文档全联动；默认关切片改进、租约 90→1800 秒；新增 `pipeline-demo.mjs` 真跑通过；出包 v3.7.1 / v1.2.1 | `9ecbfca` |
+| code-1.7 | 2026-10-26 | main | 跨存储附件可用性探测 + 界面降级标识 | 共享库 + local 存储致服务器上附件不可读（历史 412 条孤儿），新增批量可用性探测接口（≤50/次、60s 缓存），前端标「当前存储不可读」并拦下下载/预览；260 例全绿 | `e5d7dcc`→`17f7151`（状态筛选修复）、`d1523a1`（附件可用性 + 文档/脚本） |
+| code-1.8 | 2026-10-26 | main+ai | 两个真机缺陷（文档库 500 / 镜像自带 work） | 孤儿文档使 `projectNames` 返回不可变 Map，NPE 致文档库必 500 → 改 null 守卫并审计全仓 24 处；镜像自带 work 因构建上下文在仓库根、`.dockerignore` 未生效；265 例全绿 | `b99acb9` |
+| code-1.9 | 2026-11-03 | ai | H1 守卫跨线程缺陷（解析全量失败） | 守卫判据是线程内 ThreadLocal，池线程看不到 L1 上下文 → 合法解析被判违规；新增准入/旁路两态 `GateContext`，三个池提交点接入；298 例全绿，出包 v1.2.3 | `0ccb7e6` |
+| code-1.10 | 2026-11-03 | main+ai | 流水线上报链路打通 | 主系统提交解析时带 `run_id` 与 `project_id`，AI 按给定 run_id 上报（没给就不报并 WARN）；开关置 true 并写清令牌双向语义；两侧 300/265 例全绿，桩端到端收到 5 阶段 + 5 产物 | `ca10c36` |
+| code-1.11 | 2026-11-03 | tooling | 部署自动化（.env 三态合并 + 一键发布） | `pm.sh` 新增 `env-merge`：补新增键、默认值跟随、密钥与自定义值永不覆盖、改写前备份；新增 `deploy.ps1`（scp → upgrade → status → 日志）；出包 v3.7.5 / v1.2.5 | `390fb2a` |
+| code-1.12 | 2026-11-03 | tooling | 部署入口重构（原子动作 + 双端菜单 + 回滚） | 拆 `Pm.Tools` / `Pm.Actions`，新增 `pm.ps1` 统一入口（PS7、9 项菜单）；`pm.sh` 增 `history`/`rollback`，回滚 = 切镜像 + 恢复当时 `.env` 快照 + 重启 + 健康检查 | `e2d3d9e` |
+| code-1.13 | 2026-11-03 | tooling | 部署工具与应用包解耦（pm.sh 独立成包） | `make-release -Project tools` 产出固定目录 `dist/pm-tools/`，应用包不再携带 `pm.sh`；新增 `PM_TOOL_VERSION` 与 `version` 子命令；约定「先工具、后应用」 | `051da29` |
+| code-1.14 | 2026-11-03 | tooling | 工具包补齐 Windows 端 + 脱离仓库可运行 | tools 产物增加 `win/{pm.ps1, deploy.ps1, lib}`；发布包目录按 `-DistDir` / `PM_DIST_DIR` / 上次配置推断；工具包内拒绝构建并提示回仓库 | `087d067` |
+| code-1.15 | 2026-11-03 | tooling | 双击入口 pm.cmd / deploy.cmd | 修「双击 .ps1 闪退」：`.cmd` 自动找 `pwsh`、`chcp 65001`、无参时 `pause`；`.cmd` 保持 ASCII 避免 OEM 码页乱码，中文界面留在 ps1 | `00729d3` |
+| code-1.16 | 2026-11-03 | tooling | 自检升级为真连通性检查 | `doctor` 未配服务器只做本机检查并给四步提示；配了则实测 SSH → SCP 探针可写 → 远端 compose/pm.sh/目录可写；`make-release` 删不掉旧目录改为警告覆盖 | `a078488` |
+| code-1.17 | 2026-11-03 | tooling | 多服务器 + SSH 522 + pm.sh 执行位自愈 | 支持每台 `user@host:端口` 覆盖、多台串行操作；默认端口改 522；上传后自动 `chmod 755`；`pm.sh` 升 1.1.0 带权限自检与修法提示 | `33e70e8` |
+| code-1.18 | 2026-11-03 | tooling | 发布菜单版本自动检测 | 扫 `dist/` 取最新 main/ai 版本并自动填入（可输 `auto` 恢复），语义比较保证 `v3.7.10 > v3.7.9`；工具包内菜单 1 改为提示回仓库执行；修 `rollback` 残留调用 | `61e5a91` |
+| code-1.19 | 2026-11-03 | tooling | 工具包内也能构建 + 空服务器自检崩溃修复 | `Get-PmRepoRoot` 增「上溯三级」分支（判据＝根下有 `make-release.ps1`），工具包内跳过自刷新只出应用包；修空数组被展开成 `$null` 导致未配服务器时 doctor 崩溃 | `6d9a25d` |
+| code-1.20 | 2026-11-03 | main | 空库 dashboard 修复 + 用户-项目数据权限（V16） | 空项目表导致 `project_id IN ()` 被崖山拒绝（YAS-04213）→ 空集合兜底；V16 新增用户-项目分配，MANAGER/VIEWER 仅在被分配项目及子孙内读写 | `14df4ce` |
+| code-1.21 | 2026-11-03 | main | 五角色体系（开放厂商/监理） | 角色三档扩五档（ADMIN/MANAGER/VIEWER/VENDOR/SUPERVISOR，纯枚举扩展零迁移）；厂商/监理可在分配范围内推进阶段、上传交付物、触发解析，不可碰合同/付款/删除；领导未分配即可见全量只读 | `49a6ce6` |
+| code-1.22 | 2026-11-03 | main+ai | 修子项目建错 / 悬浮窗报错 / chunks 查不到 | 「所属总项目」字段条件渲染 + 详情弹窗漏传候选；`main.tsx` 缺 antd `<App>` 包裹致 `App.useApp()` 报错；索引 `refresh_interval=-1` 使写入永不刷新、终态上报缺 `doc_id` | `0e09e5c` |
+| code-1.23 | 2026-11-03 | tooling | pm.sh 1.2.0 升级免手输 | 菜单 8 自动扫描 main+ai 的 `releases/*.tar.gz` 按时间列出（回车=最新），工程由包名判定；保留 `m` 手动输入与 CLI 两条口子；五个输入场景模拟验证 | `360dd48` |
+| code-1.24 | 2026-11-03 | tooling | pm.sh 1.3.0 服务隔离 + 启停工程选择 | 修 v1.2.0「两工程混排、回车误升级」：菜单 8 先选工程（回车=全部按 main→ai 串行），单工程只列自己的包，跨工程包直接拒绝；启动/停止/重启加工程选择 | `1cb9eca` |
+| code-1.25 | 2026-11-03 | main | 问答历史回看（V17）+ 双机数据分裂清理 | `ai_ask_log` 加 `answer` CLOB（V17）存完整答案，新增 `GET /ai/ask-logs`（当前用户、倒序 30 条），悬浮窗加「历史」抽屉；清理双机 AI 造成的孤儿切片 16 条 | `9914a24` |
+| code-1.26 | 2026-11-03 | main+ai | 附件删除级联清理 AI 产物 | 删文档时级联删 OS 切片与向量缓存；主系统删附件时级联调 AI 删文档（best-effort，反查不到走孤儿清理）；另产出全表删除策略盘点 | `b3b1677` |
+| code-1.27 | 2026-11-04 | docs | 删除链路测试 + 向量知识库架构评估（调研） | 附件删除三层级联自动化测试 26/26 通过；对照 2025 企业级 RAG 实践产出《向量知识库架构评估与优化路线》，定义 P1~P7（评估体系最优先） | `cfc9ea5` |
+| code-1.28 | 2026-11-04 | docs | RAG 优化六问可行性分析（调研） | 逐条评估：评估体系 2~3 人天、bbox 已存在但清洗未用（3~5 人天）、RRF 需改代码非纯配置、引用核验复用 rerank 打分、biz_query 优先扩 stats 与 entity，NL2SQL 最后做 | `24d46b4` |
+| code-1.29 | 2026-11-04 | ai | 评估体系落地（30 条测试集草案） | 基于两份已解析附件生成 34 条问答，每条带预期文件与页码；产出 `qa-checklist.md` + `smoke-30.json`；门槛定稿 recall@5 0.8 / MRR@10 0.7 / faithfulness 0.9 | `9176801` |
+| code-1.30 | 2026-11-04 | ai | 测试集定稿 36 条 + 附件与数据库融合方案 | 核对合同原文修正题面（「10% 质保金」实为履约保函 → 改陷阱题，新增保函/质保期题）；项目 66 灌演示数据；新增《附件与数据库融合问答方案》（语义路由/混合引用/跨源以库为准/S1~S5）；发现 26 处 LaTeX 噪声 | `c29fb0f` |
+| code-1.31 | 2026-11-04 | ai | 清洗规则 c9~c11 + 评估链路 | 新增 c9 LaTeX 剥离（实测 26 处）、c10 软连字符与连字归一、c11 装饰分隔行；默认规则清单改按 `defaultEnabled` 自动启用；新增 `POST /admin/search` 与 `eval-run.mjs` 跑批 | `ed0d330` |
+| code-1.32 | 2026-11-04 | docs | 配置治理与环境变量收敛方案 | 结论：规则清单是代码契约应回 `defaultEnabled`，装饰器不适用；env 实测 AI 91 项 / 主系统 24 项，四层模型目标 ~25 项，给逐项迁移清单与 C0~C4 计划 | `13a12e8` |
+| code-1.33 | 2026-11-04 | ai | 清洗规则语义化命名 + env 契约类收敛 | 11 个规则类与 rule id 全部语义化（c1→`header-footer` 等）；env 91→79 项，删契约类与内部细节占位符；全量 303 通过 | `7915136` |
+| code-1.34 | 2026-11-04 | ai | 部署 v3.7.9 / v1.2.10，评估基线达标 | force reindex（`clean_rev=2`）后 48 切片；基线 recall@5 1.000 / MRR@10 0.901 / 命中·拒答·陷阱·引用均 1.000，0 失败题；跑批脚本加并发池、`--rejudge`、存全文 | `3072a7a` |
+| code-1.35 | 2026-11-04 | ai | 切分改进对照实验：维持 legacy | 开改进切分重建（48→186 切片），39 题 recall 全 1.000 但 MRR 0.901→0.893 略降，3 道难题两种切法都答对 → 无质量收益、成本 ×3.9，回退 legacy；结论：测试集已饱和，只能防回归 | 见下方明细 |
+| code-1.36 | 2026-11-04 | main+ai | L1 语义路由 + 扩 stats 口径 | 新增合同金额合计 / 付款进度（含执行率）/ 项目状态计数三个口径；AI 侧补「可精确计算的值先用 stats」；39 题回归全绿 | `1ba7556` |
+| code-1.37 | 2026-11-04 | main+ai | L2 混合引用接通 + AI 无状态化方案 | `systemData` 由空实现改为逐字段拆 label-value（中文名 + 口径 + 数据时间）；线上回传 7 条系统数据与附件引用互证；另产出无状态化改造方案（粘性路由解决不了数据隔离） | `32550a2` |
+| code-1.38 | 2026-11-04 | main+ai | L3 冲突规则 + 扩 entity 到 6 个 | 新增「系统数据与文档冲突以系统为准并说明差异」；受控查询实体 4→6（`phases` 含逾期、`attachments` 含解析状态）；测试集加跨源题共 40 条；本批未部署 | `346334d` |
+| code-1.39 | 2026-11-04 | main+ai | L4 受限 NL2SQL + 问答历史升级 | 新增 SQL 安全壳（只读/单语句/表白名单/范围内字面量/ROWNUM≤200/5s/审计）+ 工具 `query_by_sql`（违规只许修正一次）；历史支持载入对话继续追问、答案可复制；出包 v3.7.13 / v1.2.13 | `f3769cc` |
+| code-1.41/1.42 | 2026-11-04 | main | 附件归属治理（V18/V19）+ 检索恢复 | 新增 `project_id` 冗余列，归属判定收敛为单一事实源（V18/V19）；40 题回归恢复（recall 1.0 / 命中 0.946） | `7b91af6`、`626b1e1`、`05a5f4b` |
+| code-1.43 | 2026-11-04 | main+ai | AI 无状态化 MS1（OS 持久化 + 会话） | 解析产物落 OBS `pm-ai-docs`（含删除级联与 reindex 回填）、检索与清单改 OS 驱动（`AI_RETRIEVAL_SOURCE` 开关、只 embed 查询）、会话系统 V20；303 例全绿 | `691af20` |
+| code-1.44 | 2026-11-05 | main+ai | MS1 上线部署与实测验收 | 86/87 部署 v3.7.19、87 部署 v1.2.14，V20 两台登记（共 20 脚本）；4 项实测全过（OS 驱动检索 / 48 切片 / 会话 CRUD / 86→87 问答）；修 `persistToOs` 被绕过 | `1eea26b` |
+| docs-1.10 | 2026-11-05 | docs | MS2/MS3 实施方案定稿（只写方案） | §八 11 小节：三个必修缺陷（对账只问一台 / 启动全量判死 / 租约不续约）、M1 回调改 https、M4 reindex 单写者、main 端 least-loaded、验收 15 条；5~6.5 人天，出包 v3.7.21 / v1.2.15 | `166fdd9` |
+| code-1.45 | 2026-11-05 | main | 88% 进度缺口修复 + 对话工作台落地 | 88% 是三层叠加的真缺陷（终态不写 progress、DONE 后不再对账、前端直渲存量值），四层修法后免刷库；对话工作台已落地（V21 一列 `answer_payload`、左栏会话 + 留痕页签、零新接口） | — |
 
 ## 各迭代明细
 
@@ -2200,6 +1714,39 @@
 - **未做/未验证（如实登记）**：① 生产两台服务器上的 `pm.sh status`、网关健康检查、nginx 反代**没有实机验证**（本机只有 x86 + QEMU，镜像只验证到"内容正确 + 能 load"）；② demo 用的是**已有 DONE 任务**（task 68），`finish` 走的是"DONE → DONE"幂等分支，**`QUEUED → RUNNING → DONE` 这条迁移没有被脚本走到**（脚本刻意不替你 `claim`）；③ AI 主动 `/claim` 轮询仍未开启（`code-1.2` 的登记项），因此 **AI 侧 `AI_PIPELINE_LEASE_SECONDS=90` 那条路径未真机验证**，当前推送模式生效的是主系统 1800；④ 本机 `deploy/docker/.env` 指向的崖山库被本轮的启动/demo **写入过**（V15 建表 + run-68 的 5 阶段/5 产物），这是真实副作用，不是"只读验证"；⑤ 包的 `.env.example` 在 Windows 工作区是 CRLF（`core.autocrlf=true`，git 入库为 LF，与历史包一致），服务器上按手册 `cp` 后未复核 CRLF 对 `docker compose` 的影响。
 - **提交**：代码+配置+文档**一个提交** `9ecbfca`（34 files / +729 −85；显式路径暂存，**未用 `git add -A`**；`git commit -F` 传中文正文）；随后回填本节提交列（本条回填提交不单独登记哈希），再 `git push origin main` + `git fetch -q` 校验 `HEAD == origin/main`。
 
+### code-1.7 — 跨存储附件可见标识：批量"可用性"探测 + 前端标签与交互降级 + "本地不要上传附件"写进文档与脚本（2026-10-26）
+
+- **起因（要解决的到底是什么）**：库是**共享**的（开发机连的就是生产崖山库），而 `app.storage.type=local` 时附件字节**只写在开发机磁盘**上。于是本地用 local 模式传的附件，到服务器上必然"文件缺失"（历史事故：**412 条孤儿附件**，服务器点预览/下载一律 404「附件文件缺失」）。此前界面完全不标，用户只能靠一次次 404 猜原因；这轮把"读不到"变成**可见 + 可理解 + 不再发无谓请求**，并把"本地不要上传附件"的纪律写进文档与脚本。
+- **① 后端（`backend/**`）**：
+  - `GET /api/attachments/availability?ids=1,2,3`（用户 JWT 即可；别名 `attachmentIds`，两者都给时以 `ids` 为准）。
+  - `AttachmentAvailabilityService`：**元数据一次批量查**（`selectBatchIds`，不循环查库）→ 逐个 `attachmentStorage.stat(filePath)`：`stat != null` ⇒ `available=true` + 存储侧 `size`；`null` ⇒ `false` + `当前存储中不存在该附件文件`；异常 ⇒ **只影响这一条**（`available=false` + 同一句通用原因），日志只记 `id + 存储类型 + 异常类型`（**不记 message/堆栈**：OBS 异常文案可能带 endpoint/桶名/对象 key 全名）。
+  - **上限 50**（`MAX_IDS`，去重后计数）：空 / 全是空格 / 非正整数 / 超上限 → **真实 HTTP 400** + 说明上限（`AttachmentAvailabilityException` + `GlobalExceptionHandler` 单开一个分支；响应体仍是统一信封 `{code,message,data}`）。**为什么这唯一一处用真实 400**：前端探测失败是**静默降级**，参数错误必须靠 HTTP 状态才能被发现；与 `AiQueryException`/`AiPipelineException` 同一取舍，代码注释写清了。
+  - **不泄漏**：响应只有三句通用中文（`当前存储中不存在该附件文件` / `附件记录不存在（可能已被删除）`），没有 OBS 端点/AK/SK/对象 key 全名/异常堆栈；`size` 只取存储侧值，**不回落** `attachment.file_size`（那正是要被验证的值）。
+  - **60 秒内存缓存（只给本接口）**：键 = `id + filePath + 存储类型`。类注释写明两件事：为什么可以缓存（OBS 上每次探测是一个 HEAD，一个项目 50 条就是 50 次往返；"存在性"秒级内不变，代价只是"刚重新上传/刚修好后最长 60 秒仍显示不可读"）与**键为什么必须含 `filePath`**（重新上传后 `file_path` 会变，只用 id 会把"旧路径不存在"的结论套到新文件上）；`local`/`obs` 下同一 `file_path` 指向不同对象，故键里还要有存储类型。纯内存、重启即清空，不存在与库对账问题。
+- **② 前端（`frontend/**`）**：
+  - `types/index.ts`：`AttachmentAvailabilityItem` / `AttachmentAvailabilityResult`；`AttachmentItem` 增**客户端字段** `available?: boolean`（`undefined` = 未知 ⇒ 不显示标签）。
+  - `api/http.ts`：`api.get` 新增 `opts.silent`（走**静默实例**：失败不弹全局 toast，401 仍回登录页），鉴权头注入抽成 `withAuth` 两实例共用。
+  - `api/project.ts`：`attachmentApi.availability(ids)`（`timeoutMs: 8000` + `silent: true`）。
+  - `hooks/useAttachmentAvailability.ts`：附件列表加载后**按 50 个一批**批量探测（不每行发一个请求），卸载/换项目丢弃在飞响应；**任一批失败只让这批"没有结论"**（不 toast、不让列表报错），成功批照常显示标签。
+  - `components/AttachmentAvailabilityTag.tsx`：`Tag color="warning"` **`本地附件·当前存储不可读`** + Tooltip 完整说明；标签与提示文案**同一处定义**。`available !== false`（含未知）**不渲染任何东西**。
+  - 覆盖与降级：**附件中心列表**（行内标签 + 下载按钮拦住）、**阶段卡片芯片**（`.pm-chip-unreadable` 虚线警告色 + Tooltip）、**合同附件**、**付款凭证**、**预览弹窗**（头部标签 + 正文说明 + 下载按钮）；不可读附件点**下载**=`preventDefault` + 同一句提示（**不发请求**），点**预览**仍开弹窗但弹窗**一个取字节请求都不发**（比一次 404 + toast 多一层上下文）；AI 引用/文档库打开预览前追加**一次单条探测**（失败静默，`available` 未知时行为与改动前一致）。
+- **③ 同轮修掉的真 bug：流水线列表把阶段级状态当任务级筛选（真机 400）**：真机一进「解析流水线」页签就报
+  `GET /api/ai/runs?status=PENDING → 400 status 非法：PENDING`。根因是 `PENDING` 属于**阶段级**
+  （`ai_pipeline_stage.status`），任务级（`attachment_ai_task.status`）只有 QUEUED/RUNNING/DONE/PARTIAL/FAILED/CANCELLED/DEAD
+  ——前端把两套枚举当一套用了，而且角标为"进行中"发了两次请求（其中一次就是 `PENDING`）。
+  修法两端一起：**后端** `AiPipelineQueryService.parseStatuses` 支持逗号分隔多值（`QUEUED,RUNNING`，去重保序、单值兼容），
+  收到 `PENDING`/`SKIPPED` 时**报错直接点明"这是阶段级状态，任务级请用 QUEUED,RUNNING"**；**前端**
+  `types/ai.ts` 拆成 `AiPipelineTaskStatus`（7 态）与 `AiPipelineStageStatus`（7 态，含 PENDING/SKIPPED）两套类型与各自常量，
+  `AiPipelineStatus` 只留作**显示字典**的键，`isPipelineActive` 改回任务级 `QUEUED/RUNNING`（以前把 PENDING 当进行中，
+  反而漏掉了 QUEUED 的行），角标改成**一次** `status=QUEUED,RUNNING`，并删掉会诱导混用的 `AI_PIPELINE_STATUS_OPTIONS`（当时无人使用）。
+  同一轮把前端所有"列表/筛选"参数与后端枚举对了一遍（见报告"检查过的接口 × 参数 × 结论"）。
+- **④ 文档与脚本限制**：`scripts/README.md` §0.3「三条硬约定」→「**四条硬约定**」，新增第 4 条 **本地不要上传附件**（local + 共享库 ⇒ 孤儿附件；真跑上传**必须用独立库**并清 `UPLOAD_DIR` + 库；判断口诀"**共享库 + local 存储 ⇒ 别传附件；要传就换独立库**"）；`scripts/pipeline-demo.mjs` 头部与 `--help` 写明"**本脚本不上传附件；如需真跑上传请用独立库**"；`docs/附件与预览方案.md` 新增 §6（接口/样例/前端行为/代价）；`docs/部署与发布全流程手册.md` 附件存储段与 §5 A3 加"**跨存储上传的附件会在服务器不可读，界面会标『本地附件·当前存储不可读』**"；`docs/RAG流水线设计与并发管理.md` §9.1 加 **I21**（附件可用性）与 **I22**（状态筛选）。
+- **验证（真实输出）**：`mvn -o -f backend/pom.xml test` → **Tests run: 260, Failures: 0, Errors: 0, Skipped: 0**（基线 **246**，新增 **14** 例：`AttachmentAvailabilityEndpointTest` **9** 例——全可用 / 全不可用 / 混合逐条独立 / 记录不存在 / **超上限真实 400** / 单条存储异常隔离 / **不泄漏**（断言响应体不含 endpoint、AK、SK、桶名、对象 key、堆栈）/ `attachmentIds` 别名 / 60 秒内只 stat 一次；`AiPipelineQueryServiceTest` 新增 **5** 例——单值照旧 / 多值去重保序 / **多值真的进 `WHERE … IN`** / `PENDING` 400 且消息含"阶段级"与"QUEUED,RUNNING" / `SKIPPED` 与空 token 被拒）；`cd frontend && npm run build` → **0 错**（`✓ built in 13.24s`）；`node_modules\.bin\tsc.cmd --noEmit --noUnusedLocals --noUnusedParameters` → **无输出**；`node scripts/check-docs.mjs` → **0 问题**。五种真实请求/响应样例由测试落盘到 `backend/target/attachment-availability-samples.txt`（`target/` 不入库，报告直接引用）。
+- **真机验证（源码实例 `SERVER_PORT=8181`，同一个崖山库；不是在 8180 的旧镜像上）**：① `GET /api/ai/runs?status=RUNNING` → HTTP 200；② `?status=QUEUED,RUNNING` → **HTTP 200**（多值生效）；③ `?status=PENDING` → **HTTP 400** + `status 非法：PENDING——PENDING 是【阶段级】状态（ai_pipeline_stage.status），任务级没有它；按任务级筛选「进行中」请用 QUEUED,RUNNING。任务级合法值：QUEUED/RUNNING/DONE/PARTIAL/FAILED/CANCELLED/DEAD`；④ `GET /api/attachments/availability` 在**真实库 + 真实本地盘**上跑出**混合**结果：同一次响应里 id 963/964 `available=true,size=990`，其余 `available=false` + 「当前存储中不存在该附件文件」；⑤ 51 个 id → **HTTP 400**「一次最多探测 50 个附件 id（本次 51 个），请分批查询」；⑥ 不带 token → `{"code":401,...}`（宿主端口探针是 8180 的旧镜像，其 `QUEUED,RUNNING` 仍 400，正好反证修复前状态）。
+- **代价（一句话）**：一个项目 N 条附件 ⇒ N 次存储元信息查询（OBS 上 N 次 HEAD），按 50 一批串行、60 秒内复用后端结论；换来的是"服务器上不会再有人对着 404 猜原因"，以及本地测试附件一眼可辨。
+- **未做/未验证（如实登记）**：① **未在真 OBS 上验过可用性探测**——桩存储覆盖了语义（可用/不存在/抛异常），真机验证用的是 `local` 存储 + 真实库；OBS `getObjectMetadata` 的真实延迟、无权限/桶不存在的失败形态、以及"50 个 id 的真实耗时"未实测；② **没有出包**（本轮不出 `v3.7.2`，`v3.7.1` 因此变旧；等指令再出）；③ **前端未在浏览器里做端到端**（按项目约定：类型检查 + 构建 + 数据/接口核对即收尾，交互效果由用户刷新确认）；④ 界面上的标签"肉眼可见"这一步**还没被人眼确认过**（数据链路已用真机 curl 验过）；⑤ 临时源码实例（8181）启动时会执行既有的"残留上传任务标失败"逻辑（本轮库里没有残留任务，未产生写入），验证完已停止并清理临时目录。
+- **提交**：**两个提交**（显式路径暂存，**未用 `git add -A`**；`git commit -F` 传中文正文、消息文件用 .NET 写 UTF-8 无 BOM——`Set-Content -Encoding UTF8` 在 PowerShell 5.1 下会给消息加上 BOM，首次提交首行因此多了 `\uFEFF`，已 amend 修掉）：`17f7151`（原 `e5d7dcc`）`fix(ai-pipeline): 列表任务级状态筛选支持多值，前端不再发阶段级 PENDING`（6 files / +238 −42）、`d1523a1` `feat(attach): 跨存储附件可用性探测与可见标识 + 本地不上传附件纪律`（21 files / +1209 −29，含 `ITERATION` 与三份文档）；本条为回填提交，随后 `git push origin main` + `git fetch -q` 校验 `HEAD == origin/main`。
+
 ### code-1.8 — 两个真机缺陷：孤儿 AI 文档让文档库列表 500（不可变 Map `.get(null)` NPE）+ AI 镜像不该自带运行期 `work/`（2026-10-26）
 
 - **起因**：本地 `v3.7.2` 真机上打开「AI 与知识库 → 文档库」必然报"系统繁忙"。`GET /api/ai/documents?page=1&size=10` 回 HTTP 200 但 `{"code":500,"message":"系统繁忙"}`（统一信封把异常包成了 200，所以只看状态码会以为接口正常），服务端日志：
@@ -2252,39 +1799,6 @@
 - **真机验证（`v3.7.3` + `v1.2.2`，`pm-ai-backend` 挂的仍是开发机 `ai-backend/work`，所以孤儿文档在）**：`POST /api/auth/login`（`{"account":"admin","password":"123456"}`）→ 取 token → `GET /api/ai/documents?page=1&size=10` → `code=0`、`total=1`、该条 `attachmentId=null`/`projectId=null`/`projectName=null`/`indexStatus=READY`（修复前同一请求是 `code=500`）；`GET /api/ai/runs?status=QUEUED,RUNNING` → HTTP 200。
 - **未验证（如实登记）**：① **没有在真机复现"全新部署"**——本机 AI 容器为保留 Bug1 现场仍挂 `ai-backend/work`，所以"新部署 `/app/work` 为空"是由镜像根文件系统无 `app/work` + 无挂载时的 `VOLUME` 语义推断的，**没有跑过一次干净的命名卷启动**；② 没有把 `v1.2.2` 镜像推到任何服务器/仓库，服务器侧的 `ls /app/work` 未复核；③ 前端未改也未重建（`pm-frontend:v3.7.3` 与 `v3.7.2` 是同一批层），"未关联项目"的文案仍是 `-`；④ `Collectors.toMap` 在生产里键恒非空是**读代码得出的结论**，没有对真实库做"是否真存在 null 外键"的 SQL 核查；⑤ `AiQueryService.payments` 与 `AttachmentController.toTaskVO` 两处同类修复**只有代码审查，没有专门用例**（构造 null 键需要额外的 mapper 桩，本轮未加）。
 - **提交**：`b99acb9`（显式路径暂存，未用 `git add -A`；`git commit -F` 传中文正文），随后回填本节提交列，再 push + `git fetch -q` 校验。
-
-### code-1.7 — 跨存储附件可见标识：批量"可用性"探测 + 前端标签与交互降级 + "本地不要上传附件"写进文档与脚本（2026-10-26）
-
-- **起因（要解决的到底是什么）**：库是**共享**的（开发机连的就是生产崖山库），而 `app.storage.type=local` 时附件字节**只写在开发机磁盘**上。于是本地用 local 模式传的附件，到服务器上必然"文件缺失"（历史事故：**412 条孤儿附件**，服务器点预览/下载一律 404「附件文件缺失」）。此前界面完全不标，用户只能靠一次次 404 猜原因；这轮把"读不到"变成**可见 + 可理解 + 不再发无谓请求**，并把"本地不要上传附件"的纪律写进文档与脚本。
-- **① 后端（`backend/**`）**：
-  - `GET /api/attachments/availability?ids=1,2,3`（用户 JWT 即可；别名 `attachmentIds`，两者都给时以 `ids` 为准）。
-  - `AttachmentAvailabilityService`：**元数据一次批量查**（`selectBatchIds`，不循环查库）→ 逐个 `attachmentStorage.stat(filePath)`：`stat != null` ⇒ `available=true` + 存储侧 `size`；`null` ⇒ `false` + `当前存储中不存在该附件文件`；异常 ⇒ **只影响这一条**（`available=false` + 同一句通用原因），日志只记 `id + 存储类型 + 异常类型`（**不记 message/堆栈**：OBS 异常文案可能带 endpoint/桶名/对象 key 全名）。
-  - **上限 50**（`MAX_IDS`，去重后计数）：空 / 全是空格 / 非正整数 / 超上限 → **真实 HTTP 400** + 说明上限（`AttachmentAvailabilityException` + `GlobalExceptionHandler` 单开一个分支；响应体仍是统一信封 `{code,message,data}`）。**为什么这唯一一处用真实 400**：前端探测失败是**静默降级**，参数错误必须靠 HTTP 状态才能被发现；与 `AiQueryException`/`AiPipelineException` 同一取舍，代码注释写清了。
-  - **不泄漏**：响应只有三句通用中文（`当前存储中不存在该附件文件` / `附件记录不存在（可能已被删除）`），没有 OBS 端点/AK/SK/对象 key 全名/异常堆栈；`size` 只取存储侧值，**不回落** `attachment.file_size`（那正是要被验证的值）。
-  - **60 秒内存缓存（只给本接口）**：键 = `id + filePath + 存储类型`。类注释写明两件事：为什么可以缓存（OBS 上每次探测是一个 HEAD，一个项目 50 条就是 50 次往返；"存在性"秒级内不变，代价只是"刚重新上传/刚修好后最长 60 秒仍显示不可读"）与**键为什么必须含 `filePath`**（重新上传后 `file_path` 会变，只用 id 会把"旧路径不存在"的结论套到新文件上）；`local`/`obs` 下同一 `file_path` 指向不同对象，故键里还要有存储类型。纯内存、重启即清空，不存在与库对账问题。
-- **② 前端（`frontend/**`）**：
-  - `types/index.ts`：`AttachmentAvailabilityItem` / `AttachmentAvailabilityResult`；`AttachmentItem` 增**客户端字段** `available?: boolean`（`undefined` = 未知 ⇒ 不显示标签）。
-  - `api/http.ts`：`api.get` 新增 `opts.silent`（走**静默实例**：失败不弹全局 toast，401 仍回登录页），鉴权头注入抽成 `withAuth` 两实例共用。
-  - `api/project.ts`：`attachmentApi.availability(ids)`（`timeoutMs: 8000` + `silent: true`）。
-  - `hooks/useAttachmentAvailability.ts`：附件列表加载后**按 50 个一批**批量探测（不每行发一个请求），卸载/换项目丢弃在飞响应；**任一批失败只让这批"没有结论"**（不 toast、不让列表报错），成功批照常显示标签。
-  - `components/AttachmentAvailabilityTag.tsx`：`Tag color="warning"` **`本地附件·当前存储不可读`** + Tooltip 完整说明；标签与提示文案**同一处定义**。`available !== false`（含未知）**不渲染任何东西**。
-  - 覆盖与降级：**附件中心列表**（行内标签 + 下载按钮拦住）、**阶段卡片芯片**（`.pm-chip-unreadable` 虚线警告色 + Tooltip）、**合同附件**、**付款凭证**、**预览弹窗**（头部标签 + 正文说明 + 下载按钮）；不可读附件点**下载**=`preventDefault` + 同一句提示（**不发请求**），点**预览**仍开弹窗但弹窗**一个取字节请求都不发**（比一次 404 + toast 多一层上下文）；AI 引用/文档库打开预览前追加**一次单条探测**（失败静默，`available` 未知时行为与改动前一致）。
-- **③ 同轮修掉的真 bug：流水线列表把阶段级状态当任务级筛选（真机 400）**：真机一进「解析流水线」页签就报
-  `GET /api/ai/runs?status=PENDING → 400 status 非法：PENDING`。根因是 `PENDING` 属于**阶段级**
-  （`ai_pipeline_stage.status`），任务级（`attachment_ai_task.status`）只有 QUEUED/RUNNING/DONE/PARTIAL/FAILED/CANCELLED/DEAD
-  ——前端把两套枚举当一套用了，而且角标为"进行中"发了两次请求（其中一次就是 `PENDING`）。
-  修法两端一起：**后端** `AiPipelineQueryService.parseStatuses` 支持逗号分隔多值（`QUEUED,RUNNING`，去重保序、单值兼容），
-  收到 `PENDING`/`SKIPPED` 时**报错直接点明"这是阶段级状态，任务级请用 QUEUED,RUNNING"**；**前端**
-  `types/ai.ts` 拆成 `AiPipelineTaskStatus`（7 态）与 `AiPipelineStageStatus`（7 态，含 PENDING/SKIPPED）两套类型与各自常量，
-  `AiPipelineStatus` 只留作**显示字典**的键，`isPipelineActive` 改回任务级 `QUEUED/RUNNING`（以前把 PENDING 当进行中，
-  反而漏掉了 QUEUED 的行），角标改成**一次** `status=QUEUED,RUNNING`，并删掉会诱导混用的 `AI_PIPELINE_STATUS_OPTIONS`（当时无人使用）。
-  同一轮把前端所有"列表/筛选"参数与后端枚举对了一遍（见报告"检查过的接口 × 参数 × 结论"）。
-- **④ 文档与脚本限制**：`scripts/README.md` §0.3「三条硬约定」→「**四条硬约定**」，新增第 4 条 **本地不要上传附件**（local + 共享库 ⇒ 孤儿附件；真跑上传**必须用独立库**并清 `UPLOAD_DIR` + 库；判断口诀"**共享库 + local 存储 ⇒ 别传附件；要传就换独立库**"）；`scripts/pipeline-demo.mjs` 头部与 `--help` 写明"**本脚本不上传附件；如需真跑上传请用独立库**"；`docs/附件与预览方案.md` 新增 §6（接口/样例/前端行为/代价）；`docs/部署与发布全流程手册.md` 附件存储段与 §5 A3 加"**跨存储上传的附件会在服务器不可读，界面会标『本地附件·当前存储不可读』**"；`docs/RAG流水线设计与并发管理.md` §9.1 加 **I21**（附件可用性）与 **I22**（状态筛选）。
-- **验证（真实输出）**：`mvn -o -f backend/pom.xml test` → **Tests run: 260, Failures: 0, Errors: 0, Skipped: 0**（基线 **246**，新增 **14** 例：`AttachmentAvailabilityEndpointTest` **9** 例——全可用 / 全不可用 / 混合逐条独立 / 记录不存在 / **超上限真实 400** / 单条存储异常隔离 / **不泄漏**（断言响应体不含 endpoint、AK、SK、桶名、对象 key、堆栈）/ `attachmentIds` 别名 / 60 秒内只 stat 一次；`AiPipelineQueryServiceTest` 新增 **5** 例——单值照旧 / 多值去重保序 / **多值真的进 `WHERE … IN`** / `PENDING` 400 且消息含"阶段级"与"QUEUED,RUNNING" / `SKIPPED` 与空 token 被拒）；`cd frontend && npm run build` → **0 错**（`✓ built in 13.24s`）；`node_modules\.bin\tsc.cmd --noEmit --noUnusedLocals --noUnusedParameters` → **无输出**；`node scripts/check-docs.mjs` → **0 问题**。五种真实请求/响应样例由测试落盘到 `backend/target/attachment-availability-samples.txt`（`target/` 不入库，报告直接引用）。
-- **真机验证（源码实例 `SERVER_PORT=8181`，同一个崖山库；不是在 8180 的旧镜像上）**：① `GET /api/ai/runs?status=RUNNING` → HTTP 200；② `?status=QUEUED,RUNNING` → **HTTP 200**（多值生效）；③ `?status=PENDING` → **HTTP 400** + `status 非法：PENDING——PENDING 是【阶段级】状态（ai_pipeline_stage.status），任务级没有它；按任务级筛选「进行中」请用 QUEUED,RUNNING。任务级合法值：QUEUED/RUNNING/DONE/PARTIAL/FAILED/CANCELLED/DEAD`；④ `GET /api/attachments/availability` 在**真实库 + 真实本地盘**上跑出**混合**结果：同一次响应里 id 963/964 `available=true,size=990`，其余 `available=false` + 「当前存储中不存在该附件文件」；⑤ 51 个 id → **HTTP 400**「一次最多探测 50 个附件 id（本次 51 个），请分批查询」；⑥ 不带 token → `{"code":401,...}`（宿主端口探针是 8180 的旧镜像，其 `QUEUED,RUNNING` 仍 400，正好反证修复前状态）。
-- **代价（一句话）**：一个项目 N 条附件 ⇒ N 次存储元信息查询（OBS 上 N 次 HEAD），按 50 一批串行、60 秒内复用后端结论；换来的是"服务器上不会再有人对着 404 猜原因"，以及本地测试附件一眼可辨。
-- **未做/未验证（如实登记）**：① **未在真 OBS 上验过可用性探测**——桩存储覆盖了语义（可用/不存在/抛异常），真机验证用的是 `local` 存储 + 真实库；OBS `getObjectMetadata` 的真实延迟、无权限/桶不存在的失败形态、以及"50 个 id 的真实耗时"未实测；② **没有出包**（本轮不出 `v3.7.2`，`v3.7.1` 因此变旧；等指令再出）；③ **前端未在浏览器里做端到端**（按项目约定：类型检查 + 构建 + 数据/接口核对即收尾，交互效果由用户刷新确认）；④ 界面上的标签"肉眼可见"这一步**还没被人眼确认过**（数据链路已用真机 curl 验过）；⑤ 临时源码实例（8181）启动时会执行既有的"残留上传任务标失败"逻辑（本轮库里没有残留任务，未产生写入），验证完已停止并清理临时目录。
-- **提交**：**两个提交**（显式路径暂存，**未用 `git add -A`**；`git commit -F` 传中文正文、消息文件用 .NET 写 UTF-8 无 BOM——`Set-Content -Encoding UTF8` 在 PowerShell 5.1 下会给消息加上 BOM，首次提交首行因此多了 `\uFEFF`，已 amend 修掉）：`17f7151`（原 `e5d7dcc`）`fix(ai-pipeline): 列表任务级状态筛选支持多值，前端不再发阶段级 PENDING`（6 files / +238 −42）、`d1523a1` `feat(attach): 跨存储附件可用性探测与可见标识 + 本地不上传附件纪律`（21 files / +1209 −29，含 `ITERATION` 与三份文档）；本条为回填提交，随后 `git push origin main` + `git fetch -q` 校验 `HEAD == origin/main`。
 
 ### code-1.9 — H1 守卫跨线程缺陷：附件解析全量失败（2026-11-03，**只改 `ai-backend/**` 与文档**）
 
@@ -2603,12 +2117,623 @@
   `mvn compile` ✅、`tsc --noEmit` ✅；历史接口与抽屉交互以出包部署后为准。
 - **提交**：`9914a24`
 
-- **提交**：`1cb9eca`
 
-- **提交**：`360dd48`
+### code-1.26 — 附件删除级联清理 AI 产物（2026-11-03）
+
+- **场景**：合同更新 = 删旧附件 + 传新附件重新解析。旧附件伪删除后，其解析产物（OS 切片、work/docs）
+  原来没有任何级联清理。
+- **影响评估（先说结论）**：**问答不会因此出错**——检索作用域按 `ai_index_status=READY 且 ai_doc_id 非空`
+  的**存活附件**解析（AiScopeResolver:115），已删附件的 doc_id 不进检索范围，不会召回旧版本导致幻觉；
+  但有三处脏：① OS 里旧切片永久残留；② 文档库列表显示孤儿文档（点开即"出处已查不到"，现场已复现）；
+  ③ force reindex 时孤儿 doc 反复重建。
+- **修复**：
+  - AI 侧：`DocumentController.delete` 级联清理——work/docs 删除后同时 `delete_by_query` 该 doc 的
+    OS 切片 + 删向量缓存文件（两步 best-effort，失败返回 warning 不阻断）；
+  - 主系统侧：`AttachmentController.delete` 伪删除后级联调 `AiDocumentService.delete(aiDocId)`
+    （best-effort，AI 不可达不阻断）；级联时附件已伪删除，AI 侧按 docId 反查不到附件 →
+    恰好命中既有的"孤儿清理"分支放行，语义自洽。
+- **删除策略全表盘点**（哪些伪删除、哪些物理）：
+
+  | 表 | 删除方式 | 理由 / 备注 |
+  | --- | --- | --- |
+  | project / project_phase / project_overview / contract / project_contract / payment / project_division | **伪删除** | 业务主档，关联历史与审计，误删可恢复 |
+  | sys_user | **伪删除** | 登录/操作日志按 user_id 关联，审计要求可追溯 |
+  | dict_item / phase_template / phase_tpl | **伪删除** | 历史数据要能解析字典/模板含义 |
+  | **attachment** | **伪删除** | 合同类文档有保留期合规要求；物理文件保留不删；AI 产物级联清理（本轮新增） |
+  | attachment_upload_task / attachment_ai_task | **伪删除** | 解析任务审计（谁触发/何时/结果），attachment_ai_task 还是双机领取的事实源 |
+  | ai_pipeline_stage | **伪删除** | 流水线审计 |
+  | ai_pipeline_artifact / ai_pipeline_event | **只追加，不删** | 事件流/产物证据，审计数据不允许改删（无 deleted 字段，物理上也没有删除入口） |
+  | ai_ask_log | **只追加，不删** | 问答审计（谁/何时/问什么/当时范围），合规保留 |
+  | operate_log | **只追加，不删** | 操作审计 |
+  | user_project | **物理删除** | 分配关系无留痕价值（操作日志已记录变更）；且唯一索引 (user_id, project_id) 会被逻辑删除行占位，物理删才可重复分配 |
+  | OS pm-ai-chunks 切片 / work/* 产物 | **物理删除（级联）** | 检索缓存与可重建物，不是业务数据；附件删除时级联清理（本轮新增） |
+
+  一句话口径：**业务与审计 = 伪删除或只追加；关联关系与检索产物 = 物理删除**。
+- **验证**：`mvn compile`（backend/ai-backend）✅；级联行为以出包部署后为准（删一个已解析附件 →
+  OS 切片应减少、文档库列表不再显示）。
+- **提交**：`b3b1677`
+
+### code-1.27 — 删除链路测试 + 向量知识库架构评估（2026-11-04）
+
+- **任务 1（附件删除模拟测试）**：新增 `AttachmentDeleteCascadeTest`（Mockito 编排测试，6 用例）：
+  三层级联都执行 / 物理文件失败不阻断且 AI 级联仍执行 / AI 失败不阻断 / 无 aiDocId 不触发 AI /
+  404 不触碰存储与 AI / 文件缺失返回 false 流程照常；`LocalAttachmentStorageTest` 补 delete 用例
+  （存在→true 且文件消失 / 不存在→false / 路径穿越拒绝）；既有测试补 `AttachmentStorage.delete` 桩。
+  **26/26 通过**。线上是 v3.7.8（无级联代码），部署 v3.7.9 后行为与测试一致。
+- **任务 2+3（架构调研与评估）**：产出 `docs/向量知识库架构评估与优化路线.md`（6 来源交叉调研），核心结论：
+  - **骨架合规**：五环节与主流逐项对照后，识别/清洗/向量化/治理四项达标（清洗留痕与 RBAC 前置过滤优于多数实现）；
+  - **三大差距**：① 评估体系缺失（golden dataset / recall 基线 / 回归）——主流共识"没有评估就没有调优"，
+    也是切分改进（P4）开不了的根本原因；② 切分仍 legacy（主流公认固定字数切分是 RAG 失败首因，
+    改进版已实现待基线）；③ 问答的结构化数据访问靠预定义 biz_query 模板——已是 Agentic 形态雏形
+    （AI tool-call 查库 + 审计），与主流差在模板覆盖与语义层，不建议放开自由 NL2SQL（政府库合规风险）；
+  - **领先点**：RBAC 前置过滤 + scope_token + security_level 字段 + 全量审计——主流警告"向量库是
+    语义影子副本、多数实现不设防"，本系统在 day one 就做了；
+  - **优化路线 P1~P7**：P1 评估体系（最优先）→ P3 解析产物持久化 → P4 切分改进 → P5 结构化问答增强
+    （扩 biz_query 模板 / 受限 NL2SQL / 检索自校验）→ P6 检索精调（RRF / 引用核验）→ P7 OS 生产化。
+- **验证**：mvn test（4 类 26 用例）✅、check-docs ✅。
+- **提交**：`cfc9ea5`
+- **提交**：`cfc9ea5`
+
+### code-1.28 — RAG 优化六问：可行性分析与改造方案（2026-11-04）
+
+产出 `docs/RAG优化六问可行性分析与改造方案.md`。六个问题的核心结论：
+
+1. **评估体系**：= golden dataset（30~200 条问题+答案+**引用页码标注**）+ 跑批脚本 + 指标
+   （recall@5 / MRR@10 / faithfulness / 引用准确率 / 拒答正确率）+ 回归门槛（CI 阻断）；
+   企业方案 ragas / deepeval / LangSmith；本项目 2~3 人天（标注 0.5~1 天 + 脚本 1~1.5 天 + CI 0.5 天）。
+2. **切分现状（实测 87 env）**：`AI_CHUNK_IMPROVED=false` **未开启**（legacy 500 字切分生效，表格会被截断）；
+   基线 = 同一批 QA 跑 recall@5/MRR@10/faithfulness，切 improved + force reindex 后对比，
+   **只升不降（或降 ≤2pp）** 为达标。
+3. **bbox 布局分析**：版面检测给每块 label+bbox（title/paragraph/table/figure/header/footer/seal）；
+   **实测发现平台 OCR 已返回 blocks（label+bbox），已存进 work/docs 的 PageInfo.blocks，但清洗/切分从未使用**
+   （BlockRef 缺行文本/行号映射）。补上后可做：块级表格整块（不依赖竖线）、块级页眉页脚剔除
+   （比跨页重复行更准）、行归属与阅读顺序。工作量 3~5 人天。
+4. **RRF**：**不能纯配置**——现状融合在应用层硬编码为"向量榜 + 关键词榜前 recall/2 的串行拼接"，
+   语义分与字面分量纲不同直接并列会导致向量永远优先；OS 侧 hybrid 只影响召回。
+   需改代码（融合方法 + AiSettings 加 RRF_K/权重三项）+ 基线回归，约 1~1.5 人天。
+5. **引用核验与置信度**：复用现有 `vec.rerank()`（把答案句子当 query、引用切片当候选打分），
+   **不引入新模型**；每条引用 1 次、批量 1 调用，一次问答 +0.2~0.5s，可异步；低分标"弱引用"（黄色提示），
+   全弱/空检索扩展拒答。代码 1~1.5 人天。
+6. **biz_query 现状**：主系统 `/api/ai/query/{entity}` + AI 工具 `query_business_data`（仅主系统下发通道时注册）；
+   **AI 不直连库、不生成 SQL**；entity 只有 projects/contracts/payments/stats 四个（过滤 + limit≤100 + 预定义
+   stats 口径）；留痕进 ai_ask_log。优化顺序：扩 stats 口径（每个 0.5 天）→ 扩 entity（attachments/phases/divisions）
+   → 工具描述语义层 → 检索自校验 → 受限 NL2SQL（最后评估，政府库合规风险）。
+
+- **汇总改造顺序**：A 评估体系 → B 切分+bbox → C RRF → D stats/entity 扩充 → E 引用核验 → F 自校验 → G 受限 NL2SQL（需评审）。
+- **待用户确认 4 点**：① recall@5 验收门槛（业界 0.85）；② bbox 是否本期做（文本型 PDF 为主可先跳过）；
+  ③ 弱引用标黄提示是否可接受；④ 政府库是否允许只读从库 SELECT-only 的 NL2SQL。
+- **验证**：check-docs ✅（文档类交付，无代码改动）。
+- **提交**：`24d46b4`
+- **提交**：`24d46b4`
+
+### code-1.29 — 评估体系落地：30 条真实问答测试集草案（2026-11-04）
+
+- **做法**：从 87 上两个已完成解析的附件（概算批复 7 页 / 施工合同 30 页）拉取真实页文本，
+  按页出题并标注**预期页码**（recall@5 的判定依据），共 34 条：
+  fact 8 / table 10 / clause 8 / cross_page 3 / refusal 3 / biz_query 2（结构化题待定）。
+- **覆盖设计**：表格题占 10 条（概算金额表、合同金额与四期付款）——**专门用于验证切分改进**（legacy 500 字会切断表格）；
+  跨页题 3 条验证重叠/父子块；拒答题 3 条（质保金/项目经理/上线日期，文档均未提及）验证拒答正确率。
+- **产出**：`ai-backend/eval/qa-checklist.md`（人读：类型/问题/预期文件/页码/参考要点/验收门槛）、
+  `ai-backend/eval/smoke-30.json`（机器可读，`status=draft-pending-user-confirmation`）。
+- **门槛定稿（用户确认）**：recall@5 **0.8**、MRR@10 0.7、faithfulness 0.9、拒答正确率 0.8、引用准确率 0.9。
+- **其余三个决策**：bbox 布局分析**先试点**（同批 QA 对比开/关的 recall 与表格题表现，提升不明显不启用）；
+  弱引用**标黄**显示；内网 + 本地千问模型环境下**可开放库读取**（仍坚持只读 + SELECT-only + 白名单 + 超时熔断）。
+- **待用户确认的细节**：① 是否删除含敏感信息的题（#7 甲方统一社会信用代码）；② #19 四期付款的第一/四期比例待原文核对；
+  ③ #33/#34 结构化题保留与否。确认后：JSON status 改 confirmed → 写跑批脚本 → 跑现有基线 → 开切分改进对照。
+- **验证**：JSON 可解析、34 条结构与类型统计正确；check-docs ✅。
+- **提交**：`9176801`
+- **提交**：`9176801`
+
+### code-1.30 — 测试集定稿 36 条 + 附件与数据库融合问答方案（2026-11-04）
+
+- **用户质疑核查（合同付款与质保）**：对 57b34440 全文检索「质保/预付款/第一期/10%」后确认——
+  PDF 原文四期付款为 **30%（¥11,176,890）/ 40%（¥14,902,520）/ 20%（¥7,451,260）/ 剩余款项**，
+  与解析文本一致、**无内容遗漏**；用户记忆中的「10% 质保金」实际是 **4.4 条履约保函**（¥3,725,630，
+  决算审计后 10 个工作日内提供），合同**没有质保金条款**（只有 8.2 条质保期硬/软各 3 年）。
+  处理：#30 从「纯拒答」改为 **trap 陷阱题**（正解 = 指出无质保金条款 + 履约保函 10% + 质保期 3 年），
+  新增 #35 履约保函金额与时限、#36 质保期起算；JSON 转 `status=confirmed`，共 36 条
+  （fact 8 / table 11 / clause 9 / cross_page 3 / trap 1 / refusal 2 / biz_query 2）。
+- **解析精度实测（两个真实缺陷核实）**：
+  - 页码：`page_no` 1~30 完整，引用页码链路正常（此前误判为 null 是读错了字段名 `pageNo`）；
+  - **LaTeX 装饰噪声**：全文 26 处 `$ \underline{\text{...}} $`（集中在 p3/4/7/8/9/10/11/20/26），
+    公司名、金额、百分数被包裹（如 `$ \underline{30} $%`、`$ \underline{¥37,310,560.00} $`）——
+    LLM 读数字时需"解毒"，关键词召回也会引入 `underline`/`text` 噪声词。
+    **提案清洗规则 c9「LaTeX 装饰剥离」**（正则 `\$\s*\\underline\{(?:\\text\{)?([^}$]*)...` → 保留内容），
+    确定性、可单测、可留痕；建议随下一次清洗规则迭代加入（本次仅提案，未实现）。
+- **结构化题可用性**：实测项目 66 原无合同/付款数据（biz_query 必答"查不到"），已通过 API 灌入演示数据——
+  合同 105（37,256,300 元、两家供应商、甲方龙华区卫健局、2022-12-01 签订）+ 四期付款 271~274
+  （PREPAY/FIRST_ACCEPT/FINAL_ACCEPT/WARRANTY，金额按合同比例）。#33/#34 已启用。
+- **融合方案**：新增 `docs/附件与数据库融合问答方案.md`——四层设计：
+  L1 语义路由（工具描述补"涉及金额/进度/统计优先调 biz_query"）、L2 混合引用（`dataRefs` + 前端独立样式 + 审计）、
+  L3 冲突与口径（同一字段附件与库内不一致时**以库为准并提示差异**；stats 口径字典化）、
+  L4 受限 NL2SQL（用户已确认内网可开库读：只读从库 + SELECT-only + 表列白名单 + LIMIT≤200 + 5s 超时 + 全量审计 +
+  候选 SQL 由主系统校验执行）。落地 S1~S5（S1 扩 stats 口径与工具描述、S2 混合引用、S3 扩 entity、S4 NL2SQL、S5 跨源评估题）。
+- **验证**：JSON 36 条可解析、类型统计正确；项目 66 contracts/payments 接口返回灌入数据；check-docs ✅。
+- **提交**：`c29fb0f`
+- **提交**：`c29fb0f`
+
+### code-1.31 — 清洗规则 c9~c11 + 评估链路（2026-11-04）
+
+- **调研对照（市面常见 PDF/OCR 清理规则）**：软换行合并、连字符拆词、跨页页眉页脚、纯页码行、空白/零宽、
+  表格结构、编码归一（含连字 ﬁ/ﬂ）、水印、LaTeX/OCR 标记残留、装饰分隔线、目录行。逐条对照后，
+  已有 c1~c8 覆盖前 8 类；**缺失的三类**本轮补齐：
+  - **c9 LaTeX 装饰剥离**：`$ underline{text{X}} $` → X（实测施工合同 26 处：公司名/30%/金额被包裹），
+    表格块内也处理（金额 LaTeX 就在表格里）；**刻意用字符串解析而非正则**——Java 源码里不能出现「反斜杠+u」
+    组合（javac 词法前扫描，注释与字符串都算），LaTeX 命令恰好以反斜杠开头；
+  - **c10 软连字符与连字归一**：U+00AD 删除、U+FB00~FB06（ﬀ/ﬁ/ﬂ/ﬃ/ﬄ/st）拆开——只做这两类，不做全量 NFKC；
+  - **c11 装饰分隔行清理**：整行仅 `————`/`***`/`===`/`◆◆◆` 等且长度≥3 删除；表格块内跳过（`|---|---|` 是结构）。
+- **配置语义修正**：默认规则清单原为硬编码 `c1,c2,c3,c4,c5,c6,c7`（`application.yml` 与 `AiSettings`），
+  导致**新增规则必须改配置才生效**，与 `defaultEnabled()` 的设计矛盾。已改为**默认空**——空则自动启用所有
+  `defaultEnabled` 规则；显式列出时只开列出的（c8 水印仍默认关）。87 的 `.env` 同步为显式清单
+  `c1,c2,c3,c4,c5,c6,c7,c9,c10,c11`，并把 `AI_PIPELINE_CLEAN_REV` 由 1 递增为 **2**（规则变化必须换 rev，
+  否则 reindex 幂等会复用旧结果）。
+- **评估链路（"开始跑"的前提）**：
+  - AI 新增 `POST /admin/search`（运维面，与 `/admin/reindex` 同类）：入参 `{query, docIds, topK}`，
+    返回 top-k 命中的 `doc_id/page_no/chunk_key/score/keyword_score/vector_score/is_table/text摘要`——
+    recall@5/MRR 必须看到"召回了哪些切片"，而 `/chat` 只给最终引用；
+  - 新增 `scripts/eval-run.mjs`：读 `smoke-30.json`，检索侧算 recall@5/MRR（按 `expected_pages` 比对），
+    问答侧算答案命中（answer_key 关键 token 覆盖率）/ 拒答正确 / 陷阱题正确 / 引用准确率，
+    汇总打表 + 结果落盘 `ai-backend/eval/results/run-<时间>.json`；支持 `--only-search` / `--only-answer` /
+    `--main` / `--ai` 参数（用于切分/清洗改动的前后对照）。
+- **验证**：mvn test 全量 **303 通过**（含新增 c9/c10/c11 正反例 3 条与既有 21 条清洗用例）；
+  `CleanRulesTest` 21/21、`AiSettingsBindingTest` 4/4、`TextCleanerTest` 7/7。
+- **发布物**：`dist/pm-ai-release-v1.2.8/`（124.9MB，含 v1.2.7 的删除级联 + 本轮规则与端点）。
+  **待用户确认后部署**（需重启 AI 容器 + force reindex，问答中断约 1~2 分钟）。
+- **提交**：`ed0d330`
+- **提交**：`ed0d330`
+
+### code-1.32 — 配置治理与环境变量收敛方案（2026-11-04）
+
+产出 `docs/配置治理与环境变量收敛方案.md`。
+
+- **用户批评的评审结论**：
+  - 代码形态没问题：`CleanRule` 接口 + `CleanRules.ALL` 有序列表 = 责任链等价实现（顺序即链、每环独立可测、逐环留痕），
+    **装饰器不适用**（清洗是顺序文本变换，包裹只会增加间接层；经典 Handler 链反而丢失"顺序可见性"这一关键设计信息）；
+  - 真问题：**启用集合由 `AI_CLEAN_RULES` 决定**——规则清单是算法组成（代码契约），不该由运维字符串配置。
+    修正方向：回 `defaultEnabled()`；env 只留总开关；要"关某条"用代码 preset 而非手写 id 串。
+- **env 实测规模**：AI 侧 **91 项**（45 个 AI_*、14 个 AI_GATE_*、11 个超时、9 个 OCR、8 个 VEC、7 个 OPENSEARCH、5 个 MODEL_RETRY），
+  主系统 24 项（健康）。四分：**必填 15**（连接/凭据/端口/模型名）/ **可调应收敛 35**（超时/并发/重试/闸门/批次）/
+  **代码契约 10**（规则清单、chunk_key 形态、三个 rev）/ **内部细节外泄 10**（DPI、水印像素、扫描阈值、向量维度）。
+- **目标四层模型**：L0 代码常量（rev/规则顺序/表格保护/解析阈值）→ L1 环境凭据（~15）→ L2 运行策略（`config/tuning.yml` 集中，
+  env 留 ~8 个覆盖点）→ L3 feature flag（`features.yml`，带"默认值+生效条件+复核时间"）。env 目标 **~25 项**。
+- **迁移清单**：删除 8 类（`AI_CLEAN_RULES`、`CHUNK_KEY_FORMAT`、`PARSE/CLEAN/CHUNK_REV`、`OCR_SEAL*`、`OCR_PLATFORM_*`、
+  `SCANNED_CHAR_THRESHOLD`、`VEC_EMBED_DIMENSIONS`）；合并 5 组（超时 11→1 覆盖点、并发 4→倍率、重试 5→一段、闸门 14→`AI_GATE_ENABLED`、批次 2）；
+  保留 L1/L3 与少量需按文档集调的粒度参数。
+- **与后续落地衔接**：L1~L4 / S1~S5 **全部处于"方案已定、代码未动"**；唯一推进的是评估体系（测试集 36 条 + `/admin/search` + 跑批脚本，
+  **基线未跑**待部署）。明确指出 **做 L4 受限 NL2SQL 之前必须先完成 C0/C1 分层**，否则凭证与策略混在一起、再叠 8 个 env。
+- **实施计划**：C0（半天，规则清单与 rev 回代码——本次批评的直接回应）/ C1（1 天，策略集中 `tuning.yml`）/ C2（半天，删内部细节）/
+  C3（半天，features.yml + 样例瘦身）/ C4（pm.sh 加 config-check）。建议先做 C0。
+- **C0 的一个前置约束（已识别）**：rev 固定为代码常量后，常量值必须与线上当前值一致（线上 CLEAN_REV 刚改为 2 且尚未 reindex），
+  否则新旧切片版本错乱——C0 落地时需把代码常量设为 2 并同步部署顺序。
+- **验证**：文档交付（未改代码）；check-docs ✅。
+- **提交**：`13a12e8`
+- **提交**：`13a12e8`
+
+### code-1.33 — 清洗规则语义化命名 + env 契约类收敛（2026-11-04）
+
+- **命名整改（用户要求：严格按阿里巴巴 Java 开发规范，禁止 C1/C7 这类编号命名）**：
+  - 类名 11 个：`C1HeaderFooter`→`HeaderFooterRemovalRule`、`C2PageNumber`→`PageNumberRemovalRule`、
+    `C3Whitespace`→`WhitespaceNormalizeRule`、`C4LineMerge`→`BrokenLineMergeRule`、`C5Table`→`TableBlockMarkingRule`、
+    `C6ParagraphDedup`→`ParagraphDedupeRule`、`C7Encoding`→`EncodingNormalizeRule`、`C8Watermark`→`WatermarkRemovalRule`、
+    `C9LatexDecorate`→`LatexDecorationStripRule`、`C10Ligature`→`LigatureNormalizeRule`、`C11Decorative`→`DecorativeLineRemovalRule`；
+  - 规则 id 同步语义化（kebab-case）：`header-footer` / `page-number` / `whitespace` / `line-merge` / `table` /
+    `dedupe` / `encoding` / `watermark` / `latex` / `ligature` / `decorative`——它们会进 `rules_fired` 指标标签与
+    `clean_diff.rule` 字段，语义化后运维/审计能直接读懂；
+  - `@DisplayName` 同步（"C1 正例"→"页眉页脚 正例"）；
+  - **影响面**：历史 clean_diff 里仍是 `c1~c11`（映射表见文档 §9.2）；监控看板标签需改（已列入注意事项）。
+- **env 契约类收敛（91 → 79 项，业务零影响）**：
+  - 删除 12 个键：`AI_PIPELINE_CHUNK_KEY_FORMAT`、`AI_PIPELINE_PARSE_REV/CLEAN_REV/CHUNK_REV`、`AI_CLEAN_RULES`、
+    `OCR_SEAL`/`OCR_SEAL_MIN_PIXELS`、`OCR_PLATFORM_DPI/FORMAT/QUALITY`、`SCANNED_CHAR_THRESHOLD`、`VEC_EMBED_DIMENSIONS`；
+  - **做法**只删「绑定占位符」（yml 的 `${ENV:default}`），Java 字段与读取路径一行未改 → 行为不变；
+    默认值与线上实际值对齐（`cleanRev` 由 0 常量化为 **2**，即 87 已设的值）；
+  - 三处同步：`application.yml`（删 11 行绑定）、`ai-backend/.env.example`（删 12 行 + 顶部加"配置分层"说明）、
+    87 的 `ai/.env`（删 12 行，备份 `.env.bak-*`）；
+  - 测试更新 3 处断言（binding 默认值、stage-report 的 clean_rev、规则 id 串）→ **全量 303 通过**。
+- **后续注意事项已写入文档 §9.3**（6 条）：rev 成代码契约（改算法必须发版递增）、历史映射、看板标签、
+  C1 策略集中未做（做 NL2SQL 前必须完成）、残留键不报错但不生效、备份保留策略。
+- **提交**：`7915136`
+- **提交**：`7915136`
+
+### code-1.34 — 首次部署 + 评估基线（2026-11-04）
+
+- **部署**（用户确认后执行）：
+  - 87：AI `v1.2.9` → 发现 `/admin/search` 触发闸门 H1（检索要调 embed 但未持 L1 permit）→ 修 `SearchController`
+    （`gate.admitInteractive` + finally 释放）→ `v1.2.10`；主系统 `v3.7.9`（V17 已执行，17 个脚本）；
+  - 86：主系统 `v3.7.9`（V17 跳过 ✓），AI 仍指向 87（`aiServiceBaseUrl=http://10.254.208.87:8100`，documentCount=2）；
+  - `force reindex`（clean_rev=2）：2 文档 → **48 切片**（清洗从 50 → 48），清理旧 clean_rev=1 共 13 条 → 索引 48 条全为 rev=2。
+- **基线结果（legacy 切分 + 清洗 rev=2）**：
+
+  | 指标 | 值 | 门槛 | 判定 |
+  | --- | --- | --- | --- |
+  | recall@5 | **1.000** | 0.8 | ✅ |
+  | MRR@10 | **0.901** | 0.7 | ✅ |
+  | 答案命中（faithfulness 代理） | **1.000** | 0.9 | ✅ |
+  | 拒答正确率 | **1.000** | 0.8 | ✅ |
+  | 陷阱题正确率 | **1.000** | — | ✅ |
+  | 引用准确率 | **1.000** | 0.9 | ✅ |
+
+  基线报告固化：`ai-backend/eval/results/baseline-legacy-chunking.json`（跑批明细 `run-*.json` 不入库，见 .gitignore）。
+- **跑批脚本的两次校准（如实记录，因为直接影响结论可信度）**：
+  1. **串行改并发**：原实现 36 题串行、每题一次 LLM 生成 → 5~10 分钟；改并发池（默认 2，与 rerank 在飞上限 2 对齐，
+     并发 4 会撞「模型 rerank 繁忙」被拒）；检索侧 34 题 68s 完成。
+  2. **判分口径校正**：原实现要求"中文长串精确命中 60%"——模型改写表述（"一式捌份"→"一式捌（8）份"）就被判错，
+     首轮报 5 题失败、人工复核 **5/5 全对**。新口径：**以数字/期间/编号为主判据（覆盖率 ≥0.8，含中文数字映射
+     捌/肆/贰→8/4/2、万分之一→0.01%）**，无数字的定性题用 2 字实体命中 ≥40%；并修掉"存盘只留 160 字答案"
+     导致长答案关键数字被截断的问题（改为存全文、仅控制台截断）。校准后答案命中率 0.848 → **1.000**。
+  - 新增 `--rejudge <results.json>`：离线重判（不重复调用接口），用于判分规则演进后复算历史报告。
+- **测试集 3 处页码修正**（核对 work/docs 实际页码）：#35 履约保函 8→**9**、#36 质保期 9→**15**、#30 陷阱题 → **9**。
+- **结论**：基线全项达标，说明"新清洗规则 + legacy 切分 + 当前检索链路"在 36 条真实问答上表现良好；
+  下一步（第 3 步）开 `AI_CHUNK_IMPROVED=true` 做同一批对照，验证表格题是否进一步提升。
+- **提交**：`3072a7a`
+- **提交**：
+
+### code-1.35 — 切分改进对照实验（2026-11-04）
+
+- **实验设计**：同一批测试集，仅改变 `AI_CHUNK_IMPROVED`（legacy 500 字切分 vs 结构感知+表格整块+0.12 重叠+父子块）。
+  切法改变 → 切片键变化 → **必须清空索引重建**（不能混存）：`_delete_by_query match_all` → `force reindex`。
+- **结果**：
+
+  | 指标 | legacy（48 切片） | improved（186 切片） |
+  | --- | --- | --- |
+  | recall@5 | 1.000 | 1.000 |
+  | MRR@10 | 0.901 | 0.893 |
+  | 答案命中 | 1.000 | 1.000 |
+  | 拒答 / 陷阱 / 引用准确率 | 1.000 | 1.000 |
+  | 检索耗时（34 题） | 68s | 35.5s |
+
+- **补做的 3 道"难题"仍无法区分**（两种切法 3/3 全对）：#37 项目总投资汇总（需读表格末行并跨行相加）、
+  #38 第三方测评费费率（细粒度表格行）、#39 履约保函有效期（条款长句，易与质保期混淆）。
+- **结论与决策**：
+  - 切分改进**在当前文档集与测试集上无可测量收益**；切片数 ×3.9 意味着 embed 成本、索引体积、检索候选都放大；
+  - **维持 legacy**（已切回并重建，48 切片），改进切分保留为可选开关，等真实难题出现或文档集扩大再评估；
+  - **更重要的发现**：39 题基线全项满分 → 这套测试集**只能防回归，不能区分优化**。要指导调优需补"难题集"
+    （多文档对比、数值精确对比、跨文档推理）或采集真实用户提问，这是评估体系下一阶段的工作。
+- **同时改进**：跑批脚本加 `--ids`（只跑指定题号，用于快速对照）；测试集扩到 39 条。
+- **验证**：`check-docs` ✅；线上已恢复 legacy + clean_rev=2 + 48 切片。
+- **提交**：`77eae46`
+
+### code-1.36 — L1 语义路由 + S1 扩 stats 口径（2026-11-04）
+
+- **现状核查**：`query_business_data` 的工具描述其实已写明"项目/合同/付款/统计这类事实必须用它、不得推测"——
+  **L1 的语义路由基本已具备**，真正短板是 **stats 只有 3 个口径**（阶段附件数/类型分布/年度金额），
+  用户高频的"合同总额多少 / 付了多少 / 执行率 / 有几个在建"都查不到。
+- **S1 实现（主系统）**：`AiQueryEntity` 加 3 个 kind 常量与枚举值；`AiQueryService` 加 3 个实现：
+  - `contract_amount_total`：范围内可见合同（`contractLinkService.visibleContractIds`）金额合计 + 合同数，
+    **按合同主键去重**（一份合同覆盖多个项目时不重复计入）；
+  - `payment_progress`：合同总额、已付（`payment.paid_amount` 之和）、未付、**执行率**（已付÷合同金额×100，
+    合同为 0 时返回 null 不臆造）、付款节点数与未付节点数；
+  - `project_status_count`：按 `project.status` 计数并附中文标签（进行中/已完结/暂停/中止）；
+  - 每条都带 `caliber`（口径人话说明）、`data_time`、`scope`——模型必须原话转述。
+- **L1 实现（AI 侧）**：`Tools.BIZ_QUERY_SCHEMA` 的 kind 清单补齐三个新口径，并新增判定规则：
+  「问题涉及合计/总额/一共多少钱/付了多少/执行率/有几个项目在建这类**可由系统精确计算**的值时，
+  **先用 stats 对应 kind**，不要用附件条文自行累加或推算；附件只用来解释口径与条款依据」。
+- **线上验证（v3.7.10 + v1.2.11，两台已部署）**：
+
+  | 提问 | 回答 | 判定 |
+  | --- | --- | --- |
+  | 合同总额、已付款、资金执行率 | ¥37,256,300 / 0 元 / 0.0%，附 4 个未付节点与口径说明 | ✅ |
+  | 当前有几个进行中的项目 | 1 个（RUN），并列出该项目完整摘要 | ✅ |
+  | 合同金额合计 | ¥37,256,300（共 1 份合同），**并援引合同原文说明"与系统登记金额一致"** | ✅ |
+
+  第三问是这次改造的价值证明：**数据（stats）+ 附件（原文）在同一答案里互证**，正是"综合数据库与附件"的目标形态。
+- **回归**：39 题全绿——recall@5 1.000、答案命中 1.000、拒答 1.000、陷阱 1.000、引用准确率 1.000，MRR 0.895。
+- **提交**：`1ba7556`
 
 
+### code-1.37 — L2 混合引用接通 + 无状态化方案（2026-11-04）
 
+- **L2 混合引用（原以为已完成，实际后端是空实现）**：前端 `SystemDataBlock`（"来自系统数据"区块）早已存在，
+  但 `AiAnswerAdapter.systemData()` 是 `return List.of()`（注释写着 P0 占位）。本轮接通：
+  - AI 侧 `ToolAgent.ToolTrace` 增加 `result` 字段（**仅** `query_business_data` 保留结构化结果，
+    检索类工具不保留——原文已在 citations 里，避免大响应体）；`toMap()` 输出 `data`；
+  - 主系统 `systemData()`：从工具轨迹里取受控查询结果，单行结果**逐字段拆成 label-value**
+    （字段中文名映射如 contractAmountTotal→合同总额），多行结果给"N 条记录"，
+    并附口径（caliber）、数据时间、授权范围；单位按字段类型（比率 %／计数 个／文本无单位）。
+  - **线上验证（v3.7.11 / v1.2.12，两台已部署）**：问"合同总额、已付款、资金执行率"，
+    响应 `systemData` 回传 **7 条**：合同总额 37,256,300 元、已付款 0 元、未付款 37,256,300 元、
+    资金执行率 0.0%、付款节点数 4、未付节点数 4、合同名称——与附件引用并列展示，互证成立。
+  - 单位映射小缺陷（节点数曾显示"元"）已修，**留在 v3.7.12 本地待发版**，不为此单独重启。
+- **AI 无状态化方案**：产出 `docs/AI服务无状态化与真负载均衡改造方案.md`，核心结论：
+  - **粘性路由解决不了数据隔离**：检索候选来自本机 `work/docs`（`loadChunks` → `docStore.allDocs()`），
+    本机没有该文档就不会进候选，OS 召回的 key 也会被丢弃；
+  - 必须做四项改造：**A 解析产物持久化**（写 OS `pm-ai-docs`，读路径改共享层）/
+    **B 检索候选 OS 驱动**（不再回填本地文本）/ **C 任务状态去本地**（以主系统库为事实源）/
+    **D doc_id 内容哈希派生**（防重复解析产生多份）；
+  - 工作量 **3.5~4.5 人天 + 2 次基线回归**；A 与 B 作为一批（带 `AI_RETRIEVAL_SOURCE` 开关可回退），
+    C/D 作为第二批；**在此之前双机形态应保持"AI 单实例 + 主系统双实例"**；
+  - 验收：跨实例可见（87 解析的文档、只用 86 副本提问能命中）+ 清空 work 后功能正常 + 基线不退化 +
+    重复上传切片数不增长 + 任务跨副本可见。
+- **发版节奏调整（用户要求）**：不再为小改动单独打包重启；单位修正等随下一批实质改动一起发。
+- **提交**：`32550a2`
+
+
+### code-1.38 — L3 冲突规则 + S3 扩 entity + S5 跨源题（2026-11-04，本地待发版）
+
+- **L3 冲突规则（提示词层）**：`Prompts.QA_BIZ_QUERY_PROMPT` 增加 **E 条**——同一事实（合同金额/付款/工期/附件数/状态）
+  在系统数据与文档原文不一致时：**以系统数据为准**并明确指出差异（"文档载明 X；系统登记 Y，以系统为准"）；
+  不得只引用文档就断言系统状态；只查了文档就不要对系统登记下结论。
+  该规则**条件拼接**（仅在主系统下发 biz_query 通道时注入）——避免没开受控查询时误导模型去调不存在的工具。
+- **S3 扩 entity（主系统 + AI 两侧）**：受控查询从 4 个实体扩到 **6 个**：
+  - `phases`：项目阶段（阶段名/状态/进度/计划完成日/**是否逾期**——逾期=计划完成日已过且非 DONE/SKIPPED），
+    filters：projectId?、status?；
+  - `attachments`：附件清单（文件名/归属类型/大小/上传时间/**解析状态 aiIndexStatus**），filters：projectId?、bizType?；
+    **按业务归属逐类查询后合并**（PROJECT 直接按项目、PROJECT_PHASE 按阶段 id、PAYMENT 按付款 id、CONTRACT 按可见合同 id），
+    而不是写一条易错的 OR——范围收敛更可靠；
+  - `AiQueryEntity` 补两个定义与字段白名单，`AiQueryService` 注入 `ProjectPhaseMapper`/`AttachmentMapper` 并实现两个方法，
+    `FilterValues` 加 `bizType()`；主系统 `AiChatService.BIZ_ENTITIES` 与 AI 侧 `Tools.BIZ_ENTITIES` 同步；
+  - 工具描述补两个实体的字段与示例（模型照着编 filters 是最容易出错的地方，清单必须给全）。
+- **S5 跨源评估题**：测试集加 #40「合同金额在合同原文与系统登记中是否一致？」（期望"一致，均为 37,256,300 元"，
+  需同时引用文档与系统数据），测试集共 **40 条**。
+- **验证**：`mvn test`（backend）`AiQueryServiceTest` **24/24 通过**；两侧 `compile` 通过；check-docs ✅。
+- **未部署（按用户要求减少重启）**：本批改动（含 v3.7.12 的单位映射修正）**攒到下次实质发版一起上**，
+  届时需要重新跑 40 题基线验证 L3/S3 的实际效果。
+- **L4（受限 NL2SQL）仍暂缓**：前置的配置分层 C1 未做，且 S1/S3 已覆盖大部分"数字类"提问；
+  待 S1/S3 效果验证后再评估是否引入。
+- **提交**：`346334d`
+
+
+### code-1.39 / code-1.40 — L4 受限 NL2SQL + 问答体验升级 + 全量发版（2026-11-04）
+
+- **L4 受限 NL2SQL**（AI 生成候选 SQL，主系统校验后执行——放开表达力、不放开放权限）：
+  - 主系统新增 `AiSqlQueryService` / `AiSqlQueryController`（`POST /api/ai/query/sql`，与受控查询同一 scope_token 鉴权链）；
+  - 安全壳七条：只读连接 / 单语句 / 禁注释 / **表白名单**（project/contract/payment/project_phase/project_division/attachment）/
+    **必须带授权范围内 project_id 字面量** / 自动 ROWNUM≤200 / 5s 超时 + 全量审计（SQL 摘要+行数+耗时写操作日志）；
+  - AI 侧新增 `query_by_sql` 工具（与 biz_query 同条件注册），描述写死安全规则，
+    **违规被拒后只允许修正一次**——与 §11「AI 不直连库」纪律一致，放开的是表达力而不是权限；
+  - 验证：预定义口径能答的问题模型优先走受控查询（正确）；"按上传时间排序取最新 2 个附件"这类
+    需要排序/聚合的问题走 SQL 通道。
+- **问答体验升级（前端）**：历史记录从"只能看"升级为「**载入到对话，继续追问**」；AI 答案加「复制」。
+- **发版**：v3.7.13 + v1.2.13 已部署两台（含 L3 冲突规则 / S3 扩 entity / S5 跨源题 / L4 / 前端升级 / v3.7.12 单位修正）。
+- **发现待查**：项目 66 的附件清单接口只返回 1 个（概算批复），施工合同附件未被 `attachments` 实体查出——
+  疑似该附件的 bizType/bizId 归属与合同 105 不一致（历史数据），待核对 attachment 表；代码按归属查询逻辑正确。
+- **验证**：`AiQueryServiceTest` 24/24、`AiChatServiceTest` 13/13、两侧 compile、tsc 无错、40 题回归（见 run 记录）。
+- **提交**：`f3769cc`（L4+前端）、发版部署完成。
+
+
+### code-1.41/1.42 — 附件归属治理（V18/V19）+ 检索恢复（2026-11-04）
+
+- **根因定案**：问答 scope 丢失文档 =  的条件拼接为「(project_id IN 子树) **AND** (四类 bizType/bizId 展开)」——施工合同附件挂在阶段 593，阶段重建后 bizId 悬空，被第二块 AND 过滤。（本地打印 MP 生成的 SQL）复现。
+- **修复**：① V18 加  冗余列 + 按 bizType 回填；② V19 悬空附件显式挂回项目 66；③ 归属判定**简化为 project_id 单一事实**（resolver 与 S3 attachments、文档库接口三处统一，删除四类多级展开）；④ 上传落库时写 projectId。
+- **发版**：v3.7.14（V18）/ v3.7.15（V19）/ v3.7.17（简化）/ v3.7.18（上传+文档库），两台部署。
+- **验证**：文档库附件 2 条恢复（施工合同 PROJECT_PHASE + 概算批复 PROJECT）；信用代码题正确引用合同 P10；40 题回归 **recall@5=1.000、答案命中 0.946、拒答/陷阱/引用 1.000**（#18/#33 为判分表述差异，非真错误）。
+- **AI 无状态化方案**已备（docs/AI服务无状态化与真负载均衡改造方案.md），下一步按其实施。
+- **提交**：、、
+
+
+### code-1.43 — AI 无状态化 MS1：解析产物 OS 持久化 + 检索/清单 OS 驱动 + 会话系统（2026-11-04）
+
+依据《AI服务无状态化与真负载均衡改造方案》§7 里程碑定案（commit `a0a8422`），一次实施批 1 + 批 2，
+完成后统一构建 **v3.7.19 / v1.2.14** 部署测试（构建部署**待用户确认**，按约定不主动重建镜像）。
+
+- **批 1A（解析产物 OS 持久化，A 项）**：新增 OS 索引 **`pm-ai-docs`**（`_id = docId`，无向量字段；
+  元信息字段照常建索引，`payload`/`check_summary` 用 `enabled:false` 整存整取）。写路径：
+  解析入库（`UploadTaskService`）与同步上传（`DocumentController`）后经新增 **`DocRepository`** best-effort 写 OS
+  （失败只 WARN，本地副本保留、reindex 可补写）；元数据回填（`PUT /documents/{id}/meta`）同步重写 OS 产物。
+  读路径：`DocRepository.get()` = **本地优先 + OS 回源**——`read_page` 工具（`Tools`）、文档详情、
+  reindex 回源（`ReindexService.processDoc`）全部接入；删除级联扩展一处（`DELETE /documents/{id}`
+  现删 本地 + OS 产物 + OS 切片 + 向量缓存，两处都没有才算不存在）。
+- **批 1B（检索候选与清单 OS 驱动，B/M2 项）**：`OpenSearchIndex.chunksOfScope(scope, limit)`——
+  作用域四维下推 `bool.filter`（与 kNN 的 `filterOf` 同一套子句、"缺失 ≠ 通配"语义一致），
+  **候选上界** `RETRIEVAL_OS_CANDIDATE_LIMIT`（默认 20000 ≈ 全库两倍余量），
+  `search_after` 分页（每页 1000，不受 `max_result_window` 限制），排序 `doc_id→page_no→chunk_key`（恒存在字段、稳定全序）。
+  `RetrievalService.searchInScope` 新增 OS 驱动分支：候选/文本/切片键全部来自索引 `_source`
+  （**键用存储键**——版本漂移时现算键会错位，存储键天然与召回命中对上）、**只 embed 查询本身**
+  （消灭"一次问答 = 全库向量重算"）、命中键不再需要 byKey 回填；**开关 `AI_RETRIEVAL_SOURCE`** =
+  `local`（默认，改造前行为逐字保留）/ `os`（须配 `VEC_BACKEND=opensearch`，否则显式报错）/ `auto`。
+  M2：文档清单（AI `/documents`、system 提示词清单）与 reindex 枚举改 OS 驱动（未配置/失败回落本地并 WARN）。
+- **批 2（会话系统，方案 §6.1）**：**V20** 迁移（`ai_ask_log` 加 `conversation_id` + 索引）；
+  `AiChatService.ask` 会话 id **只生成一次**（修掉原"每调一次 `conversationId()` 就 new 一个 UUID"的隐性 bug）、
+  **从共享库组装最近 6 轮 history 传给 AI `/chat`**（任何 main 实例都能组装出相同 history；
+  只回放纯文本问答对、失败轮次跳过、只查本人会话——conversation_id 是前端可控字符串，
+  不按 user_id 收口等于跨用户信息泄漏）；`recordAskLog` 写 conversation_id。
+  会话 CRUD 三接口：`GET /api/ai/conversations`（窗口函数一把查：轮数/最近活跃/首问作标题，无 N+1）、
+  `GET /api/ai/conversations/{id}/messages`、`DELETE /api/ai/conversations/{id}`
+  （**置 NULL 撤归属**——审计留痕不删不改，幂等）。前端 `AiChatPanel` 加「会话」抽屉
+  （列出/载入续聊/删除；删当前会话时本地一并清空）。
+- **AI 侧 history 支持既有**（`ChatIn.history` + `MAX_HISTORY_TURNS=6`），无需改动——契约对齐。
+- **顺手修复**（上一迭代遗留的陈旧测试/文案，非本项引入）：`entityHint()` 与 `query_by_sql` schema
+  描述里"合法取值只有四个"未随 S3 扩 entity（4→6）同步——模型幻觉 entity 时会**报出错误提示**，
+  误导第二轮修正；`BizQueryToolRegistrationTest` 3 处断言同步。
+- **验证**：ai-backend **全量 303 例通过**（新增 OS 产物/chunksOfScope 相关路径全部走既有 Stub 覆盖；
+  修复前 4 例 BizQuery 陈旧失败已清零）；backend 编译通过；前端 `tsc --noEmit --noUnusedLocals --noUnusedParameters`
+  **0 错**（顺带清掉 `historyOpenId` 死状态）；`git` 提交见本轮 commit。
+- **Mock 数据**：新增 `scripts/demo-ai-conversations.sql`（3 个多轮会话：预算审计 3 轮 /
+  缺件核查 2 轮含失败轮次 / 降级轮次；幂等，先删 `conv-demo-%` 前缀）——
+  **须在 V20 迁移执行后（新版本启动时）再灌**，顺序登记进 `scripts/README.md` §2.2。
+- **部署注意**：① 新 `.env` 键 `AI_RETRIEVAL_SOURCE=os` / `OPENSEARCH_DOCS_INDEX=pm-ai-docs` /
+  `RETRIEVAL_OS_CANDIDATE_LIMIT`（已进 `.env.example`，服务器 `.env` 由 env-merge 自动补齐）；
+  ② 存量文档的 OS 产物需**跑一次 `POST /admin/reindex`** 回填 `pm-ai-docs`（此后跨实例回源才有数据）；
+  ③ 回退口径：`AI_RETRIEVAL_SOURCE=local` 即恢复改造前行为（索引与本地副本都在，无需重建）。
+
+### code-1.44 — MS1 上线部署 + 实测验收（含两处修复）（2026-11-05）
+
+把 code-1.43 的 MS1 真正部署到两台服务器并逐项实测，**发现并修掉一个真实功能缺陷 + 一个部署工具缺陷**。
+
+- **部署结果**：87 = `pm-backend:v3.7.19`（healthy）+ `pm-frontend:v3.7.19`（8180）+ `pm-ai-backend:v1.2.14`（8100）；
+  86 = `v3.7.19`（healthy，`AI_SERVICE_BASE_URL=http://10.254.208.87:8100`）。
+  ⚠️ 86 的 `deploy` 体检会报 `[FAIL] AI 能力服务不可用`——**是诊断噪音**：86 按设计只跑主系统，
+  AI 能力服务只在 87（`/home/lhim/pm/{main,ai}` 两套运行目录，各自 `.env`）。
+- **env 合并自动化生效**：`pm.sh upgrade ai` 自动补齐 `AI_RETRIEVAL_SOURCE=os` /
+  `RETRIEVAL_OS_CANDIDATE_LIMIT=20000` / `OPENSEARCH_DOCS_INDEX=pm-ai-docs`，
+  同时按"用户改过则保留"跳过 `AI_IMAGE_TAG`/`VEC_BACKEND`/`AI_PIPELINE_BASE_URL`/`AI_CLEAN_ENABLED`，
+  并留了 `.env.bak.20261105-085459`。
+- **V20 迁移**：86/87 均 `开始执行: V20__ai_ask_log_conversation.sql → 完成并登记 → 迁移检查完毕，共 20 个脚本`。
+- **实测验收（4 项全过）**：
+  ① **OS 驱动检索**：`POST /admin/search` 返回 `"note":"候选与召回均由 OpenSearch 驱动（无状态检索：不依赖实例本地文档）"`、
+  `retrieval=hybrid`、命中合同 P9「第二期 40%」；
+  ② **reindex 回填**：`?force=true` → job `5d7e2ce4b513`：2 份文档、**48 切片全写**、`pm-ai-docs` count=2；
+  ③ **会话链路**：`GET /api/ai/conversations` 返回 3 个会话（轮数/最近活跃/项目 id），
+  `messages` 返回完整答案，`DELETE` 返回 `{"clearedTurns":1}`（置 NULL 撤归属、审计留痕）；
+  ④ **端到端跨实例**：在 **86** 上提问（86 没有本地文档，AI 在 87）→ 答案「第二期 40%、￥14,902,520.00」
+  带 `[1][施工合同(水印).pdf P9]` 引用 —— 证明"任意副本都能答"这一改造目标成立。
+- **修复 1（真实功能缺陷，MS1 批 1B）**：`ReindexService.processDoc` 里 `docRepository.persistToOs(doc)`
+  原本在 `skipExisting && fullyIndexed` 判断**之后**，于是 `?force=false` 时 2 份文档全被 skip、
+  **`pm-ai-docs` 索引根本没被创建**（日志：`OS 文档枚举失败… HTTP 404（POST /pm-ai-docs/_search）`），
+  OS 驱动检索直接查空。**语义纠正：`skipExisting` 只表示"切片已齐、不必重算"，不表示"OS 产物已存在"**。
+  已把补写前移 + 加回归测试 `reindexBackfillsOsArtifactEvenWhenDocumentSkipped`（ai-backend **305 例全绿**）。
+- **修复 2（部署工具）**：`scripts/lib/Pm.Tools.ps1` 的 `Invoke-PmSsh`/`Invoke-PmScp` 直通分支
+  `& ssh @all` / `& scp @all` 的输出会混进函数返回值（`$r` 变成数组），`StrictMode 3.0` 下
+  `$r.ExitCode` 抛"在此对象上找不到属性 ExitCode"——导致 `deploy` 在 **main 成功后中断、AI 没升级**。
+  两处补 `| Out-Host`。**（该修复尚未经真实部署复验）**
+- **待办**：修复 1 需随 **v1.2.15** 出包验证 `?force=false` 也能建/补 `pm-ai-docs`（当前线上仍是 v1.2.14，
+  存量已由 `?force=true` 补齐，不影响现网检索）。
+
+
+### docs-1.10 — AI 无状态化 MS2/MS3 实施方案定稿（2026-11-05，**只写方案、不改源码**）
+
+把「MS2 = 批 3」从一句话清单变成可直接照做的定稿（写入
+[`docs/AI服务无状态化与真负载均衡改造方案.md`](docs/AI服务无状态化与真负载均衡改造方案.md) **§八 11 个小节 + 附录实测记录**，
+§九 为 MS3 预告）。**调研中推翻了原计划的三个技术判断**，这是本轮最有价值的部分：
+
+- **① 租约不需要新建列**：原计划写"任务指派/租约需 V21 新建 `assigned_instance`/`lease_expire_time`/`heartbeat`"，
+  实查 `V15__ai_pipeline_flow.sql` —— `claimed_by VARCHAR(64 CHAR)` / `claim_expires_at TIMESTAMP`
+  与索引 `idx_att_ai_task_claim (status, priority, claim_expires_at)` **早就有了**。
+  缺的不是列，而是"**续约 / 启动清理 / 对账**"三件事，于是 **MS2 不新增任何迁移**。
+- **② M1 不只是改回调 URL**：实测 `app.lhim.com` → `10.254.208.80 / .60`（两台池），
+  `:8180` **只收 HTTPS**（明文直接 `400 The plain HTTP request was sent to HTTPS port`），
+  证书**自签**（`subject/issuer = CN=lhim.com`，`2026-05-12 ~ 2046-05-07`，**无 SAN**），
+  `curl -sk https://app.lhim.com:8180/api/health` = **200 + `db:up`**，假 token 打 `/api/ai/query/projects`
+  返回**主系统原文 401**（路由通、只差真 token）。而 `BizQueryClient` 建 `HttpClient` 时
+  **没有任何 `sslContext`/hostnameVerifier** ⇒ 换成 https 域名必然 `SSLHandshakeException`。
+  故方案必须包含 AI 侧 trust-all `SSLContext` + `AI_CALLBACK_INSECURE_TLS` 开关，并要求错误文案带
+  `SSLHandshakeException`/`certificate` 关键字（否则"证书问题"会被说成"没数据"）。
+- **③ 多副本真正的阻塞点不是"缺指派"，而是对账只问一台**：`AiTaskService.syncPendingTasks()` 只调一次
+  `ai.listTasks()`，`applyRemote(task, null)` 直接置 `FAILED` 并改 `attachment.ai_index_status`
+  ⇒ 双副本下会把**另一台正在正常跑的任务判死并落库污染**。这与"要不要上双副本"无关，**现在单副本也在写坏数据**，
+  故被提为 **8.1 缺陷 A** 排在所有新能力之前（与缺陷 B 启动全量判死、缺陷 C 租约从不续约并列）。
+
+- **§八 结构**：8.0 前提核对（计划假设 vs 实际现状 4 行对照）→ **8.1 三个必修缺陷**（按"错误代价 × 触发频率"排序，
+  缺陷 C 修复用"**事件即心跳**"零新线程：在 `stages`/`artifacts`/`events` 三个入口 renew，回收挂到
+  `syncPendingTasks()` 入口，租约建议 600s；**明确禁止给回收加定时器**）→ **8.2 M1**（4 处改动 + 2 条 trust-all 理由 +
+  中期换 SAN 证书的退出路径）→ **8.3 M4 reindex 单写者三层**（AI 侧 OpenSearch `op_type=create` 抢占、**409 = 已有**、
+  `finally` 删锁 + `expires_at` 自愈 + **明确不建 `ai_reindex_job` 表**（会要求 AI 连主库、破坏"AI 只认主系统 HTTP 契约"边界）
+  → main 代理端点 `/api/ai/admin/reindex` + `@RequireRole(ADMIN)` + 固定实例 → AI `/admin/**` 入站 `Bearer ${AI_TOKEN}`）→
+  **8.4 least-loaded**（`AiInstanceRegistry` 的 per-instance `inFlight` 原子计数、被动 30s 半开摘除、**不新增探活定时器**；
+  如实登记局限"in-flight 只是本 main 实例视角，属局部最少"，并说明为什么不上共享计数器；`submitParse` **不可跨实例重试**
+  因为 multipart `InputStream` 已消费）→ **8.5「88% 进度缺口」口径待确认**（全仓仅 3 处提及、代码无该常量，
+  `UploadTask.STAGE_RANGE` 是 5/20/95/96/99/100；给两种可能与各自落点，明确"确认前其余四项可先做"）
+  ——**该口径已于同日被 `code-1.45` 确认为"任务队列完成行仍显示 88%"并修复，本节保留当时判断以存证** →
+  **8.6 新增配置 9 键**（全部可选、缺省 = 现状，按配置分层标 L1/L2/部署事实）→ **8.7 不需要新迁移**（审计先落已有 `operate_log`）→
+  **8.8 验收口径 15 条**（逐条可测）→ **8.9 工作量与顺序 5~6.5 人天 / 出包 v3.7.20 + v1.2.15** → **8.10 风险与回退 5 条**。
+- **同步改动**：`ITERATION.md` 功能完成度行与「后续待办」第 15 条按新口径重写（前置段已成事实、批 3 内容改为引用 §八、
+  88% 标注待确认）；顺带修正功能完成度里过期的"迁移 V1~V15"→ **V1~V20**。
+  （其中"88% 待确认"已由 `code-1.45` 收口；另 `docs/README.md` 无新增条目——§13 属同文档扩章。）
+- **不改源码**：本轮 `backend/**`、`ai-backend/**`、`frontend/**`、`scripts/**`、`deploy/**` 一行未动。
+
+### code-1.45 — 88% 进度缺口修复（三层加固）+ 对话工作台重构方案定稿（2026-11-05）
+
+一轮里回答用户的三个问题：**「88% 到底指什么」（已定位为真缺陷并修掉）**、
+**「对话历史为什么要有抽屉」（改成左栏线程 + 右栏对话，并补上留痕数据）**、
+**「这个改动会不会打乱 MS2~MS4」（评估结论：不冲突，但需拆包并给 MS4 定义）**。
+
+**① 88% 口径确认 + 定位（用户原话："施工合同已经解析完成，但是解析进度是 88%"）**
+
+指 `/ai` →「任务队列」那一行：**状态已是「已完成」，进度列却显示 88%**。
+此前文档里"可能是整体完成度 88%"的猜测**作废**。根因是三层叠加，**没有一层是前端算错**：
+
+| 层 | 缺陷 | 坐标 |
+| --- | --- | --- |
+| 写侧 | 终态条件 UPDATE **不写 `progress`** ⇒ 落 `DONE` 时库里保留最后一次对账到的中间值 | `AiPipelineReportService.finish()` |
+| 对账侧 | `syncPendingTasks()` 只查 `QUEUED/RUNNING` ⇒ DONE 之后永不刷新；`applyRemote()` 的 `percent` 缺省回落是"上一次的值"，终态变了值不跟着变 | `AiTaskService` |
+| 读侧 | 进度列 `status === 'RUNNING' ? <Progress/> : v ? \`${v}%\` : '-'` ⇒ 非 RUNNING 直接把存量脏值渲染成字符串 | `AiPage.tsx` |
+
+**88 是怎么算出来的（可复算）**：`UploadTask.percent()` 分段 `render 5~20 / ocr 20~95 / check 95~96 / embed 96~99 / store 99~100`，
+反解 `0.88 = 0.20 + 0.75×frac ⇒ frac ≈ 0.9067`；施工合同 **32 页、对账到 29 页** 时 `29/32 = 0.90625 → 0.8797 → 88.0`，正落 **ocr 段**。
+所以不是"卡在 88%"，而是**最后一份报告发生在 88% 那一刻，之后再没人写它**。
+
+**修法（四层，写侧根治 + 读取侧归一，存量脏数据不需要刷库脚本）**：
+
+1. 写侧：`finish()` 的终态 UPDATE 补 `.set(progress)` —— `DONE/PARTIAL → 100`，失败类**不编百分比**
+   （诊断看 `stage` + `stage_done` + `error_msg`，一个停在 37% 的数字既不准确也无意义）。
+2. 对账侧：`applyRemote()` 终态强制 `progress = 100`。
+3. 读侧：`toVO()` 改用新增 `visibleProgress()` —— pending 给原值、`DONE/PARTIAL` 给 100、其余 `null`
+   ⇒ **历史存量行也一次性归一到正确口径**。
+4. 前端：按状态渲染（`RUNNING → <Progress/>`、`DONE → '100%'`、其余 `v ? v% : '-'`），旧缓存里的 88 不再被直接显示。
+
+**不动的地方（刻意，别顺手"优化"）**：`UploadTask.percent()` 分段算法**一个字没改**（它没错，错的是终态没人收口）；
+附件徽标的 `attachmentStatus()` 非 pending 仍一律 `null`，与任务队列的 `DONE → 100` **口径不同是故意的**
+（徽标给 100 会让人以为还在跑），两处注释已写明，**不要互相改成一致**。
+
+**② 对话工作台重构方案（写入 [`docs/AI前端与集成方案.md`](docs/AI前端与集成方案.md) 新增 §13，10 小节）**
+
+用户指出的三个现象**其实是两件事**：「内容对不上/很多省略」与「出处不能跳转」是**同一个数据结构缺失**——
+`ai_ask_log` 只存答案正文 + 引用条数，没有 citations 明细 / toolTrace / systemData，回放时只能塞 `{role,text}`，
+`openCitation()` 要的 `attachmentId`+`pageNo` 根本没落库；「为什么要有抽屉」则是**布局决策错误**——把"线程导航"做成了弹层，
+且「会话」「历史」两个抽屉职责重叠。
+
+- **布局**：废弃两个 Drawer，改 **左栏 264px（项目分组 → 线程）+ 右栏对话**；`AiChatPanel` 只加 `layout?: 'panel' | 'workbench'` 变体
+  （悬浮窗 520 宽继续 `panel`，`/ai` 用 `workbench`），**不写第二份对话组件**；「全部问答留痕」从抽屉提升为 `/ai` 的独立页签。
+- **数据面**：`V21__ai_ask_log_answer_payload.sql` 加**一列** `answer_payload CLOB NULL`，整存
+  `{ver,citations[],toolTrace[],systemData[],degraded,notice}`。凑成"一列 JSON"的理由：留痕 append-only、只整存整取、
+  不按引用检索；拆三列只多两次 parse；建子表会引入外键/级联，与"永不改不删"冲突。存量 NULL 天然兼容。
+- **接口**：**只增不改、零新接口**（`conversations` 补 `projectName`、`messages` 反序列化且坏 JSON 记 warn 不打断、
+  `ask-logs` 顺带带明细、`chat` 多写一列）；新建会话 = 前端置空 `conversationId`。
+- **影响评估（用户直接问的那条）**：MS2 缺陷 A/B/C **不冲突**（不同模块，仅 `AiTaskService` 同文件需 rebase）；
+  §8.7"不需要新迁移"仍成立（V21 被本批占用 ⇒ MS2 日后要 DDL 从 **V22** 起）；MS3 反而**更好验**（引用带页码便于跨实例核对）；
+  **MS4 在改造方案里不存在**（§七 止于 MS3），用户所指应即待办第 16 条「RAG 全链路补强」，**需先正式编号**。
+- **出包解耦**：本批含**唯一一次 DDL**，与 MS2 的"零迁移"混包会把两种风险绑在一起（出问题分不清是 DDL 还是 LB 的锅，也退不了一半）
+  ⇒ **本批独立出包 v3.7.20**，MS2 顺延 **v3.7.21 / v1.2.15**（AI 侧本批零改动，v1.2.15 语义不变）。
+- **工作量 / 验收 / 边界**：1.75~2.25 人天；验收 11 条；明确不做 5 项（流式、线程重命名置顶搜索、多用户共享、消息级 👍/👎、移动端）。
+
+**③ 验证**：`frontend` `tsc --noEmit`（含 `--noUnusedLocals --noUnusedParameters`）**0 错**；
+`backend` offline `compile` **exit 0**；`ai-backend` 本轮未动。
+**未做**：按约定不在浏览器里做端到端验证（交互效果由用户刷新页面确认）；`V21` 与 `AiChatPanel` 重构**尚未实施**，
+等方案批准后开工。⚠️ 期间遇一个 TS 契约缝隙：`AiTaskStatus` 前端只有 4 态，后端 VO 可能出现 `PARTIAL/CANCELLED/DEAD`，
+`tsc` 直接判 `'FAILED'|'QUEUED'` 与 `'PARTIAL'` 无交集报错 —— 选择**按状态分支 + 兜底渲染**而非放宽类型（放宽会掩盖契约缝隙），
+并在注释里登记该缝隙。
+
+**同步文档**：`docs/AI前端与集成方案.md` 新增 **§13**（10 小节）；`docs/AI服务无状态化与真负载均衡改造方案.md`
+§七 里程碑去掉"88% 待确认"并登记出包顺延、**§8.5 整节改写**（口径已确认 + 三层根因 + 四层修法 + 已落地）、
+§8.7 补"V21 已被占用"、§8.9 出包号改为 v3.7.21；本文件功能完成度与待办第 15 条同步改写。
+
+**顺手修掉本文件自身的既有结构损坏（取证在先，非本批引入）**：核对文档一致性时发现两处错乱，
+用 `git show HEAD / 166fdd9 / 691af20 / 4f817de / ae7aaf8 / b3b1677` 逐版比对，确认**成因在历史提交里**、
+与本轮改动无关：① `## 项目速览` 表头被写成 `| 项 | 内容 - **提交**：`9914a24`` 且表体（11 行）遗失
+（`b3b1677` 起表头被污染，`fbf374d` 清孤儿块时把表体一并删掉）→ 整张表退化成一行普通段落；
+② `code-1.26`~`code-1.45` 共 **19 段明细**落在「项目速览」与「迭代总表」之间（表头插入时把新段写在了
+错误位置）→ 「各迭代明细」里反而缺这 19 段。修法：**重建速览表**（版本口径更新到 v3.7.19 / `ai-1.2.14` /
+迁移 V1~V20 + V21 预留）、**按 `### ` 段边界整体搬迁**这 19 段回「各迭代明细」末尾、清掉 2 行重复悬空提交行
+（`1cb9eca`/`360dd48`，各自段落末尾已有）、把 `code-1.7`/`code-1.8` 与总表 `code-1.41/1.42` 调成编号升序。
+搬移前后按段逐字比对（99 段集合一致、仅 `code-1.25` 因删重复行有差异）；`check-docs` 仍 0 问题，
+另加一次性强校验（总表 99 行 ⇄ 明细 99 段，**集合一致 + 顺序一致**）。
+
+**迭代总表瘦身 + 编号规则定稿（用户指出两个老问题）**：① 「`code-*` 不知怎么就混进来了」——实际是 `code-x.y`
+自 2026-10-13 起承担了"开发批次"这一**第五类**语义，却从未在文档里定义，于是混装了「只动 AI」「只动主系统」
+「只写文档」三种内容，看编号猜不出发了哪个包；② 「说明内容太多，把过程写进了迭代表」——实测 **78/99 行超 150 字**，
+中位数 **341 字**、最长 **2752 字**（`code-1.6`），大量根因分析、排查过程、未验证清单堆在索引里。
+处理：**① 加「工程」列**（取值 `main` / `ai` / `main+ai` / `tooling` / `docs`），不靠人工判断，改用
+`git show --name-only` 聚合每个版本的提交文件推导（`backend|frontend|db`→main、`ai-backend|ai-service`→ai、
+`deploy|scripts|pm.sh`→tooling、`docs|根 md`→docs），共 99 行逐行得出；**② 摘要统一压缩**：
+78 条重写为「做了什么 + 关键数字 + 出包版本」，主题+摘要均值 **341 → 114 字**、最大 **149 字**、**0 行超 150**，
+过程性内容全部留给明细（明细正文一字未删）；**③ 编号规则写进「变更记录说明」**：`v3.x` 主系统发布版本 /
+`ai-x.y` AI 服务发布版本 / `docs-x.y` 纯文档轮 / `code-x.y` 过渡批次号，**明确 `code-*` 不再新增**；
+历史行不改名（40 余条 commit message 里带 `(code-x.y)`，改名会让文档与提交历史对不上，追溯更贵）；
+**④ 体检加固**：`check-docs.mjs` 增第 5 项「明细段归属与顺序」，并把"明细段"限定为**版本号模式**的三级标题
+（否则正文 `### 编号规则` 会被误算成迭代段）；`README.md` 维护约定、设计方案 §14、`scripts/README.md` 三处同步。
+
+**对话工作台实施（同轮，方案批准后按 §13 顺序落地：一次 DDL + 前后端各一处结构改造）**：
+① **数据面（V21）**——`ai_ask_log` 加 `answer_payload` CLOB；`AiChatService.recordAskLog` 把
+`{ver,citations,toolTrace,systemData,degraded,notice}` 整存一列（序列化失败只 WARN、不阻断问答；
+`response == null` 时不存，NULL 就是事实）；`AiAskLogVO` 回读反序列化，**解析失败三列保持 null**
+（一条坏数据不能让整页历史 500，也不能被判成"没有引用"）；VO 另补 `conversationId`，留痕页才能"回到该轮所在线程"。
+② **接口只增不改**——`ask-logs` 与 `conversations/{id}/messages` 的响应多出 `citations/toolTrace/systemData/
+conversationId`，`conversations` 的 SQL 左联 `project` 补 `projectName`（带 `deleted = 0`；项目删了就给 null，
+不伪造"未知项目"）；**零新接口**。
+③ **前端一份实现两种布局**——`AiChatPanel` 加 `layout?: 'panel' | 'workbench'`（悬浮窗仍 `panel`；`/ai` 用
+`workbench`：消息区限宽 860 居中、两个抽屉入口隐藏），新增 `openThread(conversationId)`，**回放时把 V21 明细
+一起还原成 `answer`**，所以历史线程里的引用照样可点、可溯源（旧实现只回放纯文本，正是"内容对不上、出处不能
+跳转"的根因）；`restoreHistory` 改为"有会话就打开整个线程，只有 V20 前的存量才退回单轮插入并说明原因"。
+④ **左栏 + 留痕页**——新增 `AiConversationSidebar`（264px，项目分组 → 线程，支持新建/切换/删除，删除前明确
+告知"留痕保留"；项目已删除的会话归「未归属项目（原项目已删除）」而不是"未知项目"）；`/ai` 新增「问答」工作台
+（**默认页签**）与「问答留痕」独立页签，后者复用**导出的** `MessageBubble` 渲染详情——不写第二份渲染，
+引用点击与溯源与对话里完全一致。
+⑤ **演示数据**——新增 `scripts/demo-ai-answer-payload.sql`：给 3 轮预算审计会话补 payload（引用/轨迹/系统数据），
+**并刻意留下"未留存明细"的边界行**（缺件核查 4 轮、降级 1 轮不写 payload），用来验证如实提示；演示引用不带
+`attachmentId`（没有真实绑定，点了会如实说"附件已删除"，不伪造指向别的文档的 id）。
+⑥ **验证**——`backend` offline `compile` **exit 0**；`tsc --noEmit`（含 `--noUnusedLocals --noUnusedParameters`）
+**0 错**；`vite build` **exit 0（14.2s）**；`check-docs` **0 问题**（总表 99 == 明细 99）。
+**未做（如实登记）**：没跑浏览器端到端（按约定由用户刷新页面确认）；**未重建镜像、未出包 v3.7.20**；
+V21 **未在真库执行**（下次启动由 `YashanMigrationRunner` 应用并登记，届时脚本数 20 → 21）。
 
 ## 功能完成度
 
@@ -2644,7 +2769,7 @@
 | 附件智能处理（OCR / 大模型抽取 / 向量检索） | 🚧 进行中 | **AI 能力服务已全量 Java 化**：`ai-backend`（Spring Boot 3.3.5 / Java 17，独立构建与部署，默认 8100），接口 `/analyze`、`/ocr/pdf-info`、`/ocr/file`、`/documents`、`/upload-tasks`、`/chat`。平台 OCR + 千问对话 + Qwen3-VL Embedding/Reranker **全部在真实内网网关上验证通过**（扫描件 OCR 1.3~1.7s、抽取 ≈8s、问答 ≈10s、向量化 4096 维且余弦 0.3245 与 Python 基线**逐位一致**、PDF 文本层与 PyMuPDF **逐字节一致**）；`/chat` 自 **ai-1.1.0** 起返回**结构化引用** `citations`（可跳到附件第 N 页），并支持**受控查询**（工具 `query_business_data`：项目/合同/付款/统计口径，条件注册、超时 20s）；**JUnit 用例 129 例全绿**（v3.7.0）；Docker 镜像已构建并起容器实测通过。原 Python 版已删除（知识资产迁入 `ai-backend/docs/`）。**下一步**：OpenSearch 集群部署后实测 kNN 在线路由（适配层已实现、**路由已接但未实测**）+ **给 AI 服务加服务间鉴权**（当前无入站鉴权，仅靠网络隔离） |
 | **AI 与知识库（并入主系统，v3.6.0 起）** | 🚧 P0/P2 已完成 | 前端：`/ai` 菜单（文档库／任务队列／服务自检）+ **全局悬浮问答**（引用可点击跳原文第 N 页）+ 附件索引状态标签与重新解析 + **上传后自动触发解析**（`AI_AUTO_PARSE`，默认开；AI 失败不影响上传，只显示"解析失败+原因"）+ **v3.7.0「系统数据」区块**（值 + 口径 + 数据时间，与文档引用视觉区分）；后端：代理层 `module/ai/**`（权限与作用域在主系统收口、`ai_ask_log` 审计留痕）+ **迁移 V13/V14** + **v3.7.0 受控查询 4 个 RPC**（`/api/ai/query/{entity}`，scope_token 上限 300s、越权在 mapper 之前拒绝）。验证：前端 `npm run build` 0 错、后端 `mvn -o test` **147 例全绿**、ai-backend **129 例全绿**、评测集 `eval/smoke-30.json` 35 题 + `--list-truth` 20/20。**待办**：P1 检索调试与问答留痕页（`GET /api/ai/ask-logs` 已建表未开接口）、**V13/V14 待下次启动/部署应用**、AI 服务入站鉴权、9 道文档题页码待人工标注 |
 | 设计稿 Q1–Q15 评审回写 | ⏳ 待办 | 待业务反馈 |
-| **AI 无状态化与多副本（MS1~MS3）** | ✅ MS1 已上线 / 🚧 MS2 待启动 | **MS1 已部署验收（code-1.44）**：86/87 main v3.7.19 + 87 ai v1.2.14，V20 迁移两台登记（共 20 脚本），`.env` 自动补 `AI_RETRIEVAL_SOURCE=os` 等 3 键；实测 4/4 通过——OS 驱动检索（`/admin/search` 明示"候选与召回均由 OpenSearch 驱动"）、force reindex 48 切片 + `pm-ai-docs` count=2、会话 CRUD、**86→87 端到端问答**（86 无本地文档仍引用 P9 正确作答）。上线中发现并修复 `ReindexService` 的 `persistToOs` 被 `skipExisting` 绕过（`pm-ai-docs` 建不出来）→ 前移 + 回归测试（ai-backend **305 例全绿**），待随 v1.2.15 出包。**MS2 方案已定稿**（改造方案 **§八**，5~6.5 人天，出包 v3.7.20 / v1.2.15）：① 先修三个缺陷（对账只问一台判死 / 启动全量判死 / 租约不续约）② M1 回调改 `https://app.lhim.com:8180`（含 AI 侧 trust-all 自签）③ main 端 least-loaded（`AiInstanceRegistry`）④ M4 reindex 单写者 + `/admin` 鉴权 ⑤ 15 条验收；**MS3**（双副本上线，1~1.5 人天）见 **§九**。⚠️ `88% 进度缺口` 口径待确认（代码无该常量） |
+| **AI 无状态化与多副本（MS1~MS3）** | ✅ MS1 已上线 / 🚧 MS2 待启动 | **MS1 已部署验收（code-1.44）**：86/87 main v3.7.19 + 87 ai v1.2.14，V20 迁移两台登记（共 20 脚本），`.env` 自动补 `AI_RETRIEVAL_SOURCE=os` 等 3 键；实测 4/4 通过——OS 驱动检索（`/admin/search` 明示"候选与召回均由 OpenSearch 驱动"）、force reindex 48 切片 + `pm-ai-docs` count=2、会话 CRUD、**86→87 端到端问答**（86 无本地文档仍引用 P9 正确作答）。上线中发现并修复 `ReindexService` 的 `persistToOs` 被 `skipExisting` 绕过（`pm-ai-docs` 建不出来）→ 前移 + 回归测试（ai-backend **305 例全绿**），待随 v1.2.15 出包。**MS2 方案已定稿**（改造方案 **§八**，5~6.5 人天，出包 **v3.7.21 / v1.2.15**）：① 先修三个缺陷（对账只问一台判死 / 启动全量判死 / 租约不续约）② M1 回调改 `https://app.lhim.com:8180`（含 AI 侧 trust-all 自签）③ main 端 least-loaded（`AiInstanceRegistry`）④ M4 reindex 单写者 + `/admin` 鉴权 ⑤ 15 条验收；**MS3**（双副本上线，1~1.5 人天）见 **§九**。✅ `88% 进度缺口` **已确认并修复**（`code-1.45`：写侧终态补 progress + 对账侧终态强制 100 + 读取侧 `visibleProgress()` 归一；存量脏数据免刷库），因此不再挂在 MS2 名下。✅ 本批**前置**的「对话工作台重构」**代码已落地**（`code-1.45`：`V21` + 左栏会话 + 留痕页签 + 历史线程带明细），待出包 **v3.7.20** 部署验收；MS2 仍为 **v3.7.21 / v1.2.15** |
 
 ## 运行方式速查
 
@@ -2723,7 +2848,7 @@ node scripts/seed-attachments.mjs               # 阶段/合同/付款三类附�
     **§八 = MS2 定稿**、§九 = MS3 预告；MS1 = code-1.43 已完成并部署验收）：
     **前置（已完成，2026-11-05）**：v3.7.19 / v1.2.14 已上线 86 + 87；`AI_RETRIEVAL_SOURCE=os` 已开；
     V20 已登记（共 20 个迁移脚本）；`pm-ai-docs` count=2；`demo-ai-conversations.sql` 已灌。**MS2 无需再补这一步。**
-    **MS2 = 批 3（5~6.5 人天，出包 v3.7.20 / v1.2.15）**，顺序固定：
+    **MS2 = 批 3（5~6.5 人天，出包 v3.7.21 / v1.2.15）**，顺序固定：
     ① **先修三个缺陷**（与是否上双副本无关，现在就在写坏数据）：**A** 任务对账只问一个实例
     （`AiTaskService.syncPendingTasks` 单次 `listTasks()` → 另一台正常任务被判 `FAILED` 并改 `ai_index_status`）→
     扇出所有实例按 `task_id` 合并 + `applyRemote(null)` 改三态；**B** `markInterruptedAsFailed` 启动全量判死 →
@@ -2741,17 +2866,67 @@ node scripts/seed-attachments.mjs               # 阶段/合同/付款三类附�
     ⑤ 回归按 §8.8 **15 条验收口径**逐条实测。
     ⚠️ **三处推翻原计划**：租约**不需要新建列**（V15 已有 `claimed_by`/`claim_expires_at` + 索引，缺的是"续约/启动清理/对账"）；
     M1 必须 https + AI 侧 trust-all；多副本真正的阻塞点不是"缺指派"，而是**对账只问一台会把另一台任务判死**。
-    ⚠️ **`88% 进度缺口` 口径待确认**：全仓仅 3 处提及、代码里无该常量（`UploadTask.STAGE_RANGE` 是 5/20/95/96/99/100），
-    需明确是"MS1 后的整体完成度"还是"界面解析进度长期停在 88%"——**确认前 ①②③④ 不受影响，可先做**。
+    ✅ ~~**`88% 进度缺口` 口径待确认**~~ —— **已确认并修复（`code-1.45`）**：指"任务队列里已完成的那一行仍显示 88%"，
+    根因是 `finish()` 终态 UPDATE 不写 `progress` + 对账只覆盖 `QUEUED/RUNNING` + 前端非 RUNNING 直渲存量值
+    （施工合同 32 页对账到 29 页 → `0.20+0.75×29/32 = 88.0`，正落 ocr 段）。四层修法（写侧 / 对账侧 / 读取侧归一 / 前端）
+    已落地，**因此 ①②③④ 里不再包含这一项**。出包号也随之下移：`code-1.45`（88% 修复 + 对话工作台重构，含 `V21`）
+    占 **v3.7.20**，MS2 改为 **v3.7.21 / v1.2.15**。
     **MS3 = 双副本上线（1~1.5 人天）**：第二 AI 实例放 **86**（正式改掉"86 只跑主系统"），
     `AI_SERVICE_BASE_URLS` 两台互列（含自身，避免邻居优先偏斜）；验收 = 40 题各跑一半 / 86 解析 87 能答 /
     杀一台不中断 / 只配一台等价 MS2 前行为。
-16. **RAG 全链路补强（依据 `docs-1.8` 的评估，见 [`docs/RAG流程完整性评估.md`](docs/RAG流程完整性评估.md) §4/§5）**：
+16. **RAG 全链路补强（依据 `docs-1.8` 的评估，见 [`docs/RAG流程完整性评估.md`](docs/RAG流程完整性评估.md) §4/§5）** ——
+    ⚠️ **这条在沟通中被称为「MS4」，但方案文档里从未正式编号**（`docs/AI服务无状态化与真负载均衡改造方案.md` §七 止于 MS3）。
+    **建议正式定名 MS4 = 本条**，待负责人确认；`code-1.45`（对话工作台留痕）是它的**前置**——没有 citations/toolTrace 落库，
+    评估侧连"引用准不准"都拿不到数据。
     **P0（建议按此顺序）**：① 修 `RetrievalService.java:440-442` 查询侧**每次检索全量 `_bulk`**（估算 ≈575 MB/问）；② 把请求级 `doc_ids` 下推到检索层（`SearchPort.searchInScope` + `SearchScope` 已就绪，只差 `QaService`/`Tools` 传参）；③ **补评测的尺子**——9 道文档题页码标注 + 检索级 `recall@5`/MRR 基线（**没有它，后续切片/召回/降配改动一律无判据**）；④ 建**独立清洗阶段**（先做四件低风险项：跨页重复行=页眉页脚、纯页码行、空白/不可见字符归一、行尾断行合并），并落盘"清洗前后对照"供抽检；⑤ 补 `/chat` 的**上下文预算**与**答案侧机器校验**（数字可溯源 + `[cite]` 编号合法性）、⑥ 混合型 PDF 的**逐页 OCR 回退**、⑦ **AI 服务入站鉴权**。
     **P1**：表格整块成切片（不截断）、重叠窗口与父子块（先做"同页邻块"）、融合改 RRF/归一（`OPENSEARCH_HYBRID` 开启的前置）、非 PDF 格式（docx/xlsx）解析、解析质量抽检基线、密级纳入 `SearchScope`、重解析幂等（内容指纹 + 清理旧 doc/向量）、质量类在线指标（零命中率/空引用率/降级次数/拒答率）、查询改写（history-aware，前置是页码与 recall 基线）。
     **触发点**（任一出现即必须动，见该文档 §5.2）：切片 ≥4,000 必须换 `opensearch` 后端、问答需求 >0.16 QPS、向量规模触顶（该文档 §5.2 T3：**估算约 30~50 万向量**，取决于堆与 HNSW 开销）、需要第 2 个 AI 实例、文档数 >500、任何质量改动前必须先有基线。
+17. **对话工作台重构（`code-1.45`）——✅ 代码已落地，待出包 v3.7.20 部署验收**：依据
+    [`docs/AI前端与集成方案.md`](docs/AI前端与集成方案.md) **§13**。已完成：
+    **① 布局**——废弃「会话」「历史」两个 Drawer，改 **左栏 264px（项目分组 → 线程）+ 右栏对话**，
+    「问答留痕」提升为 `/ai` 的独立页签，`/ai` 新增「问答」工作台并**设为默认页签**；`AiChatPanel` **只加了
+    `layout?: 'panel'|'workbench'` 变体**（悬浮窗继续 `panel`，仍是同一份实现）；`openThread(conversationId)`
+    让历史与实时走**同一套渲染路径**，`openCitation`/`openTrace` 一行未改。
+    **② 数据**——迁移 **V21**（`ai_ask_log.answer_payload CLOB NULL`）已写、`recordAskLog` 已落库、
+    `AiAskLogVO` 已反序列化；接口**只增不改、零新接口**（新建会话 = 前端置空 `conversationId`）。
+    **③ 演示数据**——`scripts/demo-ai-answer-payload.sql`（含"未留存明细"的边界行）。
+    **待办**：出包 **v3.7.20** 部署到 86/87，验证 ①左栏分组与切换 ②历史线程里引用可点、可溯源
+    ③留痕页"回到对话" ④V21 在真库登记（脚本数 20 → 21）⑤存量记录显示"该轮未留存结构化明细"。
+    **④ 为什么单独出包**——本批含**唯一一次 DDL**，与 MS2 的"零迁移"混包会把两种风险绑定（出问题分不清是 DDL 还是 LB，也退不了一半）。
+    ⚠️ 前置条件是 MS2 之前（与 MS2 缺陷 A/B/C 仅 `AiTaskService` 同文件，冲突面为零）。
 
 ## 变更记录说明
 
-> 本机评审/迭代改动已整理并合入正式迭代（见上方「迭代总表」**v1.5**），对应提交 `9a8e387`、`6f02c99`（均已推送）。按维护约定，所有已实现并验证的迭代均须同步更新本文档、设计稿（§0/§13）与 README 后一并提交，**不再保留"待提交/半成品"章节**。
+> 本机评审/迭代改动已整理并合入正式迭代（见上方「迭代总表」**v1.5**），对应提交 `9a8e387`、`6f02c99`（均已推送）。按维护约定，所有已实现并验证的迭代均须同步更新本文档、设计稿（§0/§13）
+
+### 编号规则（2026-11-05 定稿）
+
+「迭代」列是**唯一编号**，按交付物分四类，语义互不重叠：
+
+| 前缀 | 含义 | 何时用 | 当前序列 |
+| --- | --- | --- | --- |
+| `v3.x` | **主系统（main 工程）发布版本** | 改动要出主系统镜像 | v3.7.19 |
+| `ai-x.y` | **AI 能力服务发布版本** | 改动要出 AI 镜像 | ai-1.2.14 |
+| `docs-x.y` | **纯文档轮** | 只写文档与脚本，不出镜像 | docs-1.10 |
+| `code-x.y` | **开发批次**（可跨工程，不必然是发布版本） | 仅 2026-10-13 ~ 11-05 的过渡编号 | code-1.45 |
+
+三条约定：
+
+1. **`code-*` 不再新增。** 它是 2026-10-13 引入的过渡编号，实际混装了三类内容（只动 AI／只动主系统／只写文档），
+   所以"看编号猜不出发了哪个包"——这正是 2026-11-05 集中清理的原因。历史行保留原名，
+   与 40 余条 commit message 里的 `(code-x.y)` 保持一致（改名会让文档与提交历史对不上，追溯反而更难）；
+   **新迭代一律按交付物编号**：要出包用 `v3.x` / `ai-x.y`，不出包用 `docs-x.y`。
+2. **一轮只写一个编号。** 同一轮同时动主系统与 AI 时，取**实际出包的主系统版本号**，
+   在「工程」列标 `main+ai`，不拼成 `v3.x+ai-x.y` 这种复合编号。
+3. **「工程」列是事实，不是编号。** 按实际改动文件判定：`main`（backend / frontend / db）、`ai`（ai-backend，历史目录 `ai-service`）、
+   `tooling`（deploy / scripts / `pm.sh`，不出镜像）、`docs`（`docs/` 与根 `.md`）；两侧都改为 `main+ai`。
+   判错只改这一列，不动编号。
+
+### 每轮记什么、不记什么
+
+- **「交付摘要」只写三件事**：做了什么（模块 / 迁移号）+ 关键结论或数字 + 出包版本，**控制在 150 字内**。
+- **不写进总表**：根因分析、排查过程、踩坑与教训、未做 / 未验证清单、验收步骤——一律放「各迭代明细」对应段落。
+  总表是**索引**（查"哪一轮引入的""对应哪个包"），明细是**档案**（用来复盘）。
+- 两处必须**数量、编号、顺序**一一对应；改完跑 `node scripts/check-docs.mjs`（含结构与顺序校验）。
+与 README 后一并提交，**不再保留"待提交/半成品"章节**。
 

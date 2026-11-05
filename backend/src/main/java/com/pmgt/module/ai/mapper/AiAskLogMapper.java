@@ -19,6 +19,10 @@ public interface AiAskLogMapper extends BaseMapper<AiAskLog> {
      *
      * <p>列名刻意 snake_case（map-underscore-to-camel-case 全局开启，实体字段是驼峰）；
      * {@code rn} 不在 VO 里，MyBatis 会忽略多出的列。
+     *
+     * <p>{@code project_name}（code-1.45）：左栏要按项目分组，名字必须在这儿一次查出来，
+     * 否则前端得再拉一次项目列表做映射。左联带 {@code deleted = 0}——项目被逻辑删除后
+     * 名字给 null（前端归到「未归属项目」），不显示成"未知项目"。
      */
     @Select("SELECT * FROM ( "
             + " SELECT t.conversation_id AS conversation_id, "
@@ -27,8 +31,10 @@ public interface AiAskLogMapper extends BaseMapper<AiAskLog> {
             + "        ROW_NUMBER()  OVER (PARTITION BY t.conversation_id "
             + "                            ORDER BY t.create_time ASC, t.id ASC) AS rn, "
             + "        t.question    AS question, "
-            + "        t.project_id  AS project_id "
+            + "        t.project_id  AS project_id, "
+            + "        p.name        AS project_name "
             + "   FROM ai_ask_log t "
+            + "   LEFT JOIN project p ON p.id = t.project_id AND p.deleted = 0 "
             + "  WHERE t.user_id = #{userId} AND t.conversation_id IS NOT NULL "
             + ") WHERE rn = 1 "
             + " ORDER BY last_time DESC, conversation_id ASC")

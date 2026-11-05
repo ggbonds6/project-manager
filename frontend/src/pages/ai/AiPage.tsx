@@ -20,6 +20,7 @@ import {
   Card,
   Col,
   Descriptions,
+  Drawer,
   Empty,
   Input,
   Modal,
@@ -41,6 +42,7 @@ import {
   CloseCircleOutlined,
   DeleteOutlined,
   ExperimentOutlined,
+  HistoryOutlined,
   NodeIndexOutlined,
   ReloadOutlined,
   RobotOutlined,
@@ -48,12 +50,15 @@ import {
 } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import { aiApi, clearDocAttachmentCache } from '@/api/ai';
-import AiChatPanel from '@/components/ai/AiChatPanel';
+import AiChatPanel, { AiChatMessage, AiThreadRequest, MessageBubble } from '@/components/ai/AiChatPanel';
+import AiConversationSidebar from '@/components/ai/AiConversationSidebar';
+import CitationTraceDrawer from '@/components/ai/CitationTraceDrawer';
 import { useAttachmentPreview, buildAttachmentPreviewPath } from '@/components/ai/useAttachmentPreview';
-import { useAiScope } from '@/components/ai/AiScopePicker';
+import { AiScopeState, useAiScope } from '@/components/ai/AiScopePicker';
 import { usePipelineActiveCount } from '@/components/ai/usePipelineActiveCount';
 import { useAiProjects } from '@/hooks/useAiProjects';
 import { useAuth } from '@/store/auth';
+import { AiAskLogItem, AiCitation } from '@/types/ai';
 import { fmtDateTime, fmtFileSize } from '@/utils/format';
 import PipelineTab from '@/pages/ai/PipelineTab';
 import {
@@ -75,14 +80,33 @@ export default function AiPage() {
    * 页签受控：进行中角标的轮询需要知道"用户是不是已经站在流水线签上"——
    * 在的话列表自己会 3s 轮询，角标就不必再打一次接口（省一份请求）。
    */
-  const [activeKey, setActiveKey] = useState('documents');
+  const [activeKey, setActiveKey] = useState('chat');
   const activePipelineCount = usePipelineActiveCount(activeKey !== 'pipeline');
+  /**
+   * 「问答留痕」页点「回到对话」时的跨页签请求：问答页签收到后转成面板的 `threadRequest`。
+   * 用 nonce 而不是只传 id——同一个会话连点两次也要能重新加载。
+   */
+  const [pendingThread, setPendingThread] = useState<AiThreadRequest | null>(null);
+  const openThreadFromLogs = useCallback((conversationId: string) => {
+    setPendingThread({ conversationId, nonce: Date.now() });
+    setActiveKey('chat');
+  }, []);
 
   return (
     <Tabs
       activeKey={activeKey}
       onChange={setActiveKey}
       items={[
+        {
+          key: 'chat',
+          label: (
+            <span>
+              <RobotOutlined /> 问答
+            </span>
+          ),
+          // 工作台布局：左栏会话（项目分组 → 线程）+ 右栏对话；与悬浮窗共用同一个面板组件（§10：不许写两份）
+          children: <ChatWorkbench scope={scope} incomingThread={pendingThread} />,
+        },
         { key: 'documents', label: '文档库', children: <DocumentsTab canManage={canManage} /> },
         { key: 'tasks', label: '任务队列', children: <TasksTab canManage={canManage} /> },
         {
@@ -103,23 +127,312 @@ export default function AiPage() {
           // 任务流视图：进行中/历史两段 + 只看失败 + 阶段条/阶段卡片/产物抽屉 + 质量看板
           children: <PipelineTab />,
         },
-        { key: 'health', label: '服务自检', children: <HealthTab /> },
         {
-          key: 'chat',
+          key: 'logs',
           label: (
             <span>
-              <RobotOutlined /> 问答助手
+              <HistoryOutlined /> 问答留痕
             </span>
           ),
-          // 与右下角悬浮窗共用同一个面板组件（§10：不许写两份）
-          children: (
-            <Card size="small" styles={{ body: { padding: 0 } }}>
-              <AiChatPanel scope={scope} height="calc(100vh - 220px)" />
-            </Card>
-          ),
+          // 从抽屉升级为独立页签：按「记录」看，能一键回到它所在的会话线程
+          children: <AskLogsTab onOpenThread={openThreadFromLogs} />,
         },
+        { key: 'health', label: '服务自检', children: <HealthTab /> },
       ]}
     />
+  );
+}
+
+/* ==================== ⓪ 问答工作台（code-1.45） ==================== */
+
+/**
+ * 问答工作台：左栏会话（264px，项目分组 → 线程）+ 右栏对话。
+ *
+ * 取代原来的两个抽屉——会话切换是高频动作，抽屉每次都要「打开 → 选中 → 关闭」，
+ * 而且盖住对话、切之前看不到自己要进哪个上下文。
+ *
+ * `key` 只用 `newNonce`（"新建对话"时重置面板）：切项目交给面板内的 `scopeKey` 逻辑，
+ * 那边会明确提示"范围已变化，已清空会话"，比静默重建更容易理解。
+ */
+function ChatWorkbench({
+  scope,
+  incomingThread,
+}: {
+  scope: AiScopeState;
+  incomingThread: AiThreadRequest | null;
+}) {
+  const [activeConversation, setActiveConversation] = useState<string | null>(null);
+  const [threadRequest, setThreadRequest] = useState<AiThreadRequest | null>(null);
+  /** 一轮问答结束后刷新左栏（可能新建了会话，也可能只是轮数 +1） */
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [newNonce, setNewNonce] = useState(0);
+
+  // 来自「问答留痕」页的「回到对话」
+  useEffect(() => {
+    if (incomingThread) setThreadRequest(incomingThread);
+  }, [incomingThread]);
+
+  const openThread = useCallback((conversationId: string) => {
+    setActiveConversation(conversationId);
+    setThreadRequest({ conversationId, nonce: Date.now() });
+  }, []);
+
+  // 必须是稳定引用：面板里的 effect 依赖它，内联箭头函数会让每次渲染都回调一次
+  const handleConversationChange = useCallback((conversationId: string | null) => {
+    setActiveConversation(conversationId);
+    if (conversationId) setRefreshKey((k) => k + 1);
+  }, []);
+
+  return (
+    <div
+      style={{
+        display: 'flex',
+        height: 'calc(100vh - 190px)',
+        minHeight: 420,
+        border: '1px solid #f0f0f0',
+        borderRadius: 8,
+        overflow: 'hidden',
+        background: '#fff',
+      }}
+    >
+      <AiConversationSidebar
+        projectId={scope.projectId}
+        activeId={activeConversation}
+        onSelect={openThread}
+        onNew={() => {
+          setActiveConversation(null);
+          setNewNonce((n) => n + 1);
+        }}
+        refreshKey={refreshKey}
+      />
+      <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+        <AiChatPanel
+          key={newNonce}
+          scope={scope}
+          layout="workbench"
+          threadRequest={threadRequest}
+          onConversationChange={handleConversationChange}
+        />
+      </div>
+    </div>
+  );
+}
+
+/* ==================== ⓪ 问答留痕（code-1.45） ==================== */
+
+/**
+ * 问答留痕：从抽屉升级为独立页签。
+ *
+ * 与「问答」页的差别只是视角：这里按**记录**看（时间 / 项目 / 问题 / 引用数 / 耗时）。
+ * 详情复用对话里的 `MessageBubble`，所以引用照样能点开原文、能看溯源；
+ * 并能一键回到它所在的那个会话线程继续追问（V20 会话 + V21 明细）。
+ */
+function AskLogsTab({ onOpenThread }: { onOpenThread: (conversationId: string) => void }) {
+  const { projects } = useAiProjects();
+  const preview = useAttachmentPreview();
+  const [rows, setRows] = useState<AiAskLogItem[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [projectId, setProjectId] = useState<number | null>(null);
+  const [detail, setDetail] = useState<AiAskLogItem | null>(null);
+  const [traceCitation, setTraceCitation] = useState<AiCitation | null>(null);
+  const [traceOpen, setTraceOpen] = useState(false);
+  const [openingKey, setOpeningKey] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      setRows(await aiApi.askLogs({ projectId, size: 100 }));
+    } finally {
+      setLoading(false);
+    }
+  }, [projectId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const openCitation = async (citation: AiCitation) => {
+    const key = `${citation.docId || citation.filename || ''}-${citation.index}`;
+    setOpeningKey(key);
+    try {
+      await preview.open({
+        attachmentId: citation.attachmentId,
+        docId: citation.docId,
+        filename: citation.filename,
+        pageNo: citation.pageNo,
+      });
+    } finally {
+      setOpeningKey(null);
+    }
+  };
+
+  const columns: ColumnsType<AiAskLogItem> = [
+    {
+      title: '提问时间',
+      dataIndex: 'createTime',
+      width: 150,
+      render: (v: string | null) => fmtDateTime(v),
+    },
+    {
+      title: '项目',
+      dataIndex: 'projectId',
+      width: 160,
+      render: (v: number | null) => {
+        const p = projects.find((x) => x.id === v);
+        return p ? p.name : v ? `#${v}` : '未限定';
+      },
+    },
+    { title: '问题', dataIndex: 'question', ellipsis: true },
+    {
+      title: '引用',
+      dataIndex: 'citedCount',
+      width: 70,
+      render: (v: number | null) => (v ? `${v} 条` : '—'),
+    },
+    {
+      title: '耗时',
+      dataIndex: 'elapsedMs',
+      width: 80,
+      render: (v: number | null) => (v ? `${(v / 1000).toFixed(1)}s` : '—'),
+    },
+    {
+      title: '操作',
+      key: 'op',
+      width: 150,
+      render: (_, row) => {
+        const conversationId = row.conversationId;
+        return (
+          <Space size={4}>
+            <Button type="link" size="small" style={{ padding: 0 }} onClick={() => setDetail(row)}>
+              详情
+            </Button>
+            {conversationId ? (
+              <Button
+                type="link"
+                size="small"
+                style={{ padding: 0 }}
+                onClick={() => onOpenThread(conversationId)}
+              >
+                回到对话
+              </Button>
+            ) : null}
+          </Space>
+        );
+      },
+    },
+  ];
+
+  // 只有留存了明细才构造 answer —— null 表示"当时没存下来"，不能渲染成"没有引用"
+  const detailMessage: AiChatMessage | null = detail
+    ? {
+        id: `log-${detail.id}`,
+        role: 'ai',
+        text: detail.answer || detail.answerDigest || '（该记录仅存摘要，无完整答案）',
+        answer: Array.isArray(detail.citations)
+          ? {
+              answer: detail.answer || '',
+              citations: detail.citations ?? [],
+              toolTrace: detail.toolTrace ?? [],
+              systemData: detail.systemData ?? [],
+              degraded: detail.degraded === 1,
+              notice: detail.notice ?? null,
+              elapsedMs: detail.elapsedMs ?? null,
+            }
+          : undefined,
+      }
+    : null;
+
+  const detailConversationId = detail?.conversationId ?? null;
+
+  return (
+    <Card size="small" styles={{ body: { padding: 0 } }}>
+      <div style={{ padding: 12, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+        <Select
+          allowClear
+          placeholder="按项目筛选"
+          style={{ width: 240 }}
+          value={projectId}
+          onChange={(v) => setProjectId(v ?? null)}
+          options={projects.map((p) => ({ value: p.id, label: p.name }))}
+        />
+        <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
+          刷新
+        </Button>
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          只显示你自己的提问；留痕是审计数据，不提供删除。
+        </Typography.Text>
+      </div>
+
+      <Table
+        rowKey="id"
+        size="small"
+        columns={columns}
+        dataSource={rows}
+        loading={loading}
+        pagination={{ pageSize: 20, showSizeChanger: false }}
+        locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="还没有问答记录" /> }}
+      />
+
+      <Drawer title="问答详情" open={!!detail} onClose={() => setDetail(null)} width={760} destroyOnClose>
+        {detail ? (
+          <>
+            <Descriptions size="small" column={2} styles={{ label: { width: 90 } }}>
+              <Descriptions.Item label="提问时间">{fmtDateTime(detail.createTime)}</Descriptions.Item>
+              <Descriptions.Item label="耗时">
+                {detail.elapsedMs ? `${(detail.elapsedMs / 1000).toFixed(1)}s` : '—'}
+              </Descriptions.Item>
+              <Descriptions.Item label="引用条数">{detail.citedCount ?? 0}</Descriptions.Item>
+              <Descriptions.Item label="会话">
+                {detailConversationId ? (
+                  <Button
+                    type="link"
+                    size="small"
+                    style={{ padding: 0 }}
+                    onClick={() => {
+                      onOpenThread(detailConversationId);
+                      setDetail(null);
+                    }}
+                  >
+                    回到该轮所在的对话线程
+                  </Button>
+                ) : (
+                  <Typography.Text type="secondary">该轮早于会话功能上线</Typography.Text>
+                )}
+              </Descriptions.Item>
+            </Descriptions>
+
+            <Typography.Paragraph strong style={{ marginTop: 8 }}>
+              {detail.question}
+            </Typography.Paragraph>
+
+            {detailMessage ? (
+              <MessageBubble
+                msg={detailMessage}
+                onCitationClick={openCitation}
+                onCitationTrace={(c) => {
+                  setTraceCitation(c);
+                  setTraceOpen(true);
+                }}
+                openingKey={openingKey}
+              />
+            ) : null}
+
+            {Array.isArray(detail.citations) ? null : (
+              <Alert
+                type="info"
+                showIcon
+                style={{ marginTop: 8 }}
+                message="该轮未留存结构化明细"
+                description="这是 V21 之前的记录，只存了答案全文；引用与工具轨迹当时没有落库，因此无法点击出处。"
+              />
+            )}
+          </>
+        ) : null}
+      </Drawer>
+
+      {preview.el}
+      <CitationTraceDrawer citation={traceCitation} open={traceOpen} onClose={() => setTraceOpen(false)} />
+    </Card>
   );
 }
 
@@ -456,8 +769,21 @@ function TasksTab({ canManage }: { canManage: boolean }) {
       title: '进度',
       dataIndex: 'progress',
       width: 150,
-      render: (v: number | null | undefined, row) =>
-        row.status === 'RUNNING' ? <Progress percent={v ?? 0} size="small" /> : v ? `${v}%` : '-',
+      // 进度只在「解析中」有意义：跑完就是 100%，失败类不给数字（诊断看"阶段"列）。
+      // 后端已按状态归一（DONE/PARTIAL → 100，失败类 → null），这里再兜一层，
+      // 避免旧缓存里的 88 又被直接渲染成 "88%"。
+      render: (v: number | null | undefined, row) => {
+        if (row.status === 'RUNNING') {
+          return <Progress percent={v ?? 0} size="small" />;
+        }
+        if (row.status === 'DONE') {
+          return '100%';
+        }
+        // 其余状态（含后端可能出现的 PARTIAL/CANCELLED/DEAD，前端 4 态契约里没有）：
+        // 有值就显示、没有就 '-'。终态值已由后端归一（成功 100 / 失败 null），
+        // 所以这里的 v 不会再是"停在 88 的中间值"。
+        return v ? `${v}%` : '-';
+      },
     },
     {
       title: '失败原因',

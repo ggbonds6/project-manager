@@ -22,4 +22,11 @@ public class AiConversationVO {
     private String question;
     /** 首轮提问时的项目作用域（未限定为空）。 */
     private Long projectId;
+    /**
+     * 项目名（code-1.45）：左栏按项目分组显示用。
+     *
+     * <p>未限定项目的会话为 {@code null}；项目已被逻辑删除时也为 {@code null}
+     * （不显示成"未知项目"——那是伪造事实，前端按「未归属项目」分组）。
+     */
+    private String projectName;
 }

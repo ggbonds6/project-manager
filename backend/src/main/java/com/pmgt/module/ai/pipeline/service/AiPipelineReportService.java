@@ -373,10 +373,21 @@ public class AiPipelineReportService {
         String docId = firstText(request.getDocId(), task.getDocId());
         Long elapsedMs = elapsedMs(task, now);
 
+        // 终态必须把进度收口：成功终态就是 100%，不是"停在最后一个中间值"。
+        // 历史缺陷：这条条件 UPDATE 没有写 progress ⇒ 任务落 DONE 后库里保留最后一次对账到的
+        // 88（例：ocr 段 29/32 页 → 88.0），而 AiTaskService.syncPendingTasks 只对
+        // QUEUED/RUNNING 对账、DONE 之后永不刷新 ⇒ 前端在"已完成"那一行长期显示 88%。
+        // 失败类不编百分比：诊断要看的是卡在哪一步（stage/stage_done 已落库）与 error_msg。
+        Integer terminalProgress = switch (to) {
+            case AttachmentAiTask.DONE, AttachmentAiTask.PARTIAL -> Integer.valueOf(100);
+            default -> null;
+        };
+
         int affected = taskMapper.update(null, new LambdaUpdateWrapper<AttachmentAiTask>()
                 .eq(AttachmentAiTask::getId, task.getId())
                 .eq(AttachmentAiTask::getStatus, from)
                 .set(AttachmentAiTask::getStatus, to)
+                .set(terminalProgress != null, AttachmentAiTask::getProgress, terminalProgress)
                 .set(AttachmentAiTask::getErrorMsg, truncate(request.getErrorMsg(), 500))
                 // elapsed_ms 在 V15 是 NOT NULL DEFAULT 0：算不出来（create_time 缺失）时
                 // **不要**写 NULL（会直接 SQL 报错），而是不动这一列

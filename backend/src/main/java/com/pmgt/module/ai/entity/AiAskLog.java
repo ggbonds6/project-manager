@@ -86,6 +86,18 @@ public class AiAskLog implements Serializable {
      */
     private String conversationId;
 
+    /**
+     * 结构化明细快照（V21）：引用 / 工具轨迹 / 系统数据 整存一列 JSON。
+     *
+     * <p>为什么要有它：V17 只存了答案全文，而「引用了哪几页、模型查了什么、回传了哪些系统数据」
+     * 只存在于当次响应里，页面刷新即丢——历史回看因此"和实际问答对不上、出处点不开"。
+     *
+     * <p>为什么是一列而不是三列或子表：留痕只追加、只整存整取、从不按引用反查；
+     * 子表会引入外键/级联，与"审计数据不改不删"冲突。存量行 {@code null} 表示
+     * 「这一轮没有留存明细」，前端据此如实提示，<b>不要</b>伪造成空数组。
+     */
+    private String answerPayload;
+
     /** 提问时间。 */
     private LocalDateTime createTime;
 }

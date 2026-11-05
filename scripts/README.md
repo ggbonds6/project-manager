@@ -96,7 +96,7 @@
 | AI 服务质量门（编译 + 单测） | `cd ai-backend && scripts\check.cmd`（或 `mvn -B test`） | cmd | 当前基线 **129 用例**（v1.1.0 起） |
 | AI 服务端到端验收（真实平台网关） | `pwsh -File ai-backend\scripts\verify-e2e.ps1` | pwsh 7 | 自动起服务→自检→平台 OCR→抽取→上传任务→问答，并打印 Python 基线对比 |
 | 灌演示数据 | `node scripts/seed-demo.mjs` → `node scripts/seed-attachments.mjs` | Node | 默认打 `http://127.0.0.1:8088`（Docker 前端端口） |
-| **改完文档后做体检**（建议每次提交前） | `node scripts/check-docs.mjs` | Node | 查四类问题：表格内空行断表、单元格裸竖线、本地链接失效、ITERATION 总表与明细不一致 |
+| **改完文档后做体检**（建议每次提交前） | `node scripts/check-docs.mjs` | Node | 查五类问题：表格内空行断表、单元格裸竖线、本地链接失效、ITERATION 总表与明细不一致、**明细段跑出「各迭代明细」或与总表顺序不一致** |
 | **AI 问答冒烟评测**（结构化问答验收量尺） | `node scripts/eval-ai.mjs --set eval/smoke-30.json --dry`（真值核对加 `--list-truth`；真实问答再去掉 `--dry` 并给 `--token`/`PM_TOKEN`） | Node | 默认 `--dry` 只做数据集体检、**不发请求**（质量门）；`--list-truth` 只连主系统**页面接口**算并打印每题真值（**不需要 AI 服务**，用于自证"真值==页面所见"），`--write-truth` 另写 `eval/truth-snapshot.json` 供漂移检测；非 dry 逐题打 `/api/ai/chat`，按页面接口现场算出的真值判定，输出数字一致率/引用命中率/工具选择正确率/拒答正确率/平均耗时（给 `--scope-token` 时另报"两条路径口径一致率"）+ `eval/report-<时间戳>.json`；详见 [`eval/README.md`](../eval/README.md) |
 | 从干净基线灌演示数据 | `.\scripts\db-sql.ps1 scripts/demo-reset.sql` → 上面两步 | PowerShell | 物理清空后重灌（见 §2.2） |
 | 手工查/改数据库 | `.\scripts\db-sql.ps1 <sql文件>` | PowerShell | 无需 yasql 客户端，口令不落盘 |
@@ -169,6 +169,7 @@
 | `seed-demo.mjs` | 演示数据主脚本：父子项目、每核算单元 2~5 份合同（施工主合同 / 监理 / 第三方测评 / 预算编制 / 方案评估）、主合同 5 个付款里程碑（30/40/20/7/3，含部分付款差额）、项目分工（HW/SW 模板） | `node scripts/seed-demo.mjs [baseUrl]` |
 | `seed-attachments.mjs` | 三类附件（阶段 / 合同 / 付款凭证），走真实上传接口；**故意让约 2/5 的已付款少传一类凭证**，用于验证「报销缺件提醒」 | `node scripts/seed-attachments.mjs [baseUrl]` |
 | `demo-ai-conversations.sql` | **AI 会话（V20）演示数据**：3 个带 `conversation_id` 的多轮会话（预算审计 3 轮 / 缺件核查 2 轮含失败轮次 / 降级轮次），供「历史会话」抽屉与续聊演示；幂等（先删 `conv-demo-%` 前缀再灌） | `.\scripts\db-sql.ps1 scripts/demo-ai-conversations.sql` |
+| `demo-ai-answer-payload.sql` | **AI 问答明细（V21）演示数据**：给上面 3 轮预算审计会话补 `answer_payload`（引用 / 工具轨迹 / 系统数据），用于演示「问答留痕详情里出处可点击、左栏历史线程内容对得上」；幂等（纯 UPDATE）。**刻意留边界**：缺件核查与降级那几轮不写 payload，用来验证「该轮未留存结构化明细」的如实提示 | `.\scripts\db-sql.ps1 scripts/demo-ai-answer-payload.sql` |
 | `demo-phase-guides.sql` | 阶段说明 / 关键材料的演示文案（直接改库） | 用 `db-sql.ps1` 执行 |
 | `demo-project-overviews.sql` | 项目概览（介绍 Markdown + 功能模块清单）演示内容 | 用 `db-sql.ps1` 执行 |
 | `demo-reset.sql` | **物理**清空演示数据（解决逻辑删除导致的历史行堆积） | `.\scripts\db-sql.ps1 scripts/demo-reset.sql` |
@@ -180,6 +181,7 @@
 node scripts/seed-demo.mjs                      # ② 项目 / 合同 / 付款 / 分工
 node scripts/seed-attachments.mjs               # ③ 附件
 .\scripts\db-sql.ps1 scripts/demo-ai-conversations.sql   # ④ AI 会话演示数据（等 ② 完成后执行，project_id 取自真实项目）
+.\scripts\db-sql.ps1 scripts/demo-ai-answer-payload.sql  # ⑤ 问答明细快照（V21，必须在 ④ 之后：按会话 + 时间定位更新）
 ```
 
 ⚠️ 为什么需要 ①：`seed-demo.mjs` 走接口删项目，而本系统删除一律是**逻辑删除**（`deleted = 1`，审计留痕）。
@@ -217,6 +219,7 @@ node scripts/check-docs.mjs          # 有问题时退出码 1，可直接放进
 | 单元格裸竖线 | 未转义的 `\|` 会被当成多一列，必须写成 `\|`（例如 `` `local\|obs` ``） |
 | 本地链接失效 | 只查相对路径链接（http/mailto/锚点跳过），防止文档核减后留下断链 |
 | ITERATION 一致性 | 「迭代总表」数据行数必须等于「各迭代明细」段数（仓库硬约定） |
+| ITERATION 结构 | 明细段必须**落在「各迭代明细」章内**且与总表**同序**。只数行数查不出"19 段明细被插到总表之前"这类错乱（2026-11-05 实际发生过，行数照样对得上） |
 
 ---
 

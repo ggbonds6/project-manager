@@ -651,7 +651,7 @@ export function normalizePipelineRunDetail(rawInput: unknown): AiPipelineRunDeta
   };
 }
 
-/** 问答历史条目（V17）：/api/ai/ask-logs 返回。answer 为 null 表示存量数据（只有摘要） */
+/** 问答历史条目（V17 全文 / V21 结构化明细）：/api/ai/ask-logs 返回。answer 为 null 表示存量数据（只有摘要） */
 export interface AiAskLogItem {
   id: number;
   question: string;
@@ -664,6 +664,19 @@ export interface AiAskLogItem {
   degraded?: number | null;
   notice?: string | null;
   createTime?: string | null;
+  /** 所属会话（V20）：留痕页据此跳到该轮所在的对话线程；V20 之前为 null */
+  conversationId?: string | null;
+  /**
+   * 引用明细（V21）：回放历史线程时据此渲染可点击的出处。
+   *
+   * **null 与 [] 含义不同**：null = 这一轮没有留存明细（V21 之前的存量，或当时序列化失败），
+   * 界面要如实写「该轮未留存结构化明细」；[] = 当时确实没有引用。别把 null 当空数组渲染。
+   */
+  citations?: AiCitation[] | null;
+  /** 工具轨迹（V21）：同上，null = 未留存 */
+  toolTrace?: AiToolTrace[] | null;
+  /** 系统数据（V21）：同上，null = 未留存 */
+  systemData?: AiSystemDatum[] | null;
 }
 
 /** 会话条目（V20）：/api/ai/conversations 返回，一行 = 一个会话 */
@@ -677,6 +690,8 @@ export interface AiConversationItem {
   question?: string | null;
   /** 首轮提问时的项目作用域（未限定为空） */
   projectId?: number | null;
+  /** 项目名（code-1.45）：左栏按项目分组；项目已删除时为 null（归到「未归属项目」） */
+  projectName?: string | null;
 }
 
 /** 删除会话（V20）返回：审计留痕保留，只撤会话归属 */

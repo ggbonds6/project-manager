@@ -2,6 +2,8 @@ package com.pmgt.module.ai.service;
 
 import com.pmgt.common.exception.BizException;
 import com.pmgt.common.security.AuthContext;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pmgt.module.ai.client.AiJson;
 import com.pmgt.module.ai.client.AiServiceClient;
 import com.pmgt.module.ai.client.AiUnavailableException;
@@ -62,6 +64,12 @@ public class AiChatService {
 
     /** 答案摘要入库长度（列宽 500，留余量）。 */
     private static final int DIGEST_CHARS = 200;
+
+    /** 结构化明细快照的版本号（V21）：日后 payload 结构变了，靠它判断怎么读。 */
+    private static final int PAYLOAD_VERSION = 1;
+
+    /** 明细快照序列化用（ObjectMapper 线程安全，全局复用）。 */
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     /**
      * 随请求传给 AI 的会话历史轮数（与 AI 侧 {@code QaService.MAX_HISTORY_TURNS=6} 对齐——
@@ -300,6 +308,8 @@ public class AiChatService {
         log.setAnswerDigest(response == null ? null : AiJson.truncate(response.getAnswer(), DIGEST_CHARS));
         // 完整答案（V17）：问答历史回看用。摘要给列表浏览，全文给点开回看——两者并存。
         log.setAnswer(response == null ? null : response.getAnswer());
+        // 结构化明细（V21）：引用/工具轨迹/系统数据整存一列，历史回看才能与当时所见一致
+        log.setAnswerPayload(payloadOf(response));
         // P2 留痕（V14）：这次问答用了几次系统查询、查了哪些 entity
         AiQueryUsageTracker.Snapshot used = usage == null ? AiQueryUsageTracker.Snapshot.EMPTY : usage;
         log.setBizQueryCount(used.count());
@@ -309,6 +319,37 @@ public class AiChatService {
         log.setCreateTime(LocalDateTime.now());
         askLogMapper.insert(log);
         return log.getId();
+    }
+
+    /**
+     * 结构化明细快照（V21）：把**当次返回给前端的那一份**引用/工具轨迹/系统数据整存成 JSON。
+     *
+     * <p>三条约束：
+     * <ul>
+     *   <li><b>不做二次加工</b>——历史回看的意义就是"和当时所见一致"，重新算一遍只会引入漂移；</li>
+     *   <li><b>失败不阻断问答</b>：留痕是旁路，序列化出错时该字段置 null（前端按"未留存"显示）
+     *       并记 WARN，绝不能因为存明细失败就让一次正常问答报错；</li>
+     *   <li>问答失败（{@code response == null}）时不存——没有明细可言，NULL 就是事实。</li>
+     * </ul>
+     */
+    private String payloadOf(AiChatResponse response) {
+        if (response == null) {
+            return null;
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("ver", PAYLOAD_VERSION);
+        payload.put("citations", response.getCitations());
+        payload.put("toolTrace", response.getToolTrace());
+        payload.put("systemData", response.getSystemData());
+        payload.put("degraded", response.isDegraded());
+        payload.put("notice", response.getNotice());
+        try {
+            return JSON.writeValueAsString(payload);
+        } catch (JsonProcessingException e) {
+            log.warn("问答明细序列化失败，本轮不存明细（问题：{}）：{}",
+                    truncate(response.getAnswer(), 40), e.toString());
+            return null;
+        }
     }
 
     /**

@@ -363,7 +363,6 @@ OpenSearch 解决的是**十万级以上 + 并发 + 元数据过滤**，那是**
 5. `ai_ask_log` 能查到该次问答用了几次系统查询、查了哪些 entity；
 6. 冒烟评测集（`eval/smoke-30.json` + `node scripts/eval-ai.mjs`）给出：引用命中率、数字一致率、工具选择正确率、拒答正确率、平均延迟。
 
-
 ---
 
 ## 12. 解析流水线回调契约（主系统侧，**冻结**：`code-1.4` 实现，AI 服务按此回调）
@@ -420,3 +419,163 @@ OpenSearch 解决的是**十万级以上 + 并发 + 元数据过滤**，那是**
 `GET /api/ai/pipeline/**` 仍然可用，但它是**服务间**入口（浏览器调会 401，这是契约要求，不是缺陷）；
 前端**不要**把这两行改回服务间前缀。**流水线级重试/取消仍未提供**（`api/ai.ts` 末尾登记待接，
 未来要接也必须挂在用户侧前缀下）。
+
+---
+
+## 13. 对话工作台重构与引用留痕（2026-11-05 定稿）
+
+> 本节回答三件事：**为什么现在的对话历史"看起来奇怪"**（布局 + 内容 + 出处）、**改成什么样**、
+> 以及**会不会打乱 MS2~MS4**（§13.6，结论：MS2/MS3 不改，MS4 需要先定义）。
+> **这是可直接照做的定稿**；过程性推导与实施记录见 `ITERATION.md` 的 `code-1.45` 明细。
+>
+> **实施状态（2026-11-05，与定稿同日）**：已按 §13.7 的顺序落地——`V21`（`answer_payload`）+ `recordAskLog`
+> 落库 + `AiAskLogVO` 反序列化 → `AiChatPanel` 拆 `layout`/`openThread` → `AiConversationSidebar` →
+> `/ai` 新增「问答」工作台（**默认页签**）与「问答留痕」独立页签。验证：`tsc --noEmit`（含未使用检查）0 错、
+> `vite build` exit 0、`backend` offline `compile` exit 0、`check-docs` 0 问题。
+> **尚未出包**：v3.7.20 待构建部署，`V21` 未在真库执行（下次启动由 `YashanMigrationRunner` 应用）。
+
+### 13.1 现状：四个问题，三个是同一件事
+
+| # | 现象（用户原话） | 真正的原因（代码坐标） |
+| --- | --- | --- |
+| 1 | "为什么要有抽屉…左边项目+子问答，右边对话框不行吗" | 「会话」「历史」各是一个 `Drawer`（`AiChatPanel.tsx:378`、`:438`），叠在对话面板上；找会话要开一层弹层，而业界 agent 工具（Claude/ChatGPT/Cursor）都是**常驻左栏**。且两个抽屉职责重叠：`会话` 是"能续聊的线程"，`历史` 是"全部问答留痕"，用户分不清哪个才是"我上次那个对话"。 |
+| 2 | "和实际问答的内容对不上，很多内容省略了" | `ai_ask_log` **只存了答案正文 + 引用条数**（`AiAskLog` 全字段：`question/answer/answer_digest/cited_count/...`），**没有 citations 明细、没有 toolTrace、没有 systemData**。所以 `restoreHistory()`（`:188`）与 `loadConversation()`（`:236`）只能塞 `{role:'ai', text}`，`msg.answer` 永远是 `undefined` ⇒ 引用标签、"来自系统数据"、"工具轨迹"三块**整体消失**。 |
+| 3 | "出处也不能跳转" | 引用跳原文靠 `openCitation()`（`:157`）→ `preview.open({attachmentId, docId, filename, pageNo})`，**`attachmentId` 与 `pageNo` 只有 `AiCitationVO` 里有**（`AiChatResponse` 才带），历史里这两项没落库 ⇒ 就算想跳也没有参数。 |
+| 4 | `88%` 进度缺口 | 已定位为真缺陷并修复（见 §13.8）。 |
+
+一句话：**问题 2、3 是同一个数据结构缺失**（会话内 `AiChatResponse` 齐全，落库时被"拍扁"成文本），
+问题 1 是布局决策错误（把"线程导航"做成了弹层）。
+
+### 13.2 目标形态：左栏线程 + 右栏对话
+
+```
+┌────────────────────────────── /ai →「问答」页签（默认）──────────────────────────────┐
+│ ┌──────────── 左栏 264px ────────────┐ ┌──────────── 右栏（对话主体）──────────┐ │
+│ │ [+ 新对话]                         │ │ 范围：项目 A ▸ 全部附件     [清空会话] │ │
+│ │ ────────────────────────────────── │ ├──────────────────────────────────────┤ │
+│ │ 项目 A · 公共卫生督导系统    (5)   │ │ 你：这个项目的合同金额和付款节点？    │ │
+│ │   • 合同金额与付款节点      3 轮 2h │ │ AI：合同总额 ￥37,256,300…            │ │
+│ │   • 有哪些未付节点          1 轮 1d │ │     出处 [1] 施工合同 P9  [2] 概算…   │ │
+│ │ 项目 B · CDR 平台            (2)   │ │     ▸ 工具轨迹（2 步，1.8s）          │ │
+│ │   • 影像系统验收标准        2 轮 3d │ │ 你：第二期付款比例？                  │ │
+│ │ 全部范围                     (1)   │ │ AI：40%（合同 4.1 条）…               │ │
+│ │   • 跨项目对比预算          1 轮 5d │ │ ┌──────────────────────────────────┐ │ │
+│ └────────────────────────────────────┘ │ │ 输入框                    [发送] │ │ │
+│                                        │ └──────────────────────────────────┘ │ │
+└───────────────────────────────────────────────────────────────────────────────────┘
+```
+
+三条硬规则：
+
+1. **左栏是导航不是弹层**：`项目分组 → 线程`，两层；点线程 = 载入该线程并续聊（`conversationId` 接上，history 由主系统组装）。
+2. **悬浮窗不跟风**：`AiChatDrawer` 宽度只有 520，塞不下左栏 ⇒ 继续用**只有对话**的形态。
+   **对话实现仍然只有一份**（`AiChatPanel`），布局差异用 `layout` 变体表达，**不许写第二份**（§10 的既有约束不变）。
+3. **「留痕」从对话里搬走**：`历史` 抽屉升级为 `/ai` 的独立页签「问答留痕」（表格 + 筛选 + 展开看完整答案）。
+   它服务的是**审计**（谁问过什么、引用了哪份文件），不是"接着聊"，混在对话面板里正是当初两个抽屉分不清的根源。
+
+### 13.3 前端改动清单
+
+| 文件 | 改法 |
+| --- | --- |
+| `components/ai/AiChatPanel.tsx` | 新增 `layout?: 'panel' \| 'workbench'`（默认 `panel`）。`workbench` 时：**不渲染**「会话」「历史」两个按钮与两个 `Drawer`，改为顶部显示当前线程标题 + 「新对话」；消息体的空态改为"从这里开始新对话"引导。**删除** `historyOpen/historyLoading/historyRows`、`convOpen/convLoading/convRows` 六个状态与 4 个回调（`openHistory/loadHistory/loadConversations/loadConversation/removeConversation` 中的两个开抽屉动作）。`restoreHistory/loadConversation` 的**能力**保留并下沉成 `openThread(conversationId)`（见下条）。 |
+| `components/ai/AiConversationSidebar.tsx`（新增） | 左栏：`GET /api/ai/conversations` 全量（不带 `projectId`）→ 前端按 `projectId` 分组；组头 = 项目名 + 线程数（`projectName` 由后端补，见 §13.5）；项 = 线程标题（首问，超长截断）+ `turns` 轮 + 相对时间；底部固定「全部范围」组。交互：点击 → `onOpenThread(id)`；`Dropdown` 提供「重命名」（P1）与「删除」（调 `DELETE /api/ai/conversations/{id}`，删的是当前线程时清空右侧）。 |
+| `pages/ai/AiPage.tsx` | `chat` 页签改用 `<AiChatWorkbench scope={scope} />`（新组合：Sidebar + `AiChatPanel layout="workbench"`）；新增页签 **「问答留痕」**（原 `历史` 抽屉的内容搬成表格：时间 / 用户 / 项目 / 问题 / 引用数 / 降级 / 展开答案）。页签顺序：文档库 · 任务队列 · 解析流水线 · **问答留痕** · 服务自检 · 问答助手。 |
+| `types/ai.ts` | `AiAskLogItem` 扩 `citations/toolTrace/systemData`（可空）；`AiConversationItem` 扩 `projectName`。 |
+| `api/ai.ts` | 无需新增（`conversations` / `conversationMessages` / `deleteConversation` / `askLogs` 都已存在）。 |
+
+**`openThread(conversationId)` 契约**（替代 `loadConversation`）：`conversationMessages` 拿到轮次 →
+按轮次铺 `[{user, text: question}, {ai, text: answer, answer: {citations, toolTrace, systemData, degraded, notice, elapsedMs}}]`
+→ `setConversationId(该线程)` ⇒ **引用标签能点、能跳原文第 N 页、能溯源**（复用既有 `openCitation` / `openTrace`，
+两者一行都不改）。这是本次重构的验收核心：**历史消息与实时消息渲染必须是同一套代码路径**。
+
+### 13.4 数据面：V21（唯一必须的迁移）
+
+**新增一列，不是三列。** `ai_ask_log` 加 `answer_payload CLOB NULL`，整存
+`{"ver":1,"citations":[…],"toolTrace":[…],"systemData":[…],"degraded":false,"notice":null}`。
+
+- **为什么必须加**：引用跳转需要 `attachmentId + pageNo`，`snippet`/`score` 也不能从别的列反推；
+  但每轮都存一份近 8 条 × 数百字的明细，**留痕是 append-only、只整存整取、不按引用检索** ⇒
+  一列 JSON 足够，且**将来加字段不再迁移**（`ver` 留给演进）。
+- **为什么不是三列**：`citations_json` / `tool_trace_json` / `system_data_json` 三者永远同时写、同时读，
+  拆开只多两次 parse、多三处 NULL 兼容，没有任何查询收益。
+- **为什么不是子表**：子表要为"留痕"引入外键与级联，而留痕的原则是**永不改不删**；子表反而多一条被删的风险。
+  （若将来要"按引用反查哪些问答用过某附件"，那是检索需求，那时上 OpenSearch，不回头改留痕表。）
+- **DDL 写法照 `V17__ai_ask_log_answer.sql`**（同一张表加 CLOB 的先例）：
+  `ALTER TABLE ai_ask_log ADD ( answer_payload CLOB NULL );` + `COMMENT ON COLUMN`。
+- **兼容**：`answer_payload IS NULL` 的存量行按老行为回放（纯文本 + 一行灰提示
+  「该轮早于 v3.7.20，未记录出处明细」），**不假装有引用**。
+
+### 13.5 接口（只增不改）
+
+| # | 接口 | 改动 |
+| --- | --- | --- |
+| 1 | `GET /api/ai/conversations?projectId=&size=` | `AiConversationVO` 增 `projectName`（后端用 `ProjectMapper` 批量补名，**不做 N+1**）；`question` 即线程标题（首问）。 |
+| 2 | `GET /api/ai/conversations/{id}/messages` | `AiAskLogVO` 增 `citations/toolTrace/systemData`；`from(AiAskLog)` 里反序列化 `answer_payload`，**解析失败按 NULL 处理并记 warn**（留痕不能被一条坏 JSON 打断）。 |
+| 3 | `GET /api/ai/ask-logs` | 不动（留痕页签继续用），返回体因 #2 的 VO 扩展而自动带上明细。 |
+| 4 | `POST /api/ai/chat` | 不动；`recordAskLog()` 多写一列 `answerPayload`（`AiJson.write` 序列化，失败**不阻断**问答，只 warn）。 |
+
+**不需要新接口**：新建会话不需要 `POST /conversations` —— 线程在**第一问**时由后端生成 `conversationId` 并回传
+（现状即如此）；「新对话」= 前端把 `conversationId` 置空。
+
+### 13.6 影响评估：MS2 / MS3 / MS4（用户直接问的那一条）
+
+先说结论：**MS2、MS3 的实施方案一个字都不用改；MS4 现在不存在，需要先定义。**
+
+| 项 | 是否冲突 | 依据 | 处置 |
+| --- | --- | --- | --- |
+| MS2 缺陷 A/B/C | **不冲突**，但**同文件** | 三者都在 `AiTaskService` / `AiPipelineReportService`；本批的 88% 修复也动了这两个文件的**不同方法**（`toVO` / `applyRemote` 的终态归一 / `finish` 的 UPDATE 追加 `progress`） | **本批先落地并出包**，MS2 在干净基线上改（避免同一文件两套未合并改动）。合并时只需注意 `syncPendingTasks` 扇出改造不要覆盖 `applyRemote` 里的终态 100%。 |
+| MS2 §8.7「不新增任何迁移」 | **不冲突** | V21 属**本批**，不属 MS2；MS2 自身仍然零 DDL | 保留 MS2 §8.7 原文，只补一句"V21 已由 code-1.45 占用，MS2 若日后需要 DDL 从 V22 起"。 |
+| MS2 M1 / least-loaded / M4 / 15 条验收 | **零接触** | 文件集不重叠（`BizQueryClient` / `AiInstanceRegistry` / `ReindexService` / 主系统 admin 端点），本批只碰 `ai_ask_log` 链路与前端 | 无需重排 |
+| MS3（双副本上线） | **不冲突**，反而更好验 | MS3 的"跨实例用例"要人工看引用页码；新 UI 的历史线程能直接点开原文，验证成本更低 | 不变 |
+| **MS4** | **无法评估——当前方案只有 MS1~MS3** | 改造方案 §七 里程碑表止于 MS3；`ITERATION.md` 待办第 16 条（RAG 全链路补强 P0 ①~⑦ / P1）没有编号 | **需用户定义**：建议把待办第 16 条正式编号为 **MS4 = RAG 全链路补强**。若成立，本批是它的**前置**——"引用准确率 ≥0.9"这条门槛要能逐题核对页码，就必须先有留痕里的 `attachmentId + pageNo`。 |
+| 出包顺序 | — | 本批含唯一一次 DDL（V21），与 MS2 的"零迁移"混在一个包会把两种风险绑在一起 | **本批独立出包 v3.7.20**；MS2 顺延 **v3.7.21 / v1.2.15**（AI 侧本批零改动，v1.2.15 仍按原计划带 MS1 的 `persistToOs` 修复）。 |
+
+### 13.7 实施顺序与工作量
+
+| 顺序 | 项 | 人天 | 为什么排这里 |
+| --- | --- | --- | --- |
+| 1 | **V21** + `AiAskLog.answerPayload` + `recordAskLog` 落库 + `AiAskLogVO` 回填 + `conversations` 补 `projectName` | 0.5 | 数据面先行，否则前端重构完还是"没出处" |
+| 2 | `AiChatPanel` 拆 `layout` 变体 + `openThread` 统一渲染 + 删两个 Drawer 与六个状态 | 0.5~0.75 | 一次性把"两套回放路径"收成一套 |
+| 3 | `AiConversationSidebar` + `AiPage` 页签调整（含新「问答留痕」表） | 0.5~0.75 | 纯前端，可独立调试 |
+| 4 | 回归：会话首问/续聊/切换线程/删除线程/历史留痕/引用跳转/溯源/降级提示 | 0.25 | 发版门槛 |
+| | **合计** | **1.75~2.25 人天** | 出包 **v3.7.20**（不含 AI 侧） |
+
+### 13.8 同批修复：`88%` 进度缺口（已落地，`code-1.45`）
+
+**口径已确认（用户 2026-11-05 澄清）**：`/ai` →「任务队列」里**「施工合同」这条任务状态已完成、进度却显示 88%**。
+不是"整体完成度 88%"。根因是三处叠加，**没有一处是前端算错**：
+
+1. `AiPipelineReportService.finish()` 的条件 UPDATE **没有写 `progress`** ⇒ 任务落 `DONE` 后，库里保留最后一次对账到的
+   88（`UploadTask.percent()`：`0.20 + 0.75 × 29/32 ≈ 0.8797`，落在 ocr 段，四舍五入到 88.0）；
+2. `AiTaskService.syncPendingTasks()` 只对 `QUEUED/RUNNING` 对账 ⇒ **DONE 之后永不刷新**，88 被永久冻结；
+3. `AiPage.tsx` 的进度列 `row.status === 'RUNNING' ? <Progress/> : v ? \`${v}%\` : '-'` ⇒ 非 RUNNING 直接把存量 88 当字符串渲染。
+
+修法（三层，都不涉及算法改动）：
+`finish()` 在终态 UPDATE 里补 `progress`（DONE/PARTIAL → 100，失败类不写）；
+`applyRemote()` 走到成功终态时强制 `progress = 100`（避免 AI 侧没带 percent 时回落到上次中间值）；
+`toVO()` 用 `visibleProgress()` 归一（pending 给原值，DONE/PARTIAL 给 100，其余给 null）——
+**读取侧归一的意义是存量脏数据不用写刷库脚本**；前端同时按状态渲染（`DONE → '100%'`，失败类 `'-'`）。
+
+### 13.9 验收口径（逐条可测）
+
+| # | 项 | 方法 | 期望 |
+| --- | --- | --- | --- |
+| 1 | 左栏可见 | 打开 `/ai` →「问答助手」 | 左栏列出项目分组与线程；**不存在**「会话」「历史」两个按钮/抽屉 |
+| 2 | 线程即历史 | 点一个 3 轮的旧线程 | 右侧铺开 3 轮问答，**引用标签存在** |
+| 3 | 出处可跳 | 点历史消息里的 `[1] 施工合同 P9` | 打开附件原文并停在第 9 页 |
+| 4 | 溯源可用 | 点该引用的「溯源」 | 抽屉展开 4 跳链路，缺失环节写"该环节未上报" |
+| 5 | 系统数据 | 载入一条含受控查询的旧线程 | 出现「来自系统数据」区块（值 + 口径 + 数据时间） |
+| 6 | 续聊不断档 | 载入旧线程 → 继续提问 | 新回答带 `conversationId`，轮数 +1；左栏该线程时间前移 |
+| 7 | 新对话 | 点「+ 新对话」→ 提问 | 生成新线程并出现在左栏对应项目组 |
+| 8 | 删除 | 删除当前线程 | 右侧清空，左栏消失；`ai_ask_log` 行仍在（`conversation_id` 置 NULL） |
+| 9 | 存量兼容 | 载入 V21 之前的旧线程 | 显示纯文本 + 「该轮早于 v3.7.20，未记录出处明细」，**不报错** |
+| 10 | 88% 回归 | 解析一份文档至完成 | 任务队列该行进度显示 **100%**，不再出现 88% |
+| 11 | 悬浮窗不退化 | 任意页面点悬浮球 | 只有对话、没有左栏；引用仍可点开原文 |
+
+### 13.10 明确不做（划边界，避免又变成"按钮摆着不能用"）
+
+- 不做**流式输出**（要改 `/chat` 契约与 nginx 缓冲，属独立议题）；
+- 不做**线程重命名/置顶/搜索**（P1，先看真实使用；重命名需要新列，与本批"一列"原则冲突）；
+- 不做**多用户共享会话**（权限模型是"只查本人"，共享要引入参与者表）；
+- 不做**消息级 👍/👎**（等 `eval/smoke-30.json` 的反馈回流一起做，见待办第 13 条）；
+- 不做**移动端适配**（当前按桌面 1440 宽设计，左栏 264px 是硬宽度）。

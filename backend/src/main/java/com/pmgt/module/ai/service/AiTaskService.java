@@ -355,6 +355,11 @@ public class AiTaskService {
         }
         String status = translateStatus(AiJson.text(remote, "status"));
         int progress = (int) Math.round(AiJson.doubleValue(remote, "percent", task.getProgress() == null ? 0 : task.getProgress()));
+        // 走到终态就别再沿用上一次对账到的中间值：AI 侧 DONE 的 percent 恒为 100，
+        // 但它没带 percent 时上面会回落成"上一次的值"（88），终态却已经变了 ⇒ 落库变成假数据。
+        if (AttachmentAiTask.DONE.equals(status) || AttachmentAiTask.PARTIAL.equals(status)) {
+            progress = 100;
+        }
         String docId = AiJson.nullableText(remote, "doc_id");
         String error = AiJson.nullableText(remote, "error");
 
@@ -410,7 +415,7 @@ public class AiTaskService {
         vo.setProjectId(t.getProjectId());
         vo.setProjectName(t.getProjectId() == null ? null : projectNames.get(t.getProjectId()));
         vo.setStatus(t.getStatus());
-        vo.setProgress(t.getProgress());
+        vo.setProgress(visibleProgress(t));
         vo.setDocId(t.getDocId());
         vo.setError(t.getErrorMsg());
         vo.setCreatedAt(t.getCreateTime() == null ? null : TS.format(t.getCreateTime()));
@@ -424,6 +429,25 @@ public class AiTaskService {
         vo.setElapsedMs(t.getElapsedMs());
         vo.setAttempts(t.getAttempts());
         return vo;
+    }
+
+    /**
+     * 对外暴露的进度：只有"还在跑"的任务才给百分比。
+     *
+     * <p>为什么不直接透出 {@code progress} 列：库里存在一批"已完成但留着中间值"的存量行
+     * （历史缺陷见 {@code AiPipelineReportService#finish}：终态 UPDATE 没写 progress），
+     * 原样透出会让任务队列在「已完成」那一行显示 88%，看着像卡住。
+     * 这里做一次读取侧归一，历史脏数据不需要写脚本刷库。
+     *
+     * <p>失败/取消/重试耗尽一律 null：诊断要看 {@code stage} + {@code stage_done} + {@code error}，
+     * 一个停在 37% 的数字既不准确也没有意义。
+     */
+    private static Integer visibleProgress(AttachmentAiTask t) {
+        if (t.pending()) {
+            return t.getProgress();
+        }
+        return AttachmentAiTask.DONE.equals(t.getStatus()) || AttachmentAiTask.PARTIAL.equals(t.getStatus())
+                ? Integer.valueOf(100) : null;
     }
 
     private void requireEnabled() {
