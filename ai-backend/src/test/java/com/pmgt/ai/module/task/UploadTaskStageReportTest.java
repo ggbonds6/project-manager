@@ -1,6 +1,5 @@
 package com.pmgt.ai.module.task;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pmgt.ai.common.config.AiSettings;
 import com.pmgt.ai.common.gate.GateChannel;
 import com.pmgt.ai.common.gate.GateResult;
@@ -93,7 +92,7 @@ class UploadTaskStageReportTest {
         executor.setThreadNamePrefix("pm-ai-stage-test-");
         executor.initialize();
 
-        UploadTaskService service = new UploadTaskService(settings, new ObjectMapper(),
+        UploadTaskService service = new UploadTaskService(settings,
                 new StubReader(), new StubPdfReader(), docs, indexer, executor, meters, gate, reporter);
         return new Env(settings, service, executor, gate, meters, docs);
     }

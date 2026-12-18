@@ -62,6 +62,11 @@ public class AiAnswerAdapter {
         out.setSystemData(systemData(data));
         out.setToolTrace(toolTrace(data));
         out.setDegraded(degraded(data));
+        // 反问协议（2026-11-06）：AI 侧在答案里识别到 clarify 时会给 status=NEED_INPUT。
+        // 这里原样透传，**不解释、不补全**——语义由 AI 侧一处决定，主系统只负责落库与恢复。
+        out.setStatus(AiJson.has(data, "status") ? AiJson.text(data, "status") : "ANSWERED");
+        Object clarify = data.get("clarify");
+        out.setClarify(clarify);
         out.setNotice(notice(data));
         out.setElapsedMs(elapsedMs);
         return out;

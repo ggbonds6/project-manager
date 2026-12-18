@@ -16,11 +16,14 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.InputStream;
+import java.security.DigestInputStream;
+import java.security.MessageDigest;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.time.LocalDateTime;
+import java.util.HexFormat;
 import java.time.YearMonth;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -82,8 +85,11 @@ public class AttachmentUploadService {
     /** 推送线程池：并发不宜过高，避免多个大文件互抢带宽导致整体更慢 */
     private final ExecutorService pool;
 
+    private final AttachmentDedupeService dedupeService;
+
     public AttachmentUploadService(AttachmentStorage attachmentStorage,
                                    AttachmentMapper attachmentMapper,
+                                   AttachmentDedupeService dedupeService,
                                    AttachmentUploadTaskMapper taskMapper,
                                    OperationLogService operationLogService,
                                    ApplicationEventPublisher eventPublisher,
@@ -91,6 +97,7 @@ public class AttachmentUploadService {
                                    @Value("${app.upload-tmp-dir:./upload-tmp}") String tmpDir) {
         this.attachmentStorage = attachmentStorage;
         this.attachmentMapper = attachmentMapper;
+        this.dedupeService = dedupeService;
         this.taskMapper = taskMapper;
         this.operationLogService = operationLogService;
         this.eventPublisher = eventPublisher;
@@ -122,8 +129,29 @@ public class AttachmentUploadService {
     /**
      * 受理上传：落临时文件 + 建任务记录，立即返回（不等待对象存储）。
      */
-    public AttachmentUploadTask submit(MultipartFile file, Long projectId, String bizType, Long bizId,
-                                       String attachType, String fileExt, Long userId) {
+    /**
+     * 受理上传的结果：要么生成了任务，要么判定为"项目内已有同一份文件"。
+     *
+     * <p>为什么用结果对象而不是异常：重复上传**不是错误**，它有一个正常的产品处理
+     * （复用已有附件），用异常表达会让调用方被迫 try/catch 做业务分支。
+     */
+    public record SubmitResult(AttachmentUploadTask task, AttachmentDedupeService.Hit duplicate,
+                               String contentSha1) {
+        public boolean reused() {
+            return duplicate != null;
+        }
+    }
+
+    public SubmitResult submit(MultipartFile file, Long projectId, String bizType, Long bizId,
+                               String attachType, String fileExt, Long userId) {
+        return submit(file, projectId, bizType, bizId, attachType, fileExt, userId, false);
+    }
+
+    /**
+     * @param allowDuplicate true = 跳过查重（用户明确选择"仍然上传一份"）
+     */
+    public SubmitResult submit(MultipartFile file, Long projectId, String bizType, Long bizId,
+                               String attachType, String fileExt, Long userId, boolean allowDuplicate) {
         String original = file.getOriginalFilename() == null ? "file" : file.getOriginalFilename();
         String storedName = UUID.randomUUID().toString().replace("-", "")
                 + (fileExt == null || fileExt.isEmpty() ? "" : "." + fileExt);
@@ -131,10 +159,29 @@ public class AttachmentUploadService {
         String relKey = ym.getYear() + "/" + String.format("%02d", ym.getMonthValue()) + "/" + storedName;
 
         Path tmp = tmpDir.resolve(UUID.randomUUID().toString().replace("-", "") + ".part");
-        try (InputStream in = file.getInputStream()) {
+        // 单趟：复制到临时区的同时算 SHA-1（不为了指纹再读一遍 100MB 文件）
+        String sha1;
+        try (InputStream raw = file.getInputStream();
+             DigestInputStream in = new DigestInputStream(raw, MessageDigest.getInstance("SHA-1"))) {
             Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
+            sha1 = HexFormat.of().formatHex(in.getMessageDigest().digest());
         } catch (Exception e) {
             throw new IllegalStateException("暂存上传文件失败: " + e.getMessage(), e);
+        }
+
+        // 查重（同项目内）：命中就不建任务、不解析，直接告诉调用方"可以复用这份"
+        if (!allowDuplicate) {
+            java.util.Optional<AttachmentDedupeService.Hit> hit = dedupeService.findInProject(projectId, sha1);
+            if (hit.isPresent()) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (Exception ignore) {
+                    // 临时文件清不掉不影响判定结果
+                }
+                log.info("[attach-upload] 命中重复：project={} sha1={} 已有附件 {}「{}」",
+                        projectId, sha1, hit.get().attachmentId(), hit.get().fileName());
+                return new SubmitResult(null, hit.get(), sha1);
+            }
         }
 
         AttachmentUploadTask task = new AttachmentUploadTask();
@@ -155,14 +202,23 @@ public class AttachmentUploadService {
         taskMapper.insert(task);
 
         final Long taskId = task.getId();
-        pool.submit(() -> store(taskId));
-        return task;
+        final String contentSha1 = sha1;
+        pool.submit(() -> store(taskId, contentSha1));
+        return new SubmitResult(task, null, sha1);
     }
 
     /**
      * 后台推送存储（由线程池调用）。
      */
     public void store(Long taskId) {
+        store(taskId, null);
+    }
+
+    /**
+     * @param contentSha1 受理时算出的内容指纹；为 null（历史任务/恢复扫描）时附件行的指纹留空，
+     *                    后续查重会漏掉这条——可接受，但新上传一律带上。
+     */
+    public void store(Long taskId, String contentSha1) {
         AttachmentUploadTask task = taskMapper.selectById(taskId);
         if (task == null) {
             return;
@@ -199,6 +255,7 @@ public class AttachmentUploadService {
             att.setFileSize(task.getFileSize());
             att.setFileExt(task.getFileExt());
             att.setUploadUserId(task.getUploadUserId());
+            att.setContentSha1(contentSha1);
             att.setUploadTime(LocalDateTime.now());
             attachmentMapper.insert(att);
 

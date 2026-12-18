@@ -88,7 +88,20 @@ public class DocStore {
      * <p>文档 ID 用 16 位 hex（对齐 Python：{@code uuid4().hex[:16]}）——短、可读、不撞车。
      */
     public StoredDoc save(String filename, DocumentText doc, long sizeBytes) {
-        String docId = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+        return saveWithId(UUID.randomUUID().toString().replace("-", "").substring(0, 16),
+                filename, doc, sizeBytes);
+    }
+
+    /**
+     * 用<b>指定 doc_id</b> 入库（无状态化方案 §3.D：确定性命中同一份文档）。
+     *
+     * <p>同一个 id 再写一次就是覆盖更新——这正是"多副本各解析一次同一附件"的收口点：
+     * 两个副本算出同一个 id，谁后写谁覆盖，OS 里始终只有一份切片
+     * （切片键含 doc_id，因而也相同，{@code _bulk} 幂等）。
+     *
+     * <p>id 仍要过 {@link #sanitize(String)}：调用方传入的是哈希，但仍不该假设它一定干净。
+     */
+    public StoredDoc saveWithId(String docId, String filename, DocumentText doc, long sizeBytes) {
         StoredDoc stored = StoredDoc.of(
                 docId,
                 filename,

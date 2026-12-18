@@ -196,4 +196,48 @@ class AiScopeResolverTest {
         p.setName(name);
         return p;
     }
+
+    private static Project project(long id, String name, Long parentId) {
+        Project p = project(id, name);
+        p.setParentId(parentId);
+        return p;
+    }
+
+    // ── 作用域上下都收（2026-11-05）────────────────────────────────────────
+    // 合同/概算通常挂在总项目上，子项目本身一份都不挂。只向下收会让子项目提问得到
+    // "没有可用于问答的文档"——线上项目 67 问不到 66 的施工合同就是这么来的。
+
+    @Test
+    void 子项目的作用域含自身父项目与直接子项目() {
+        when(projectMapper.selectById(67L)).thenReturn(project(67L, "施工合同解析", 66L));
+        when(projectMapper.selectById(66L)).thenReturn(project(66L, "总项目", null));
+        when(projectMapper.selectList(any())).thenReturn(List.of(
+                project(68L, "子项目甲", 67L),
+                project(69L, "子项目乙", 67L)));
+
+        assertEquals(List.of(67L, 66L, 68L, 69L), resolver.scopeProjectIds(67L));
+    }
+
+    @Test
+    void 子项目里可以点名父项目挂的合同附件() {
+        when(projectMapper.selectById(67L)).thenReturn(project(67L, "施工合同解析", 66L));
+        when(projectMapper.selectById(66L)).thenReturn(project(66L, "总项目", null));
+        Attachment contract = attachment(1340L, "施工合同.pdf", AiScopeResolver.STATUS_READY, "docP");
+        contract.setBizId(66L); // 附件挂在总项目上
+        when(attachmentMapper.selectBatchIds(anyList())).thenReturn(List.of(contract));
+
+        AiScopeResolver.ChatScope scope = resolver.resolveForChat(67L, List.of(1340L));
+
+        assertEquals(List.of("docP"), scope.docIds(), "父项目的合同附件必须能被点名检索");
+        assertEquals(List.of(1340L), scope.allowedAttachmentIds());
+    }
+
+    @Test
+    void 父子关系成环时不死循环() {
+        // parent_id 是自由填写的：脏数据成环不能把接口拖死
+        when(projectMapper.selectById(66L)).thenReturn(project(66L, "A", 67L));
+        when(projectMapper.selectById(67L)).thenReturn(project(67L, "B", 66L));
+
+        assertEquals(List.of(66L, 67L), resolver.scopeProjectIds(66L));
+    }
 }

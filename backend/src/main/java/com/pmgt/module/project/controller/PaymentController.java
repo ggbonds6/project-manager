@@ -52,9 +52,12 @@ public class PaymentController {
     }
 
     /**
-     * 项目(子项目)付款列表：= 该项目自身登记付款 + 其**可见合同链**（自身多份合同 +
-     * 父级总项目共享合同）上的付款，保证"子项目各有主合同/监理/测评合同"与
-     * "父级共享合同"两种口径都能看到对应里程碑。
+     * 某项目**自身**的付款记录。
+     *
+     * <p>2026-11-06 与「合同列表」同步收敛：子项目不再因为"父项目合同可见"而把父项目的
+     * 付款里程碑也列出来（否则子项目会出现"没有合同却有 4 笔付款"的怪状）。
+     * 付款的权威归属就是它自己的 {@code project_id}（V11 起的约定），
+     * 所以这里只按它过滤，不再用 {@code contract_id IN (父合同)} 反向扩大范围。
      */
     @GetMapping("/projects/{projectId}/payments")
     public R<List<PaymentVO>> listByProject(@PathVariable Long projectId) {
@@ -63,14 +66,8 @@ public class PaymentController {
         if (pj == null) {
             throw new BizException(404, "项目不存在");
         }
-        Set<Long> contractIds = contractLinkService.visibleContractIds(projectId);
         LambdaQueryWrapper<Payment> qw = new LambdaQueryWrapper<>();
-        if (contractIds.isEmpty()) {
-            qw.eq(Payment::getProjectId, projectId);
-        } else {
-            qw.and(w -> w.eq(Payment::getProjectId, projectId)
-                    .or(o -> o.in(Payment::getContractId, contractIds)));
-        }
+        qw.eq(Payment::getProjectId, projectId);
         qw.orderByAsc(Payment::getId);
         return R.ok(paymentMapper.selectList(qw).stream().map(PaymentVO::from).toList());
     }

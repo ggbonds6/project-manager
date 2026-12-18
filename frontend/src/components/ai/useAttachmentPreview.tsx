@@ -68,7 +68,18 @@ export function useAttachmentPreview(): AttachmentPreviewState {
       filename?: string | null;
       pageNo?: number | null;
     }) => {
-      let id = attachmentId ?? null;
+      /*
+       * 归一化 attachmentId：0 / NaN / 负数都当作"没给"。
+       *
+       * 不能只写 `attachmentId ?? null`：`0 ?? null` 仍然是 0，而 `!0` 为真 ⇒ 直接掉进下面的
+       * "没有标识"分支并弹提示。2026-11-06 的实际事故就是调用方 `Number(null) === 0`
+       * 传进来（项目详情页无参数时），导致**每个项目详情页都误报一次**。
+       * 这一层是纵深防御：调用方该判空的仍要判空，但这里也不许把 0 当合法 id。
+       */
+      let id =
+        typeof attachmentId === 'number' && Number.isFinite(attachmentId) && attachmentId > 0
+          ? attachmentId
+          : null;
       if (!id) {
         setOpening(true);
         try {
@@ -89,7 +100,7 @@ export function useAttachmentPreview(): AttachmentPreviewState {
         if (!hasIdentifier) {
           // eslint-disable-next-line no-console
           console.warn('[ai-preview] 引用缺少可定位的附件标识', { attachmentId, docId, filename, pageNo });
-          message.warning('这条引用没有可定位的附件标识（历史数据未留存 doc_id 或附件 id），无法打开原文。');
+          message.warning('这条引用没有可定位的附件信息，无法打开原文。');
         } else {
           // eslint-disable-next-line no-console
           console.warn('[ai-preview] 引用有标识但映射不到附件', { attachmentId, docId, filename });

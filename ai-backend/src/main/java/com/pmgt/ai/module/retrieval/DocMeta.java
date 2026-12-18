@@ -61,6 +61,38 @@ public record DocMeta(
                 text(map.get("created_at")));
     }
 
+    /**
+     * 用本次已知的事实<b>补齐</b>空字段，已有值一律不动。
+     *
+     * <p>为什么是"补"而不是"覆盖"：这七个字段的<b>知情人不同</b>——
+     * {@code attachment_id}/{@code project_id}/{@code source}/{@code created_at} 解析时就能确定（AI 侧自证），
+     * 而 {@code phase_code}/{@code doc_type}/{@code security_level} 只有主系统知道
+     * （经 {@code PUT /documents/{id}/meta} 补录）。重新解析这份文档时，若整体覆盖，
+     * 就会把主系统补录的权威值抹成空串，检索侧随即把这些文档当"越界"排除——
+     * 一次重解析让文档从问答里消失，且没有任何报错。
+     */
+    public DocMeta fillMissing(DocMeta incoming) {
+        if (incoming == null) {
+            return this;
+        }
+        return new DocMeta(
+                firstPresent(attachmentId, incoming.attachmentId),
+                firstPresent(projectId, incoming.projectId),
+                firstPresent(phaseCode, incoming.phaseCode),
+                firstPresent(securityLevel, incoming.securityLevel),
+                firstPresent(docType, incoming.docType),
+                firstPresent(source, incoming.source),
+                firstPresent(createdAt, incoming.createdAt));
+    }
+
+    /** 自己有值就用自己的，否则用补进来的（都为 null 时归一成空串，与 fromMap 同一口径）。 */
+    private static String firstPresent(String mine, String fallback) {
+        if (!blank(mine)) {
+            return mine;
+        }
+        return nullSafe(fallback);
+    }
+
     /** 只保留非空字段的稀疏映射（写索引时用；缺什么就不写什么）。 */
     public Map<String, Object> sparseMap() {
         Map<String, Object> out = new LinkedHashMap<>();

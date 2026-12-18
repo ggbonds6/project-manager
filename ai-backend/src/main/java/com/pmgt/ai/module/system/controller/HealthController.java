@@ -78,6 +78,16 @@ public class HealthController {
         // 字段保留是为了不让读取它的主系统/前端拿到 KeyError；真实连通性看上面的 ocr.ok。
         body.put("provider", "platform");
 
+        // 模型自述（2026-11-06）：前端「模型选择 / 上下文占用」需要真实值。
+        // 之前 health 只有"可用/不可用"，前端只能写死"服务端默认"，用户看不到自己在用什么模型、
+        // 上下文还剩多少。这里把**配置里的模型名与输入预算**如实暴露（不探测、不推断）。
+        Map<String, Object> model = new LinkedHashMap<>();
+        model.put("chat", settings.getLlm().getModel());
+        model.put("max_input_chars", settings.getLlm().getMaxInputChars());
+        model.put("max_tokens", settings.getLlm().getMaxTokens());
+        model.put("thinking", settings.getLlm().isEnableThinking());
+        body.put("model", model);
+
         if (withLlm) {
             // 探活是运维旁路：不占业务并发（1.5s 内拿不到 interactive permit 就误报"模型不可用"），
             // 但又必须让 H1 守卫认得出"这是获准的调用"——所以显式旁路，而不是裸调。

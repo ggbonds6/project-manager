@@ -94,11 +94,14 @@ public class AiScopeResolver {
             for (Attachment a : candidates) {
                 found.put(a.getId(), a);
             }
+            // 归属判定用「作用域项目集合」而不是「等于 projectId」：子项目里点名父项目的合同附件
+            // 是合法操作（父项目的合同就是这个子项目的合同），等值判断会把它误判成越权。
+            Set<Long> scopeIds = projectId == null ? null : new LinkedHashSet<>(scopeProjectIds(projectId));
             for (Long id : new LinkedHashSet<>(attachmentIds)) {
                 Attachment a = found.get(id);
                 if (a == null) {
                     problems.add("附件 " + id + " 不存在或已删除");
-                } else if (projectId != null && !projectId.equals(projectIdOf(a))) {
+                } else if (scopeIds != null && !scopeIds.contains(projectIdOf(a))) {
                     problems.add("附件 " + id + " 不属于项目 " + projectId);
                 }
             }
@@ -179,15 +182,46 @@ public class AiScopeResolver {
             // 不限项目：全部未删除附件（调用方多为「按项目过滤」，这里只作为兜底）
             return attachmentMapper.selectList(qw);
         }
-        // 2026-11-04：归属判定只认 attachment.project_id 冗余列（本项目 + 直接子项目）。
+        // 2026-11-04：归属判定只认 attachment.project_id 冗余列。
         // 直接关联是唯一事实：不再按 bizType/bizId 多级展开——那既冗余，又会在阶段/合同重建时
         // 因悬空 bizId 丢附件（2026-11-04 事故）。上传/迁移链路负责把 project_id 写对。
-        List<Long> subTree = new ArrayList<>(List.of(projectId));
-        subTree.addAll(projectMapper.selectList(new LambdaQueryWrapper<Project>()
-                        .eq(Project::getParentId, projectId))
-                .stream().map(Project::getId).toList());
-        qw.in(Attachment::getProjectId, subTree);
+        qw.in(Attachment::getProjectId, scopeProjectIds(projectId));
         return attachmentMapper.selectList(qw);
+    }
+
+    /**
+     * 项目作用域内的项目集合：<b>自身 + 祖先链 + 直接子项目</b>。
+     *
+     * <p>为什么必须<b>向上</b>收：合同、概算这类附件通常挂在总项目（或其阶段）上，子项目本身往往
+     * 一份都不挂。只向下收会让子项目里的提问得到"没有可用于问答的文档"——数据明明在父项目上，
+     * 用户看到的是"AI 装看不见"（2026-11-05 线上反馈，项目 67 提问检索不到 66 的施工合同）。
+     *
+     * <p>为什么这不放大权限：本类本来就不做项目级分权（见类注释：登录用户可见全部未删除项目），
+     * 所以"父子互见"没有引入新的越权面。将来若引入项目级权限，这里必须与
+     * {@link #accessibleProjectIds()} 一起改成"先取可访问集合再取交集"。
+     *
+     * <p>祖先链最多追 8 层并做环检测：项目表的 {@code parent_id} 是自由填写的，
+     * 脏数据成环时不能把接口拖进死循环。
+     */
+    public List<Long> scopeProjectIds(Long projectId) {
+        if (projectId == null) {
+            return List.of();
+        }
+        Set<Long> ids = new LinkedHashSet<>();
+        ids.add(projectId);
+        Long cursor = projectId;
+        for (int depth = 0; depth < 8; depth++) {
+            Project self = projectMapper.selectById(cursor);
+            Long parentId = self == null ? null : self.getParentId();
+            if (parentId == null || !ids.add(parentId)) {
+                break;
+            }
+            cursor = parentId;
+        }
+        // 直接子项目（保持原口径：总项目能看到子项目的附件）
+        projectMapper.selectList(new LambdaQueryWrapper<Project>().eq(Project::getParentId, projectId))
+                .forEach(p -> ids.add(p.getId()));
+        return new ArrayList<>(ids);
     }
 
     /** 附件所属项目 id（与 AttachmentController.projectIdOf 同口径，另补 CONTRACT）。 */

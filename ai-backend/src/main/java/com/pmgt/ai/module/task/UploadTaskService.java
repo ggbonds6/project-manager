@@ -1,6 +1,5 @@
 package com.pmgt.ai.module.task;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pmgt.ai.common.config.AiSettings;
 import com.pmgt.ai.common.gate.GateChannel;
 import com.pmgt.ai.common.gate.GateResult;
@@ -28,7 +27,6 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.task.TaskRejectedException;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
@@ -37,7 +35,6 @@ import org.springframework.stereotype.Service;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -49,15 +46,16 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * 上传解析任务：登记 → 后台解析 → 前端轮询。
  *
- * <p>三条与 Python 版一致的行为（都是踩过坑才定的）：
+ * <p>两条与 Python 版一致的行为（都是踩过坑才定的）：
  * <ol>
  *   <li><b>先返回、后解析</b>：同步解析必超时（axios 30s + nginx 60s + 存储客户端 60s 三层叠加）；</li>
- *   <li><b>进度按阶段加权</b>：识别阶段占 0.20~0.97，避免长任务"看起来卡死"；</li>
- *   <li><b>重启把残留任务标失败</b>：服务重启时 QUEUED/PARSING 的任务不可能再有结果，
- *       留在库里只会让前端一直转圈，所以启动即标 FAILED 并写明原因。</li>
+ *   <li><b>进度按阶段加权</b>：识别阶段占 0.20~0.97，避免长任务"看起来卡死"。</li>
  * </ol>
  *
- * <p>落盘只保留最近 {@value #MAX_TASKS_KEPT} 条（内存里全留），避免 JSON 无限增长。
+ * <p><b>任务状态只存内存</b>（无状态化 C 项）：本 Map 是"本进程正在跑什么"的实时视图，
+ * 事实源是主系统的 {@code attachment_ai_task}（按 run_id 对账）。重启后列表为空是预期行为，
+ * 由主系统判定并允许重试——详见下面字段区的注释。内存里只保留最近
+ * {@value #MAX_TASKS_KEPT} 条（先淘汰已结束的），避免长跑进程无限增长。
  *
  * <h2>本批新增：L1 准入 + 五阶段上报（设计 §4/§5）</h2>
  * <ul>
@@ -79,7 +77,6 @@ public class UploadTaskService {
     public static final int MAX_TASKS_KEPT = 100;
 
     private final AiSettings settings;
-    private final ObjectMapper mapper;
     private final DocumentReader documentReader;
     private final PdfReader pdfReader;
     private final DocStore docStore;
@@ -111,6 +108,39 @@ public class UploadTaskService {
         this.docRepository = docRepository;
     }
 
+    /**
+     * 过滤元数据的写入通道（无状态化补漏，2026-11-05）。
+     *
+     * <p>同样用 <b>setter 注入 + 可空</b>：单测里不接它时行为退回"没有元数据"，
+     * 与改造前一致；生产路径由 Spring 注入，解析完成时在保存点自证元数据。
+     * 不写它的后果见 {@link #recordDocMeta}。
+     */
+    private com.pmgt.ai.module.retrieval.DocMetaStore docMetaStore;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setDocMetaStore(com.pmgt.ai.module.retrieval.DocMetaStore docMetaStore) {
+        this.docMetaStore = docMetaStore;
+    }
+
+    // ── 任务状态：**只存内存**（无状态化 C 项，2026-11-05）────────────────
+    //
+    // 这里以前把任务列表落盘到 work/tasks.json，并带一个 @PostConstruct 把上次残留的
+    // QUEUED/PARSING 标成 FAILED。单副本时代它很合理，双副本之后变成三个真问题
+    // （注意：work/ 是**每台机器各自的 bind mount**（AI_WORK_DIR=./work），并不是共享卷，
+    //   两台副本各有一份"只含本机任务"的文件——所以问题不是互相覆盖，而是**局部冒充全局**）：
+    //   1. **跨副本必然缺一半**：B 机查任务只读自己那份文件，A 机跑的任务永远不出现。
+    //      真正的全局视图只能由主系统扇出（AiServiceClient#listTasksAcross + 三态 unreachable）。
+    //   2. **重启后拿陈旧快照当现状**：进程重启读回的是崩溃前的快照，
+    //      里面可能有早已被主系统判 FAILED / 已重试过的任务 ⇒ 前端冒出"幽灵任务"，
+    //      且与主系统 attachment_ai_task 的口径打架（同一任务两个状态）。
+    //   3. **热路径磁盘写**：persist() 在每一次进度回调里都会序列化整份任务列表，
+    //      3000 个切片的向量化阶段能触发上百次全量写，纯属自伤。
+    //
+    // 现在的口径：**主系统的 attachment_ai_task 是任务的事实源**（它按 run_id 对账、
+    // 已经有 syncPendingTasks 兜底），AI 侧这份 Map 只是"本进程正在跑什么"的实时视图。
+    // 因此：重启后任务列表为空是**正确**的——主系统查不到会判失败并允许重试，
+    // 而不是被一份过期的本地快照误导。
+
     private final Map<String, UploadTask> tasks = new ConcurrentHashMap<>();
 
     /**
@@ -127,20 +157,19 @@ public class UploadTaskService {
     /** 队列满被拒的次数（P0-4：拒绝要可见，不能只体现在日志里）。 */
     private final Counter rejected;
 
-    public UploadTaskService(AiSettings settings, ObjectMapper mapper, DocumentReader documentReader,
+    public UploadTaskService(AiSettings settings, DocumentReader documentReader,
                              PdfReader pdfReader, DocStore docStore, DocIndexer docIndexer,
                              ThreadPoolTaskExecutor uploadTaskExecutor, MeterRegistry registry) {
-        this(settings, mapper, documentReader, pdfReader, docStore, docIndexer, uploadTaskExecutor, registry,
+        this(settings, documentReader, pdfReader, docStore, docIndexer, uploadTaskExecutor, registry,
                 null, null);
     }
 
     @org.springframework.beans.factory.annotation.Autowired
-    public UploadTaskService(AiSettings settings, ObjectMapper mapper, DocumentReader documentReader,
+    public UploadTaskService(AiSettings settings, DocumentReader documentReader,
                              PdfReader pdfReader, DocStore docStore, DocIndexer docIndexer,
                              ThreadPoolTaskExecutor uploadTaskExecutor, MeterRegistry registry,
                              PipelineGate gate, PipelineReporter reporter) {
         this.settings = settings;
-        this.mapper = mapper;
         this.documentReader = documentReader;
         this.pdfReader = pdfReader;
         this.docStore = docStore;
@@ -160,49 +189,6 @@ public class UploadTaskService {
         Gauge.builder("ai.upload.inflight", uploadTaskExecutor,
                         executor -> executor.getThreadPoolExecutor().getActiveCount())
                 .description("解析任务在途数").register(meters);
-    }
-
-    private Path storeFile() {
-        return settings.getWorkDir().resolve("tasks.json");
-    }
-
-    // ── 启动：加载历史 + 标注中断任务 ────────────────────────────────
-
-    @PostConstruct
-    void load() {
-        try {
-            Files.createDirectories(settings.getWorkDir());
-        } catch (IOException e) {
-            log.warn("创建 work 目录失败：{}", e.getMessage());
-        }
-        Path file = storeFile();
-        if (Files.isRegularFile(file)) {
-            try {
-                UploadTask[] loaded = mapper.readValue(Files.readString(file), UploadTask[].class);
-                for (UploadTask task : loaded) {
-                    tasks.put(task.getTaskId(), task);
-                }
-            } catch (Exception e) {
-                log.warn("任务记录读取失败（忽略并重建）：{}", e.getMessage());
-            }
-        }
-        markInterrupted();
-    }
-
-    /** 重启后 QUEUED/PARSING 的任务不可能再有结果 → 标失败（比让前端一直等更诚实）。 */
-    private void markInterrupted() {
-        boolean changed = false;
-        for (UploadTask task : tasks.values()) {
-            if ("QUEUED".equals(task.getStatus()) || "PARSING".equals(task.getStatus())) {
-                task.setStatus("FAILED");
-                task.setError("服务重启，任务中断（请重新上传）");
-                task.setFinishedAt(UploadTask.timestamp());
-                changed = true;
-            }
-        }
-        if (changed) {
-            persist();
-        }
     }
 
     // ── 对外 ───────────────────────────────────────────────────────
@@ -247,15 +233,29 @@ public class UploadTaskService {
      */
     public UploadTask submit(Path tmpPath, String filename, long sizeBytes, Integer dpi, String projectId,
                              String taskKey, String runId) {
+        return submit(tmpPath, filename, sizeBytes, dpi, projectId, taskKey, runId, null);
+    }
+
+    /**
+     * 生产路径的完整提交（多了 {@code attachmentId}）。
+     *
+     * <p>为什么要把附件 id 一路带进来而不是在 AI 侧"想办法推断"：它是 doc_id 的归属维度。
+     * doc_id 若只由内容哈希决定，同一份文件挂到两个附件上会共用同一个文档，
+     * 删其中一条会把另一条的切片一起删掉（详见 {@link PipelineRev#docIdOf(String, String)}）。
+     * AI 侧看不到主系统的附件表，所以这个事实必须由调用方显式传下来。
+     */
+    public UploadTask submit(Path tmpPath, String filename, long sizeBytes, Integer dpi, String projectId,
+                             String taskKey, String runId, String attachmentId) {
         UploadTask task = new UploadTask();
         task.setTaskId(UUID.randomUUID().toString().replace("-", "").substring(0, 16));
         task.setRunId(runId == null ? "" : runId.strip());
+        task.setAttachmentId(attachmentId == null ? "" : attachmentId.strip());
         task.setFilename(filename);
         task.setSizeBytes(sizeBytes);
         task.setDpi(dpi);
         task.setTmpPath(tmpPath.toString());
         tasks.put(task.getTaskId(), task);
-        persist();
+        trim();
 
         // ── L1 预检（提交线程只判断，不占许可；真正的 permit 由任务线程持有）──
         // 为什么不在提交线程拿 permit：L1 permit 必须由**持牌干活的那个线程**持有，
@@ -296,7 +296,6 @@ public class UploadTaskService {
         task.setError(reason);
         task.setTmpPath("");
         deleteQuietly(tmpPath);
-        persist();
         throw ApiException.queueFull(reason);
     }
 
@@ -323,6 +322,29 @@ public class UploadTaskService {
                 .sorted(Comparator.comparing(UploadTask::getCreatedAt).reversed())
                 .map(UploadTask::toBrief)
                 .toList();
+    }
+
+    /**
+     * 内存上限：超过 {@value #MAX_TASKS_KEPT} 条时淘汰<b>最旧的已结束任务</b>。
+     *
+     * <p>以前这件事由"落盘时只写最近 100 条"顺带完成；改成内存后必须显式做，
+     * 否则长跑进程的任务表只增不减（每条还带着 pages/checks 明细，是真实的内存增长）。
+     * 唯一不能碰的是 QUEUED/PARSING：它还在被任务线程写入，删掉会让前端"任务消失"。
+     */
+    private void trim() {
+        if (tasks.size() <= MAX_TASKS_KEPT) {
+            return;
+        }
+        List<UploadTask> evictable = tasks.values().stream()
+                .filter(t -> !"QUEUED".equals(t.getStatus()) && !"PARSING".equals(t.getStatus()))
+                .sorted(Comparator.comparing(UploadTask::getCreatedAt))
+                .toList();
+        for (UploadTask task : evictable) {
+            if (tasks.size() <= MAX_TASKS_KEPT) {
+                break;
+            }
+            tasks.remove(task.getTaskId());
+        }
     }
 
     public UploadTask get(String taskId) {
@@ -365,7 +387,6 @@ public class UploadTaskService {
         if (run != null) {
             run.close();
         }
-        persist();
         return true;
     }
 
@@ -429,7 +450,6 @@ public class UploadTaskService {
                 task.setError(reason);
                 task.setTmpPath("");
                 deleteQuietly(tmpFile);
-                persist();
                 releasePermit(taskId);
                 return;
             }
@@ -443,7 +463,7 @@ public class UploadTaskService {
         long nestedStarted = started;
 
         // ── 上报上下文：run_id / pipeline_token 全程贯穿；构造时写日志 MDC ──
-        String contentSha1 = sha1Of(tmp);
+        String contentSha1 = PipelineRev.sha1OfFile(tmp);
         String runId = task.getRunId() == null ? "" : task.getRunId().strip();
         if (reporter != null && reporter.enabled() && runId.isBlank()) {
             // 不静默 400：宁可明确"这次没有阶段数据"，也不要发一串注定被主系统拒收的请求
@@ -474,7 +494,6 @@ public class UploadTaskService {
             task.setStage(UploadTask.STAGE_LABEL.getOrDefault(stage, stage));
             task.setStageDone(done);
             task.setStageTotal(total);
-            persist();
         };
 
         try {
@@ -511,11 +530,28 @@ public class UploadTaskService {
             task.setStageKey("store");
             task.setStage(UploadTask.STAGE_LABEL.get("store"));
             task.setProvider(doc.getProvider() != null ? doc.getProvider() : doc.getEngine());
-            StoredDoc saved = docStore.save(
-                    task.getFilename(),
-                    doc,
-                    task.getSizeBytes() > 0 ? task.getSizeBytes() : fileSize(tmp));
+            // ── 无状态化 D 项（方案 §3.D）：doc_id 确定性 ──
+            // 同「归属 + 内容 + pipeline_rev」⇒ 同 doc_id ⇒ 同切片键 ⇒ _bulk 幂等覆盖。
+            // 不再"每解析一次多一份切片"：同一附件在两个副本各解析一次也只产生一个 doc。
+            // 归属维度必须带 attachmentId：只用内容哈希会让"同一份文件挂两个附件"共用文档，
+            // 删一条就级联清掉另一条的检索能力（见 PipelineRev#docIdOf 的说明）。
+            // 拿不到内容哈希（临时文件已被清理/不可读）时退回随机 id，避免所有无哈希文档抢同一个 _id。
+            String previousDocId = task.getDocId() == null ? "" : task.getDocId();
+            String deterministicDocId = PipelineRev.docIdOf(task.getAttachmentId(), contentSha1);
+            long savedSize = task.getSizeBytes() > 0 ? task.getSizeBytes() : fileSize(tmp);
+            StoredDoc saved = deterministicDocId == null
+                    ? docStore.save(task.getFilename(), doc, savedSize)
+                    : docStore.saveWithId(deterministicDocId, task.getFilename(), doc, savedSize);
+            if (deterministicDocId != null && !previousDocId.isBlank()
+                    && !deterministicDocId.equals(previousDocId)) {
+                log.info("任务 {} 的 doc_id 由 {} 改为确定性 {}（att={}，sha1={}，pipeline_rev={}）",
+                        taskId, previousDocId, deterministicDocId, task.getAttachmentId(),
+                        contentSha1, PipelineRev.pipelineRev());
+            }
             task.setDocId(saved.getDocId());
+            // ── 无状态化补漏（2026-11-05）：解析入库时**自证**过滤元数据 ──
+            // 必须在 persistToOs / indexPrepared **之前**：这两处都要读 doc-meta 才有 project_id 可写。
+            recordDocMeta(saved, task.getAttachmentId(), projectId, "upload-task");
             // ── 无状态化 A 项（2026-11-04）：解析产物同步写 OS（pm-ai-docs）──
             // best-effort（失败只 WARN）：解析花了几分钟 OCR，不能因为最后一步写 OS 失败就作废；
             // 本地副本仍在，/admin/reindex 可补写。
@@ -581,7 +617,6 @@ public class UploadTaskService {
             task.setTmpPath("");
             deleteQuietly(tmp);
             task.setElapsedSeconds((System.nanoTime() - started) / 1_000_000_000.0);
-            persist();
             if (run != null) {
                 run.event("RUNNING", terminalStatus, "task=" + taskId + " elapsed_ms="
                         + (System.nanoTime() - started) / 1_000_000, "ai-backend");
@@ -592,6 +627,39 @@ public class UploadTaskService {
             }
             // ⚠️ permit 必须在**所有路径**上归还（成功/失败/取消/异常），否则就是 permit 泄漏
             releasePermit(taskId);
+        }
+    }
+
+    /**
+     * 解析入库时<b>自证</b>一份文档的过滤元数据（无状态化补漏，2026-11-05）。
+     *
+     * <h2>为什么必须由解析方写</h2>
+     * {@code attachment_id}/{@code project_id} 是检索侧 {@code SearchScope} 的<b>硬约束维度</b>，
+     * 而它的语义是"给了值，元数据缺失即越界"（缺失 ≠ 通配，否则权限过滤形同虚设）。
+     * 事实源虽然在主系统附件表，但主系统在入库时<b>并不回推</b>——全仓只有
+     * {@code PUT /documents/{id}/meta} 一个写入入口，且没有任何生产调用点。
+     * 结果：元数据恒空 ⇒ 一旦下发 {@code project_ids}/{@code attachment_ids} 作用域，
+     * 文档明明在库里却永远查不到（本地/远端都查不到，因为两边都是空）。
+     *
+     * <p>而这些字段解析侧本来就有（{@code upload-tasks} 带着 {@code project_id}、
+     * 本次新加的 {@code attachment_id}），属于"谁手里有事实谁写"，不必为此新增一次跨系统调用。
+     *
+     * <p>失败只 WARN：元数据只影响"带作用域的检索"，不能让它把已经跑完的 OCR 作废。
+     */
+    private void recordDocMeta(StoredDoc saved, String attachmentId, String projectId, String source) {
+        if (docMetaStore == null || saved == null || saved.getDocId() == null) {
+            return;
+        }
+        String docId = saved.getDocId();
+        try {
+            com.pmgt.ai.module.retrieval.DocMeta known = new com.pmgt.ai.module.retrieval.DocMeta(
+                    attachmentId, projectId, "", "", "", source,
+                    java.time.Instant.now().toString());
+            // 只补空字段：phase_code/doc_type/security_level 可能已被主系统补录，不能被重解析抹掉
+            docMetaStore.put(docId, docMetaStore.get(docId).fillMissing(known));
+        } catch (RuntimeException e) {
+            log.warn("文档 {} 的过滤元数据写入失败（不影响本次解析结果，仅带作用域的检索会少召回）：{}",
+                    docId, e.getMessage());
         }
     }
 
@@ -665,15 +733,21 @@ public class UploadTaskService {
     }
 
     private String cleanOutputDigest(CleanResult cleaned) {
-        StringBuilder sb = new StringBuilder("pages=").append(cleaned.pages().size())
-                .append("; after_chars=").append(cleaned.stats().afterChars())
-                .append("; removed_lines=").append(cleaned.stats().removedLines())
-                .append("; rules=").append(cleaned.firedByRule().keySet());
+        // ⚠️ 这个字符串要写进 attachment_ai_task 侧的 ai_pipeline_stage.output_digest（VARCHAR2(500)）。
+        // 以前是"逐页拼 sha1(pageNo=hash)"，30 页就有 ~600 字符 —— 主系统 INSERT 直接被
+        // YAS-02359（exceeds maxsize 500 CHARS）打回 500，整条阶段上报回滚，
+        // 于是任务已完成、CLEAN/CHUNK 两段却**永远停在「进行中」**（2026-11-06 现场）。
+        // 摘要的用途只是"这次产出和上次是否一样"，所以按页哈希再整体哈希一次即可，长度恒定。
+        StringBuilder perPage = new StringBuilder();
         for (CleanResult.CleanPage page : cleaned.pages()) {
-            sb.append("; p").append(page.pageNo()).append('=')
-                    .append(PipelineRev.sha1Hex(page.safeAfter()).substring(0, 12));
+            perPage.append(page.pageNo()).append('=')
+                    .append(PipelineRev.sha1Hex(page.safeAfter())).append(';');
         }
-        return sb.toString();
+        return "pages=" + cleaned.pages().size()
+                + "; after_chars=" + cleaned.stats().afterChars()
+                + "; removed_lines=" + cleaned.stats().removedLines()
+                + "; rules=" + cleaned.firedByRule().keySet()
+                + "; digest=" + PipelineRev.sha1Hex(perPage.toString()).substring(0, 16);
     }
 
     /** 清洗前后对照全文的路径（作为 {@code clean_diff} 产物的 {@code object_key}）。 */
@@ -744,24 +818,6 @@ public class UploadTaskService {
         return sb.length() <= 4000 ? sb.toString() : sb.substring(0, 4000);
     }
 
-    /** 原始内容指纹（{@code task_key} 的输入；文件已被删/不可读时返回 {@code null}）。 */
-    private static String sha1Of(Path path) {
-        try {
-            if (path == null || !Files.isRegularFile(path)) {
-                return null;
-            }
-            MessageDigest digest = MessageDigest.getInstance("SHA-1");
-            byte[] bytes = digest.digest(Files.readAllBytes(path));
-            StringBuilder sb = new StringBuilder(bytes.length * 2);
-            for (byte b : bytes) {
-                sb.append(Character.forDigit((b >> 4) & 0xF, 16)).append(Character.forDigit(b & 0xF, 16));
-            }
-            return sb.toString();
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
     private long fileSize(Path path) {
         try {
             return Files.isRegularFile(path) ? Files.size(path) : 0L;
@@ -776,19 +832,6 @@ public class UploadTaskService {
         } catch (IOException e) {
             // 临时文件删不掉不影响业务（下次会覆盖）；但不能因此把任务判成失败
             log.debug("临时文件删除失败：{}", path);
-        }
-    }
-
-    /** 落盘：只留最近 MAX_TASKS_KEPT 条（按创建时间倒序），避免 JSON 无限增长。 */
-    private synchronized void persist() {
-        try {
-            List<UploadTask> recent = new ArrayList<>(tasks.values());
-            recent.sort(Comparator.comparing(UploadTask::getCreatedAt).reversed());
-            List<UploadTask> keep = recent.subList(0, Math.min(MAX_TASKS_KEPT, recent.size()));
-            Files.createDirectories(settings.getWorkDir());
-            Files.writeString(storeFile(), mapper.writeValueAsString(keep));
-        } catch (Exception e) {
-            log.warn("任务记录落盘失败：{}", e.getMessage());
         }
     }
 

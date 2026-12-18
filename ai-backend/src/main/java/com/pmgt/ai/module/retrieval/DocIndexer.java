@@ -190,15 +190,16 @@ public class DocIndexer {
     }
 
     private String outputDigestOf(List<DocStore.Chunk> chunks) {
-        StringBuilder sb = new StringBuilder();
-        int limit = Math.min(20, chunks.size());
-        for (int i = 0; i < limit; i++) {
-            if (i > 0) {
-                sb.append(',');
-            }
-            sb.append(RetrievalService.chunkKey(chunks.get(i)));
+        // ⚠️ 写进 ai_pipeline_stage.output_digest（VARCHAR2(500)）。原来拼 20 个 chunk_key
+        // （每个 ~60 字符）就有 1200+ 字符，主系统 INSERT 报 YAS-02359 → 阶段上报 500 →
+        // 切片阶段永远停在「进行中」（2026-11-06 现场）。摘要只为"比对是否变化"，
+        // 所以对全部 key 取一次哈希，长度恒定；具体 key 在 chunk_manifest 产物里。
+        StringBuilder all = new StringBuilder();
+        for (DocStore.Chunk c : chunks) {
+            all.append(RetrievalService.chunkKey(c)).append('\n');
         }
-        return "chunks=" + chunks.size() + "; keys=" + sb;
+        return "chunks=" + chunks.size() + "; keys_digest="
+                + PipelineRev.sha1Hex(all.toString()).substring(0, 16);
     }
 
     /** {@code chunk_manifest} 摘要（≤4000 字符，超长截断——DB 只存摘要，全文由 object_key 指路）。 */
@@ -448,7 +449,11 @@ public class DocIndexer {
             dimension = vector.length;
             break;
         }
-        Map<String, DocMeta> metas = docMetaStore.all();
+        // 元数据按需回源（无状态化补漏）：本地没有的 docId 从 OS 产物索引补齐。
+        // 用 all() 会在"在别的副本解析/回填过元数据"的文档上拿到空元数据，
+        // 把 project_id 写空 → 带约束的检索把这些切片当越界排除。
+        Map<String, DocMeta> metas = docMetaStore.resolveAll(
+                targets.stream().map(DocStore.Chunk::docId).distinct().toList());
         List<DocStore.Chunk> toWrite = new ArrayList<>();
         List<float[]> aligned = new ArrayList<>();
         for (DocStore.Chunk chunk : targets) {

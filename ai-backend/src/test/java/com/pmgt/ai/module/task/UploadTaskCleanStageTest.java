@@ -1,6 +1,5 @@
 package com.pmgt.ai.module.task;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pmgt.ai.common.config.AiSettings;
 import com.pmgt.ai.common.gate.PipelineGate;
 import com.pmgt.ai.module.doc.DocumentReader;
@@ -88,7 +87,7 @@ class UploadTaskCleanStageTest {
         executor.setThreadNamePrefix("pm-ai-clean-test-");
         executor.initialize();
 
-        UploadTaskService service = new UploadTaskService(settings, new ObjectMapper(),
+        UploadTaskService service = new UploadTaskService(settings,
                 new StubReader(), new StubPdfReader(), docs, indexer, executor, meters, gate, reporter);
         return new Env(settings, service, executor, docs);
     }

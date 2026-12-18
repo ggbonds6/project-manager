@@ -1,5 +1,5 @@
 import { ReactNode, useEffect, useState } from 'react';
-import { Form, Modal } from 'antd';
+import { Divider, Form, Modal } from 'antd';
 import type { Rule } from 'antd/es/form';
 
 export interface FieldDef {
@@ -7,6 +7,13 @@ export interface FieldDef {
   label: string;
   el: ReactNode;
   rules?: Rule[];
+  /**
+   * 分组标题（可选）：同一 section 的字段在视觉上归为一组。
+   *
+   * <p>为什么需要：合同这类表单有 20+ 字段，平铺会让人找不到重点——
+   * 金额、工期、质保、收款混在一起，填错率明显升高。分组只改版式，不改数据。
+   */
+  section?: string;
 }
 
 interface ModalState {
@@ -16,6 +23,8 @@ interface ModalState {
   onSave: (values: Record<string, never>) => Promise<void> | void;
   /** 弹窗宽度（默认 560） */
   width?: number;
+  /** 表单上方的自定义区域（例如「从 AI 解析加载」这类一次性动作） */
+  banner?: ReactNode;
 }
 
 /**
@@ -32,8 +41,9 @@ export function useFormModal() {
     initial: Record<string, unknown>,
     onSave: ModalState['onSave'],
     width?: number,
+    banner?: ReactNode,
   ) => {
-    setState({ title, fields, initial, onSave, width });
+    setState({ title, fields, initial, onSave, width, banner });
   };
 
   /**
@@ -79,6 +89,7 @@ export function useFormModal() {
       }
       destroyOnClose
     >
+      {state.banner ? <div style={{ marginBottom: 12 }}>{state.banner}</div> : null}
       <Form
         form={form}
         labelCol={{ span: 6 }}
@@ -86,14 +97,22 @@ export function useFormModal() {
         style={{ marginTop: 12 }}
         initialValues={state.initial}
       >
-        {state.fields.map((f) => (
-          <Form.Item key={f.name} name={f.name} label={f.label} rules={f.rules}>
-            {f.el}
-          </Form.Item>
+        {state.fields.map((f, i) => (
+          <div key={f.name}>
+            {f.section && (i === 0 || state.fields[i - 1].section !== f.section) ? (
+              <Divider orientation="left" orientationMargin={0} style={{ margin: '10px 0 14px', fontSize: 13 }}>
+                {f.section}
+              </Divider>
+            ) : null}
+            <Form.Item name={f.name} label={f.label} rules={f.rules}>
+              {f.el}
+            </Form.Item>
+          </div>
         ))}
       </Form>
     </Modal>
   ) : null;
 
-  return { open, el };
+  // 暴露 form 实例：调用方需要在弹窗内“一键填充”（如从 AI 解析加载）时直接 setFieldsValue
+  return { open, el, form };
 }

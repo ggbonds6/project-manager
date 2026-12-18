@@ -148,6 +148,71 @@ public final class PipelineRev {
         return sha1Hex((contentSha1 == null ? "" : contentSha1) + "|" + pipelineRev());
     }
 
+    /**
+     * 确定性 {@code doc_id}：{@code sha1(附件维度 + 内容 sha1 + pipeline_rev)} 前 16 位
+     * （无状态化方案 §1.2 的问题 → §3.D 的对策）。
+     *
+     * <h2>为什么必须是确定性的</h2>
+     * <p>原先每次解析都随机一个 UUID，于是"同一附件落到两个副本各解析一次"会产生两个 doc_id
+     * —— OS 里两份切片，主系统只记得其中一个，另一个变成召回得到、回源不到的孤儿。
+     * 确定性 id 让同附件、同内容、同版本天然落到<b>同一个</b> doc 上，切片键也随之相同，
+     * {@code _bulk} 幂等覆盖，切片数不增长（验收口径第 4 条）。
+     *
+     * <h2>为什么方案里的"纯内容哈希"不够（2026-11-05 修正）</h2>
+     * <p>方案 §3.D 写的是 {@code sha1(content_hash + pipeline_rev)}。这在"同一份文件挂到两个附件/
+     * 两个项目"时会把两份<b>不同归属</b>的文档合并成同一个 doc_id：
+     * <ul>
+     *   <li>{@code attachment.ai_doc_id} 是"附件 → 文档"的<b>唯一</b>映射，两条附件指向同一 id ⇒
+     *       引用回填只能命中其中一条（引用挂错附件）；</li>
+     *   <li>更严重：删掉其中一条附件会级联删掉共享的 doc 与切片 ⇒ <b>另一条的检索能力被连带清空</b>。</li>
+     * </ul>
+     * 政府采购场景里"同一份合同复印件进多个项目"很常见，所以 id 必须带上附件维度。
+     * 附件维度缺失（{@code POST /documents} 直传，没有附件概念）时退化为"按内容去重"，
+     * 这正好是直传场景想要的语义。
+     *
+     * <h2>为什么拿不到哈希就返回 null</h2>
+     * <p>绝不截一个"空哈希的哈希"当 id：那会让所有无哈希文档抢同一个 {@code _id}，互相覆盖。
+     * 调用方退回落 {@link DocStore#save} 的随机 id。
+     */
+    public static String docIdOf(String attachmentId, String contentSha1) {
+        if (contentSha1 == null || contentSha1.isBlank()) {
+            return null;
+        }
+        String owner = attachmentId == null || attachmentId.isBlank() ? "doc" : "att:" + attachmentId.strip();
+        return sha1Hex(owner + "|" + contentSha1 + "|" + pipelineRev()).substring(0, 16);
+    }
+
+    /** 无附件维度的重载（{@code POST /documents} 直传：按内容去重）。 */
+    public static String docIdOf(String contentSha1) {
+        return docIdOf(null, contentSha1);
+    }
+
+    /**
+     * 文件内容的 sha1（流式，不整份读进内存——附件上限 500MB）。
+     * 失败返回 {@code null}（调用方按"没有内容指纹"处理，而不是中断解析）。
+     */
+    public static String sha1OfFile(java.nio.file.Path path) {
+        if (path == null || !java.nio.file.Files.isRegularFile(path)) {
+            return null;
+        }
+        try (java.io.InputStream in = java.nio.file.Files.newInputStream(path)) {
+            MessageDigest digest = MessageDigest.getInstance("SHA-1");
+            byte[] buf = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(buf)) > 0) {
+                digest.update(buf, 0, read);
+            }
+            byte[] bytes = digest.digest();
+            StringBuilder sb = new StringBuilder(bytes.length * 2);
+            for (byte b : bytes) {
+                sb.append(Character.forDigit((b >> 4) & 0xF, 16)).append(Character.forDigit(b & 0xF, 16));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     // ══════════════════════════════════════════════════════════════
     // 切片键：生成与解析
     // ══════════════════════════════════════════════════════════════

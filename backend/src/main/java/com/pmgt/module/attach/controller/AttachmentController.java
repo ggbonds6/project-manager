@@ -17,6 +17,8 @@ import com.pmgt.module.attach.entity.AttachmentUploadTask;
 import com.pmgt.module.attach.mapper.AttachmentMapper;
 import com.pmgt.module.attach.mapper.AttachmentUploadTaskMapper;
 import com.pmgt.module.attach.service.AttachmentAvailabilityService;
+import com.pmgt.module.attach.service.AttachmentPurgeService;
+import com.pmgt.module.attach.service.AttachmentDedupeService;
 import com.pmgt.module.attach.service.AttachmentUploadService;
 import com.pmgt.module.log.service.OperationLogService;
 import com.pmgt.module.project.entity.Contract;
@@ -28,7 +30,6 @@ import com.pmgt.module.project.mapper.PaymentMapper;
 import com.pmgt.module.project.mapper.ProjectMapper;
 import com.pmgt.module.project.mapper.ProjectPhaseMapper;
 import com.pmgt.module.project.service.ContractLinkService;
-import com.pmgt.module.ai.service.AiDocumentService;
 import com.pmgt.module.project.service.ProjectScopeService;
 import com.pmgt.module.system.entity.SysUser;
 import com.pmgt.module.system.mapper.SysUserMapper;
@@ -86,13 +87,15 @@ public class AttachmentController {
     private final ContractMapper contractMapper;
     private final ContractLinkService contractLinkService;
     private final SysUserMapper userMapper;
-    private final OperationLogService operationLogService;
     private final AttachmentStorage attachmentStorage;
     private final AttachmentUploadService uploadService;
+
+    /** 上传前预检 + 受理时复核（V25）：同项目内是否已有同一份文件 */
+    private final AttachmentDedupeService dedupeService;
     private final AttachmentUploadTaskMapper taskMapper;
     private final AttachmentAvailabilityService availabilityService;
     private final ProjectScopeService attachmentScope;
-    private final AiDocumentService aiDocumentService;
+    private final AttachmentPurgeService attachmentPurgeService;
 
     public AttachmentController(AttachmentMapper attachmentMapper,
                                 ProjectMapper projectMapper,
@@ -101,12 +104,12 @@ public class AttachmentController {
                                 ContractMapper contractMapper,
                                 ContractLinkService contractLinkService,
                                 SysUserMapper userMapper,
-                                OperationLogService operationLogService,
                                 AttachmentStorage attachmentStorage,
                                 AttachmentUploadService uploadService,
+                                AttachmentDedupeService dedupeService,
                                 AttachmentUploadTaskMapper taskMapper,
                                 AttachmentAvailabilityService availabilityService,
-                                AiDocumentService aiDocumentService,
+                                AttachmentPurgeService attachmentPurgeService,
                                 ProjectScopeService attachmentScope) {
         this.attachmentMapper = attachmentMapper;
         this.projectMapper = projectMapper;
@@ -115,13 +118,13 @@ public class AttachmentController {
         this.contractMapper = contractMapper;
         this.contractLinkService = contractLinkService;
         this.userMapper = userMapper;
-        this.operationLogService = operationLogService;
         this.attachmentStorage = attachmentStorage;
         this.uploadService = uploadService;
+        this.dedupeService = dedupeService;
         this.taskMapper = taskMapper;
         this.availabilityService = availabilityService;
         this.attachmentScope = attachmentScope;
-        this.aiDocumentService = aiDocumentService;
+        this.attachmentPurgeService = attachmentPurgeService;
     }
 
     /**
@@ -159,28 +162,91 @@ public class AttachmentController {
                                   @RequestParam Long projectId,
                                   @RequestParam String bizType,
                                   @RequestParam Long bizId,
-                                  @RequestParam(required = false) String attachType) {
+                                  @RequestParam(required = false) String attachType,
+                                  @RequestParam(required = false, defaultValue = "reuse") String dedupe) {
+        // 收到即记一行：**排障需要**。以前上传被拒（参数/权限/扩展名）走的是 BizException，
+        // 既不留 ERROR 也不建任务行，用户在界面上只看到"上传失败"，
+        // 服务端查不到任何痕迹（2026-11-06 现场：100MB 文件失败，日志与任务表双双为空）。
+        log.info("[upload] 收到上传：file={} size={} projectId={} bizType={} bizId={} attachType={} user={}",
+                file.getOriginalFilename(), file.getSize(), projectId, bizType, bizId, attachType,
+                AuthContext.get() == null ? null : AuthContext.get().userId());
         // 项目级数据权限：厂商/监理只能往被分配的项目传交付物/报告（先于业务校验）
-        attachmentScope.assertCanRead(projectId);
+        try {
+            attachmentScope.assertCanRead(projectId);
+        } catch (RuntimeException e) {
+            log.warn("[upload] 拒绝（无项目权限）：projectId={} user={} 原因={}", projectId,
+                    AuthContext.get() == null ? null : AuthContext.get().userId(), e.getMessage());
+            throw e;
+        }
         if (file.isEmpty()) {
+            log.warn("[upload] 拒绝（文件为空）：file={}", file.getOriginalFilename());
             throw new BizException(400, "上传文件为空");
         }
         if (!BIZ_TYPES.contains(bizType)) {
+            log.warn("[upload] 拒绝（归属类型非法）：bizType={}", bizType);
             throw new BizException(400, "非法归属类型");
         }
         Project pj = projectMapper.selectById(projectId);
         if (pj == null) {
+            log.warn("[upload] 拒绝（项目不存在）：projectId={}", projectId);
             throw new BizException(404, "项目不存在");
         }
 
         String original = file.getOriginalFilename() == null ? "file" : file.getOriginalFilename();
         String ext = extOf(original);
         if (!UPLOADABLE_EXTS.contains(ext.toLowerCase(Locale.ROOT))) {
+            log.warn("[upload] 拒绝（扩展名不支持）：file={} ext={}", original, ext);
             throw new BizException(400, "不支持的文件类型: ." + ext + "（允许上传：" + ALLOWED_EXT_TEXT + "）");
         }
-        AttachmentUploadTask task = uploadService.submit(file, projectId, bizType, bizId, attachType,
-                ext, AuthContext.userId().orElse(null));
+        // dedupe=reuse（默认）：同项目已有同内容文件 → 复用，不新建、不解析；
+        // dedupe=new：用户明确选择"仍然上传一份"（同名不同用途的场景）。
+        boolean allowDuplicate = "new".equalsIgnoreCase(dedupe);
+        AttachmentUploadService.SubmitResult result = uploadService.submit(file, projectId, bizType, bizId,
+                attachType, ext, AuthContext.userId().orElse(null), allowDuplicate);
+        if (result.reused()) {
+            AttachmentUploadService.SubmitResult r = result;
+            AttachmentUploadTaskVO vo = new AttachmentUploadTaskVO();
+            vo.setProjectId(projectId);
+            vo.setBizType(bizType);
+            vo.setBizId(bizId);
+            vo.setFileName(original);
+            vo.setFileSize(file.getSize());
+            vo.setStatus(AttachmentUploadTask.SUCCESS);
+            vo.setProgress(100);
+            vo.setReused(true);
+            vo.setReusedAttachmentId(r.duplicate().attachmentId());
+            vo.setReusedUploadTime(r.duplicate().uploadTime() == null ? null
+                    : r.duplicate().uploadTime().toString());
+            log.info("[upload] 命中重复已复用：project={} attachmentId={} file={}",
+                    projectId, r.duplicate().attachmentId(), original);
+            return R.ok(vo);
+        }
+        AttachmentUploadTask task = result.task();
+        log.info("[upload] 已受理：taskId={} file={} sha1={}", task.getId(), original, result.contentSha1());
         return R.ok(toTaskVO(task));
+    }
+
+    /**
+     * 上传前预检（V25）：前端算好 SHA-1 后先问一句，命中就不必把整个文件传上来。
+     *
+     * <p>为什么值得单独一个接口：100MB 的文件传一次要几十秒，而哈希在浏览器里 1 秒内就能算完；
+     * 命中时直接告诉用户"已存在、可复用"，比传完再拒绝便宜一个数量级。
+     */
+    @GetMapping("/attachments/check-duplicate")
+    public R<Map<String, Object>> checkDuplicate(@RequestParam Long projectId,
+                                                 @RequestParam String sha1) {
+        attachmentScope.assertCanRead(projectId);
+        return R.ok(dedupeService.findInProject(projectId, sha1)
+                .<Map<String, Object>>map(h -> {
+                    Map<String, Object> m = new java.util.LinkedHashMap<>();
+                    m.put("attachmentId", h.attachmentId());
+                    m.put("fileName", h.fileName());
+                    m.put("bizType", h.bizType());
+                    m.put("bizId", h.bizId());
+                    m.put("uploadTime", h.uploadTime() == null ? null : h.uploadTime().toString());
+                    return m;
+                })
+                .orElse(null));
     }
 
     /** 上传记录：按项目查后台上传任务（前端展示进度与历史） */
@@ -285,15 +351,14 @@ public class AttachmentController {
         }
 
         // 2026-11-04：归属判定只认 attachment.project_id 冗余列（V18/V19）。
-        // 阶段/合同重建不会影响附件归属；本接口与 AI scope 解析（AiScopeResolver）同一口径。
-        List<Long> subTree = new ArrayList<>(List.of(projectId));
-        Project cur0 = pj.getParentId() == null ? null : projectMapper.selectById(pj.getParentId());
-        while (cur0 != null) {
-            subTree.add(cur0.getId());
-            cur0 = cur0.getParentId() == null ? null : projectMapper.selectById(cur0.getParentId());
-        }
+        // 阶段/合同重建不会影响附件归属。
+        //
+        // 2026-11-06 修重复：这里原先取 `project_id IN (自己 + 全部祖先)`，随后下面又单独追加
+        // 一遍祖先的 PROJECT 型附件（打「总项目公用附件」标记）——同一份文件因此出现两次：
+        // 一次落在「项目附件」、一次落在「总项目公用附件」。子项目页实测 3 个文件变 7 行。
+        // 现在主查询只取**自己**，父级共用只走下面那一个分支（且仅 PROJECT 型），各出现一次。
         LambdaQueryWrapper<Attachment> qw = new LambdaQueryWrapper<>();
-        qw.in(Attachment::getProjectId, subTree);
+        qw.eq(Attachment::getProjectId, projectId);
         qw.orderByDesc(Attachment::getUploadTime);
 
         List<Attachment> list = attachmentMapper.selectList(qw);
@@ -390,57 +455,21 @@ public class AttachmentController {
         return builder.body(body);
     }
 
+    /**
+     * 删除附件 —— 走统一的**全链路清理**（{@link AttachmentPurgeService}）。
+     *
+     * <p>2026-11-06 收口：DB 行、对象存储（OBS/本地）、AI 索引与向量、解析历史、上传记录
+     * 一次性清干净；分层顺序与失败策略写在 {@code AttachmentPurgeService} 的类注释里。
+     * 这里只做权限与存在性校验，不再自己拼"删哪几层"——否则删项目那条路径一定会漏。
+     */
     @RequireRole({Role.ADMIN, Role.MANAGER})
     @DeleteMapping("/attachments/{id}")
     public R<Void> delete(@PathVariable Long id) {
-        Attachment att = attachmentMapper.selectById(id);
-        if (att == null) {
+        if (attachmentMapper.selectById(id) == null) {
             throw new BizException(404, "附件不存在");
         }
-        // 先记下 AI 文档 id：伪删除后按 docId 反查会因 deleted=1 查不到，级联清理会走"孤儿清理"分支
-        String aiDocId = att.getAiDocId();
-        attachmentMapper.deleteById(id);
-        operationLogService.log("PROJECT", projectIdOf(att), "ATTACH_DELETE",
-                "删除附件「" + att.getFileName() + "」(元数据伪删除，文件物理删除)");
-        // 物理文件删除（2026-11-04，定案）：附件删除 = 元数据伪删除 + 文件物理删除 + AI 产物级联清理。
-        // 保留已无意义（无恢复接口，删除即终态）；失败记 WARN 不阻断（行已伪删除，残留可由运维清理）。
-        try {
-            boolean removed = attachmentStorage.delete(att.getFilePath());
-            if (!removed) {
-                log.warn("[attach-delete] 附件 {} 的物理文件不存在或已删除：{}", id, att.getFilePath());
-            }
-        } catch (Exception e) {
-            log.warn("[attach-delete] 附件 {} 的物理文件删除失败（不阻断删除）：{} - {}",
-                    id, att.getFilePath(), e.getMessage());
-        }
-        // ★ 级联清理 AI 侧（2026-11-04）：附件删了但解析产物（OS 切片/work 文档）不清理的话，
-        //   同一份文件的新版本解析会并存两份切片——旧版本虽被作用域过滤不会召回，
-        //   但文档库列表会一直显示"查不到对应附件"的孤儿文档（现场已复现）。
-        //   best-effort：AI 不可达时不阻断附件删除（伪删除可随时重试级联，或手工清理孤儿）。
-        if (StringUtils.hasText(aiDocId)) {
-            try {
-                aiDocumentService.delete(aiDocId);
-            } catch (Exception e) {
-                log.warn("[attach-delete] 附件 {} 的 AI 文档 {} 级联清理失败（不阻断删除）：" + e.getMessage(),
-                        id, aiDocId);
-            }
-        }
+        attachmentPurgeService.purge(id, "手动删除");
         return R.ok();
-    }
-
-    private Long projectIdOf(Attachment att) {
-        return switch (att.getBizType()) {
-            case "PROJECT" -> att.getBizId();
-            case "PROJECT_PHASE" -> {
-                ProjectPhase ph = phaseMapper.selectById(att.getBizId());
-                yield ph == null ? null : ph.getProjectId();
-            }
-            case "PAYMENT" -> {
-                Payment pay = paymentMapper.selectById(att.getBizId());
-                yield pay == null ? null : pay.getProjectId();
-            }
-            default -> null;
-        };
     }
 
     private AttachmentUploadTaskVO toTaskVO(AttachmentUploadTask t) {

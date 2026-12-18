@@ -92,6 +92,10 @@ export interface AiHealth {
   available: boolean;
   aiServiceBaseUrl?: string | null;
   vectorBackend?: string | null;
+  /** 当前对话模型（AI 侧自述；null = 未上报，不要编名字） */
+  chatModel?: string | null;
+  /** 单次问答的输入字符预算（用于前端估算上下文占用） */
+  maxInputChars?: number | null;
   platformReachable?: boolean | null;
   /** 四个模型的可用性（键名即契约字段名，不做二次包装）；`null` = 本次**未探测**，既不是可用也不是不可用 */
   models?: Record<'chat' | 'ocr' | 'embedding' | 'reranker', boolean | null> &
@@ -219,8 +223,26 @@ export interface AiToolTrace {
 }
 
 /** #9 POST /api/ai/chat 返回 */
+/** 反问（V24）：模型需要用户澄清时给的结构化问题 */
+export interface AiClarifyOption {
+  key: string;
+  label: string;
+}
+
+export interface AiClarify {
+  question: string;
+  options?: AiClarifyOption[];
+  allowFreeText?: boolean;
+  reason?: string | null;
+}
+
 export interface AiChatAnswer {
   conversationId?: string | null;
+  /** ANSWERED 正常作答；NEED_INPUT 需要澄清（answer 为空，clarify 有值） */
+  status?: 'ANSWERED' | 'NEED_INPUT' | string;
+  /** 澄清轮次号：回答时原样回传 */
+  turnId?: string | null;
+  clarify?: AiClarify | null;
   answer: string;
   citations?: AiCitation[];
   systemData?: AiSystemDatum[];
@@ -698,4 +720,32 @@ export interface AiConversationItem {
 export interface AiConversationDeleteResult {
   conversationId: string;
   clearedTurns: number;
+}
+
+/** AI 草稿（V24）：模型只能起草，人确认后才写库 */
+export interface AiDraftField {
+  key: string;
+  label: string;
+  /** 变更前（新增类为空串） */
+  before: string;
+  after: string;
+}
+
+export interface AiDraftItem {
+  draftId: string;
+  agentKey?: string;
+  conversationId?: string | null;
+  projectId?: number | null;
+  entityType?: string;
+  action: string;
+  /** DRAFT | CONFIRMED | REJECTED | EXPIRED */
+  status: string;
+  createUser?: string | null;
+  createTime?: string | null;
+  confirmTime?: string | null;
+  confirmUser?: string | null;
+  resultId?: number | null;
+  remark?: string | null;
+  evidence?: Record<string, unknown> | null;
+  fields: AiDraftField[];
 }

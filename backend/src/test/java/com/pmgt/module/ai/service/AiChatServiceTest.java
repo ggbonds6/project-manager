@@ -129,6 +129,9 @@ class AiChatServiceTest {
                 .thenReturn(new AiScopeResolver.ChatScope(null, null, List.of(11L), List.of(11L), List.of("docA")));
         when(scopeResolver.selectByIds(any())).thenReturn(List.of(readyAttachment()));
         when(scopeResolver.accessibleProjectIds()).thenReturn(List.of(1L, 2L));
+        // 点名项目时：**范围 = 自身 + 祖先 + 直接子项目**（与文档检索同一套集合）。
+        // 这里显式给两个 id，用来锁住"系统数据范围必须与检索范围一致"这条回归。
+        when(scopeResolver.scopeProjectIds(1L)).thenReturn(List.of(1L, 2L));
         when(ai.chat(eq("中标金额是多少？"), eq(List.of("docA")), eq(null), eq(5), any())).thenReturn(aiAnswer());
 
         AiChatRequest request = new AiChatRequest();
@@ -259,6 +262,8 @@ class AiChatServiceTest {
         when(scopeResolver.resolveForChat(1L, null))
                 .thenReturn(new AiScopeResolver.ChatScope(1L, "项目一", List.of(), List.of(), List.of("docA")));
         when(scopeResolver.selectByIds(any())).thenReturn(List.of(readyAttachment()));
+        // 点名项目时授权「自身+子项目」：与文档检索同一套集合（否则系统数据查不到子项目的发票/付款）
+        when(scopeResolver.scopeProjectIds(1L)).thenReturn(List.of(1L, 2L));
         when(ai.chat(any(), anyList(), any(), any(), any())).thenReturn(aiAnswer());
 
         AiChatRequest request = new AiChatRequest();
@@ -278,7 +283,8 @@ class AiChatServiceTest {
         AiQueryScope scope = scopeTokens.parse(token);
         assertEquals(9L, scope.userId());
         assertEquals("张三", scope.userName());
-        assertEquals(List.of(1L), scope.projects(), "点名了项目就只授权该项目");
+        assertEquals(List.of(1L, 2L), scope.projects(),
+                "点名项目时授权的是「自身+子项目」，必须与文档检索范围一致（否则系统数据查不到子项目的发票/付款）");
     }
 
     @Test
@@ -438,6 +444,56 @@ class AiChatServiceTest {
         ArgumentCaptor<Map<String, Object>> captor = bizQueryCaptor();
         verify(ai).chat(any(), anyList(), any(), any(), captor.capture());
         assertNull(captor.getValue());
+    }
+
+    @Test
+    void 超长doc_ids全量进CLOB列旧列按逗号边界截断不留失败() throws Exception {
+        // 回归 2026-12-18：114 项目附件多 → doc_ids 拼接超 VARCHAR(2000) → YAS-02359 →
+        // AI 已答完却在写留痕时整条 500，用户看到"调用失败"。
+        // V26 修法：全量进 *_full CLOB 列（唯一审计事实源），旧列按逗号边界截断做预览。
+        AuthContext.set(new AuthContext.Current(9L, "zhangsan", "张三", Role.MANAGER));
+        // 300 个 32 位 docId：逗号拼接 ≈ 9900 字符，远超 2000
+        java.util.List<String> manyDocIds = new java.util.ArrayList<>();
+        for (int i = 0; i < 300; i++) {
+            manyDocIds.add(String.format("doc%028d", i));
+        }
+        String fullJoined = String.join(",", manyDocIds);
+        assertTrue(fullJoined.length() > 2000, "前置条件：拼接后必须超列宽");
+
+        when(scopeResolver.resolveForChat(null, List.of(11L)))
+                .thenReturn(new AiScopeResolver.ChatScope(null, null, List.of(11L), List.of(11L), manyDocIds));
+        when(scopeResolver.selectByIds(any())).thenReturn(List.of(readyAttachment()));
+        when(scopeResolver.accessibleProjectIds()).thenReturn(List.of(1L));
+        when(scopeResolver.scopeProjectIds(1L)).thenReturn(List.of(1L));
+        when(ai.chat(any(), anyList(), any(), any(), any())).thenReturn(aiAnswer());
+
+        AiChatRequest request = new AiChatRequest();
+        request.setQuestion("中标金额是多少？");
+        request.setAttachmentIds(List.of(11L));
+        request.setTopK(5);
+
+        // 关键：整条问答不能因留痕超长而抛异常（旧代码此处 YAS-02359）
+        AiChatResponse response = chatService.ask(request);
+        assertEquals("中标金额为 7,182,700.00 元 [1]", response.getAnswer());
+
+        ArgumentCaptor<AiAskLog> captor = ArgumentCaptor.forClass(AiAskLog.class);
+        verify(askLogMapper).insert(captor.capture());
+        AiAskLog log = captor.getValue();
+        // ① 全量进 CLOB 列，审计事实源完整
+        assertEquals(fullJoined, log.getDocIdsFull(), "doc_ids_full 必须存完整列表");
+        // ② 旧列按逗号边界截断：长度 <= 2000，且是全量的一个前缀、结尾正好是个完整 docId（无半截）
+        assertNotNull(log.getDocIds());
+        assertTrue(log.getDocIds().length() <= 2000);
+        assertTrue(fullJoined.startsWith(log.getDocIds()), "旧列必须是全量的前缀");
+        assertTrue(manyDocIds.contains(log.getDocIds().substring(log.getDocIds().lastIndexOf(',') + 1)),
+                "旧列结尾必须是完整 docId，不留半截");
+        // ③ payload 不塞作用域数据（避免双事实源）——仍是 V21 的原结构
+        assertNotNull(log.getAnswerPayload());
+        com.fasterxml.jackson.databind.JsonNode root =
+                new com.fasterxml.jackson.databind.ObjectMapper().readTree(log.getAnswerPayload());
+        assertEquals(1, root.get("ver").asInt(), "payload 版本应恢复为 1");
+        assertNull(root.get("scopeDocIds"), "payload 不应再存作用域数据");
+        assertNull(root.get("scopeDocIdsTruncated"));
     }
 
     @SuppressWarnings("unchecked")

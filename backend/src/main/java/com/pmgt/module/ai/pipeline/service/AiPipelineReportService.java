@@ -26,6 +26,8 @@ import com.pmgt.module.ai.pipeline.mapper.AiPipelineArtifactMapper;
 import com.pmgt.module.ai.pipeline.mapper.AiPipelineStageMapper;
 import com.pmgt.module.ai.service.AiAttachmentIndexWriter;
 import com.pmgt.module.ai.service.AiScopeResolver;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -49,6 +51,9 @@ import java.util.List;
  */
 @Service
 public class AiPipelineReportService {
+
+    private static final Logger log = LoggerFactory.getLogger(AiPipelineReportService.class);
+
 
     private final AiPipelineRunLookup lookup;
     private final AiPipelineStageMapper stageMapper;
@@ -156,8 +161,13 @@ public class AiPipelineReportService {
         row.setElapsedMs(request.getElapsedMs() == null
                 ? deriveStageElapsedMs(row)
                 : request.getElapsedMs());
-        row.setInputDigest(firstText(request.getInputDigest(), existing == null ? null : existing.getInputDigest()));
-        row.setOutputDigest(firstText(request.getOutputDigest(), existing == null ? null : existing.getOutputDigest()));
+        // ⚠️ 这两列是 VARCHAR2(500)。AI 侧若送来更长的摘要（曾出现 600~1200 字符：逐页/逐切片拼接），
+        // 整条上报会因 YAS-02359（exceeds maxsize 500 CHARS）打回 500，阶段状态就永远停在 RUNNING。
+        // 摘要的语义是"是否变化"，截断不影响这个用途；宁可截断也不能让一条上报把状态卡死。
+        row.setInputDigest(truncate(firstText(request.getInputDigest(),
+                existing == null ? null : existing.getInputDigest()), 500));
+        row.setOutputDigest(truncate(firstText(request.getOutputDigest(),
+                existing == null ? null : existing.getOutputDigest()), 500));
         row.setItemCount(request.getItemCount() == null
                 ? (existing == null ? 0 : existing.getItemCount())
                 : request.getItemCount());
@@ -461,7 +471,38 @@ public class AiPipelineReportService {
                 // 不可达：上面的终态白名单已收口
             }
         }
+        // 终态已到，但某些阶段可能压根没上报终态（历史原因：output_digest 超长导致那次上报 500、
+        // 或 AI 侧进程被 kill）。不收口的话界面会永久显示"任务已完成、阶段还在进行中"。
+        // 语义上用 SKIPPED 而不是 DONE：**我们不知道它是否真的成功了**，不能编一个"已完成"。
+        closeDanglingStages(task, now);
         return finishResult(task, to, docId, attachmentStatus, elapsedMs, note);
+    }
+
+    /**
+     * 把该 run 下仍处于 {@code PENDING/RUNNING} 的阶段收口成 {@code SKIPPED}。
+     *
+     * <p>只改非终态行，已有终态（DONE/PARTIAL/FAILED/CANCELLED/SKIPPED）一律不动——
+     * 这里的目标是"别让界面停在假的进行中"，不是覆盖真实结果。
+     */
+    private void closeDanglingStages(AttachmentAiTask task, LocalDateTime now) {
+        if (task == null || task.getId() == null) {
+            return;
+        }
+        try {
+            String runId = AiPipelineKeys.runIdOf(task.getId());
+            int closed = stageMapper.update(null, new LambdaUpdateWrapper<AiPipelineStage>()
+                    .eq(AiPipelineStage::getRunId, runId)
+                    .in(AiPipelineStage::getStatus, List.of(AiPipelineStage.PENDING, AiPipelineStage.RUNNING))
+                    .set(AiPipelineStage::getStatus, AiPipelineStage.SKIPPED)
+                    .set(AiPipelineStage::getFinishedAt, now));
+            if (closed > 0) {
+                log.warn("[ai] run={} 终态收口：{} 个阶段未上报终态，已置为「已跳过」（不是成功，别当成成功）",
+                        runId, closed);
+            }
+        } catch (Exception e) {
+            // 收口失败不能反过来让 finish 失败（终态才是主事实）
+            log.warn("[ai] 终态收口失败（不影响任务终态）：{}", e.getMessage());
+        }
     }
 
     private FinishVO finishResult(AttachmentAiTask task, String status, String docId,

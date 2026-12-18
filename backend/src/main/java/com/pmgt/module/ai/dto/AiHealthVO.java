@@ -18,6 +18,12 @@ public class AiHealthVO {
     private String aiServiceBaseUrl;
     /** AI 服务当前的检索引擎：local / opensearch（拿不到时为 null）。 */
     private String vectorBackend;
+
+    /** 当前对话模型名（AI 侧配置自述，供前端「模型」展示；null = AI 未上报）。 */
+    private String chatModel;
+
+    /** 单次问答的输入字符预算（AI 侧 {@code llm.maxInputChars}），前端据此估算上下文占用。 */
+    private Integer maxInputChars;
     /** 平台（网关）是否可达：取自 AI 服务 /health 的 OCR 探针。 */
     private Boolean platformReachable;
     /** 各模型可用性：{@code null} = 本次没探测（快速自检下 chat/embedding/reranker 恒为 null）。 */

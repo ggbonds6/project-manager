@@ -11,6 +11,8 @@ import com.pmgt.module.project.entity.Contract;
 import com.pmgt.module.project.entity.Project;
 import com.pmgt.module.project.mapper.ContractMapper;
 import com.pmgt.module.project.mapper.ProjectMapper;
+import com.pmgt.module.project.entity.ContractExtractSuggestion;
+import com.pmgt.module.project.service.ContractExtractService;
 import com.pmgt.module.project.service.ContractLinkService;
 import com.pmgt.module.project.service.ProjectScopeService;
 import jakarta.validation.Valid;
@@ -20,11 +22,13 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -45,19 +49,32 @@ public class ContractController {
     private final ContractLinkService contractLinkService;
     private final OperationLogService operationLogService;
     private final ProjectScopeService projectScopeService;
+    private final ContractExtractService contractExtractService;
 
     public ContractController(ContractMapper contractMapper, ProjectMapper projectMapper,
                               ContractLinkService contractLinkService,
                               OperationLogService operationLogService,
-                              ProjectScopeService projectScopeService) {
+                              ProjectScopeService projectScopeService,
+                              ContractExtractService contractExtractService) {
         this.contractMapper = contractMapper;
         this.projectMapper = projectMapper;
         this.contractLinkService = contractLinkService;
         this.operationLogService = operationLogService;
         this.projectScopeService = projectScopeService;
+        this.contractExtractService = contractExtractService;
     }
 
-    /** 某项目可见的合同（自身登记的多份 + 父级总项目共享的） */
+    /**
+     * 某项目**自身**登记的合同（不含父项目）。
+     *
+     * <p>2026-11-06 用户明确：**子项目不应展示父项目的合同**。原先这里走
+     * {@code visibleContractIds}（自身 + 各级父项目），导致子项目页面的「合同管理」里
+     * 出现总项目的施工合同，点开还能看它的付款与附件——看起来像子项目自己的数据。
+     *
+     * <p>业务规则本来就是「一份合同只挂一个项目」（见 {@code ContractLinkService} 注释），
+     * 所以"共享"只发生在数据没挂对时；这里按自身关联取，父项目合同只出现在父项目页。
+     * 注意：AI 作用域（{@code AiScopeResolver}）仍保留向上可见，那是"查资料"的语义，与本页展示不同。
+     */
     @GetMapping("/projects/{projectId}/contracts")
     public R<List<Contract>> listByProject(@PathVariable Long projectId) {
         projectScopeService.assertCanRead(projectId);
@@ -65,7 +82,7 @@ public class ContractController {
         if (cur == null) {
             throw new BizException(404, "项目不存在");
         }
-        Set<Long> contractIds = contractLinkService.visibleContractIds(projectId);
+        List<Long> contractIds = contractLinkService.contractIdsOfProject(projectId);
         if (contractIds.isEmpty()) {
             return R.ok(List.of());
         }
@@ -191,5 +208,123 @@ public class ContractController {
         c.setWarrantyMonths(req.getWarrantyMonths());
         c.setWarrantyAmount(req.getWarrantyAmount());
         c.setSettleAmount(req.getSettleAmount());
+    }
+
+    // ── 合同要素抽取的「待确认建议」（V22，2026-11-06）─────────────────────
+    //
+    // 为什么不是"解析完自动写合同"：抽取是异步的（上传→排队→OCR→模型，可能几分钟），
+    // 用户早就离开页面；金额/日期自动落库一旦抽错，比不填更糟。
+    // 所以解析完成只生成 PENDING 建议，合同页显示「待确认 N 项」，由人对比后勾选保存。
+
+    /** 待确认建议列表（默认只看 PENDING；传 status=ALL 看全部历史）。 */
+    @GetMapping("/contracts/{id}/suggestions")
+    public R<List<ContractExtractSuggestion>> suggestions(@PathVariable Long id,
+                                                          @RequestParam(required = false) String status) {
+        assertContractReadable(id);
+        String st = (status == null || status.isBlank() || "ALL".equalsIgnoreCase(status))
+                ? null : status.trim().toUpperCase(Locale.ROOT);
+        return R.ok(contractExtractService.list(id, st));
+    }
+
+    /**
+     * 采纳建议：body 形如 {@code {"keys":["contractAmount","signDate"]}}；
+     * 不传 keys = 全部采纳（仅供脚本/批量用，前端必须传勾选项）。
+     */
+    @RequireRole({Role.ADMIN, Role.MANAGER})
+    @PostMapping("/contracts/{id}/suggestions/{sid}/apply")
+    public R<Map<String, Object>> applySuggestion(@PathVariable Long id, @PathVariable Long sid,
+                                                  @RequestBody(required = false) Map<String, Object> body) {
+        assertContractReadable(id);
+        List<String> keys = new ArrayList<>();
+        Object raw = body == null ? null : body.get("keys");
+        if (raw instanceof List<?> list) {
+            for (Object o : list) {
+                if (o != null) {
+                    keys.add(String.valueOf(o));
+                }
+            }
+        }
+        int applied = contractExtractService.apply(id, sid, keys);
+        return R.ok(Map.of("applied", applied));
+    }
+
+    /** 忽略建议（不写合同，保留记录用于统计抽取准确率）。 */
+    @RequireRole({Role.ADMIN, Role.MANAGER})
+    @PostMapping("/contracts/{id}/suggestions/{sid}/reject")
+    public R<Void> rejectSuggestion(@PathVariable Long id, @PathVariable Long sid) {
+        assertContractReadable(id);
+        contractExtractService.reject(id, sid);
+        return R.ok();
+    }
+
+    /** 合同可读性：必须覆盖至少一个当前用户可见的项目。 */
+    private void assertContractReadable(Long contractId) {
+        if (!projectScopeService.anyVisible(contractLinkService.projectIdsOfContract(contractId))) {
+            throw new BizException(403, "无权访问该合同（未分配到所属项目）");
+        }
+    }
+
+    /**
+     * 「从 AI 解析加载」：对合同下**已解析完成**的附件做一次同步抽取，返回字段供表单直接填充。
+     *
+     * <p>与「待确认建议」的分工：建议是解析完成后自动生成的"事后发现"；
+     * 这条是用户在合同表单里主动点按钮时的"现在就要"。两者共用同一套字段白名单与解析逻辑。
+     */
+    @GetMapping("/contracts/{id}/extract-preview")
+    public R<Map<String, Object>> extractPreview(@PathVariable Long id,
+                                                 @RequestParam(required = false) Long attachmentId) {
+        assertContractReadable(id);
+        return R.ok(contractExtractService.preview(id, attachmentId));
+    }
+
+    // ── 项目维度的抽取入口（V23）──────────────────────────────────────
+    //
+    // 为什么要有项目维度：合同**还不存在**时（用户刚上传合同文件），一切"按合同"的接口都无从调用。
+    // 上传合同文件的本意就是"建合同"，所以抽取与拉取都必须先支持"这个项目"这个粒度。
+
+    /** 本项目下尚未归属合同的待确认建议（合同页顶部提示）。 */
+    @GetMapping("/projects/{projectId}/contract-suggestions")
+    public R<List<ContractExtractSuggestion>> projectSuggestions(@PathVariable Long projectId) {
+        projectScopeService.assertCanRead(projectId);
+        return R.ok(contractExtractService.listUnassigned(projectId));
+    }
+
+    /**
+     * 认领：把"项目级待归属建议"指定给某份合同并按勾选字段写入。
+     * body：{@code {"contractId":105,"keys":["contractAmount"]}}；不传 keys = 全部。
+     */
+    @RequireRole({Role.ADMIN, Role.MANAGER})
+    @PostMapping("/projects/{projectId}/contract-suggestions/{sid}/apply")
+    public R<Map<String, Object>> applyProjectSuggestion(@PathVariable Long projectId,
+                                                         @PathVariable Long sid,
+                                                         @RequestBody Map<String, Object> body) {
+        projectScopeService.assertCanRead(projectId);
+        Object cid = body == null ? null : body.get("contractId");
+        if (cid == null) {
+            throw new BizException(400, "contractId 不能为空：请先选择归属合同");
+        }
+        Long contractId = Long.valueOf(String.valueOf(cid));
+        List<String> keys = new ArrayList<>();
+        Object raw = body.get("keys");
+        if (raw instanceof List<?> list) {
+            for (Object o : list) {
+                if (o != null) {
+                    keys.add(String.valueOf(o));
+                }
+            }
+        }
+        int applied = contractExtractService.applyToProject(projectId, sid, contractId, keys);
+        return R.ok(Map.of("applied", applied));
+    }
+
+    /**
+     * 「从 AI 解析加载」的**项目维度**版本：新建合同时还没有 contractId，用它拉取本项目
+     * 最近一份已解析的合同类附件（合同正本 / 中标通知书 / 补充协议…）。
+     */
+    @GetMapping("/projects/{projectId}/extract-preview")
+    public R<Map<String, Object>> projectExtractPreview(@PathVariable Long projectId,
+                                                        @RequestParam(required = false) Long attachmentId) {
+        projectScopeService.assertCanRead(projectId);
+        return R.ok(contractExtractService.previewByProject(projectId, attachmentId));
     }
 }

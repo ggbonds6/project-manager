@@ -36,10 +36,20 @@ public class AiAskLog implements Serializable {
     private String question;
     /** 作用域：项目 id（未限定时为空）。 */
     private Long projectId;
-    /** 作用域：用户指定的附件 id（英文逗号分隔）。 */
+    /** 作用域：用户指定的附件 id（英文逗号分隔，列宽 1000，超长时按逗号边界截断）。 */
     private String attachmentIds;
-    /** 实际发给 AI 服务的 doc_id（英文逗号分隔）——事后复核权限判定的依据。 */
+    /** 实际发给 AI 服务的 doc_id（英文逗号分隔，列宽 2000，超长时按逗号边界截断）。 */
     private String docIds;
+    /**
+     * 作用域附件 id 完整值（V26，CLOB）：审计事实源。
+     * attachment_ids 列只是前 1000 字符预览；本列未截断。存量行为 null。
+     */
+    private String attachmentIdsFull;
+    /**
+     * 实际发给 AI 的 doc_id 完整值（V26，CLOB）：**审计事实源**。
+     * doc_ids 列只是前 2000 字符预览；本列未截断。存量行为 null。
+     */
+    private String docIdsFull;
     /** 引用条数。 */
     private Integer citedCount;
     private Long elapsedMs;

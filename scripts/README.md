@@ -98,6 +98,7 @@
 | 灌演示数据 | `node scripts/seed-demo.mjs` → `node scripts/seed-attachments.mjs` | Node | 默认打 `http://127.0.0.1:8088`（Docker 前端端口） |
 | **改完文档后做体检**（建议每次提交前） | `node scripts/check-docs.mjs` | Node | 查五类问题：表格内空行断表、单元格裸竖线、本地链接失效、ITERATION 总表与明细不一致、**明细段跑出「各迭代明细」或与总表顺序不一致** |
 | **AI 问答冒烟评测**（结构化问答验收量尺） | `node scripts/eval-ai.mjs --set eval/smoke-30.json --dry`（真值核对加 `--list-truth`；真实问答再去掉 `--dry` 并给 `--token`/`PM_TOKEN`） | Node | 默认 `--dry` 只做数据集体检、**不发请求**（质量门）；`--list-truth` 只连主系统**页面接口**算并打印每题真值（**不需要 AI 服务**，用于自证"真值==页面所见"），`--write-truth` 另写 `eval/truth-snapshot.json` 供漂移检测；非 dry 逐题打 `/api/ai/chat`，按页面接口现场算出的真值判定，输出数字一致率/引用命中率/工具选择正确率/拒答正确率/平均耗时（给 `--scope-token` 时另报"两条路径口径一致率"）+ `eval/report-<时间戳>.json`；详见 [`eval/README.md`](../eval/README.md) |
+| **AI 附件解析全流程真机回归** | `node scripts/ai-flow-e2e.mjs --base http://<主机>:8180 --project 66 --file "ai-backend/work/samples/合成样本3-支付报销单(扫描件表格).pdf" --question "..."` | Node | 真实上传 → 五阶段 → 切片 → 文档库 → 问答 → 引用回指**本附件** → 附件维度不串；`--attachment <id>` 可直接续跑已解析的附件（不重复上传）；**默认跑完自动删附件**（级联清 AI 文档/索引/向量），`--keep` 才保留。⚠️ 写操作、只对测试/演示环境跑（见 §2.5） |
 | 从干净基线灌演示数据 | `.\scripts\db-sql.ps1 scripts/demo-reset.sql` → 上面两步 | PowerShell | 物理清空后重灌（见 §2.2） |
 | 手工查/改数据库 | `.\scripts\db-sql.ps1 <sql文件>` | PowerShell | 无需 yasql 客户端，口令不落盘 |
 | 本地测试部署（镜像模式，前后端） | `deploy\docker\` 下按 `deploy/README.md` §2 | cmd | 本机 Docker Desktop；前端对外端口见 `.env` 的 `WEB_PORT`（本机约定 8088） |
@@ -173,6 +174,8 @@
 | `demo-phase-guides.sql` | 阶段说明 / 关键材料的演示文案（直接改库） | 用 `db-sql.ps1` 执行 |
 | `demo-project-overviews.sql` | 项目概览（介绍 Markdown + 功能模块清单）演示内容 | 用 `db-sql.ps1` 执行 |
 | `demo-reset.sql` | **物理**清空演示数据（解决逻辑删除导致的历史行堆积） | `.\scripts\db-sql.ps1 scripts/demo-reset.sql` |
+| `reset-attachments.sql` | **只清附件链路**（`attachment` / 上传任务 / 解析任务 / 流水线阶段与产物 / 问答留痕 **物理删除**），并把"无合同关联却仍有合同额"的项目清零；**不动** 项目 / 子项目 / 合同 / 付款。⚠️ 执行前必须先逐个 `DELETE /api/ai/documents/{docId}`（否则 OS 切片失去 doc_id 定位），执行后清 AI 容器 `work/` 并重启 | `.\scripts\db-sql.ps1 scripts/reset-attachments.sql` |
+| `fix-dangling-stages.sql` | **一次性修数**：把「任务已终态、阶段仍挂在 PENDING/RUNNING」的行收口为 SKIPPED（成因：`ai_pipeline_stage.output_digest` 超 500 字符导致阶段上报 500，见表 `v3.8.5`）。代码已修，本脚本只清历史残留 | `.\scripts\db-sql.ps1 scripts/fix-dangling-stages.sql` |
 
 **推荐顺序**（要从干净基线开始时）：
 
@@ -219,6 +222,23 @@ node scripts/check-docs.mjs          # 有问题时退出码 1，可直接放进
 | 本地链接失效 | 只查相对路径链接（http/mailto/锚点跳过），防止文档核减后留下断链 |
 | ITERATION 一致性 | 「迭代总表」数据行数必须等于「各迭代明细」段数（仓库硬约定） |
 | ITERATION 结构 | 明细段必须**落在「各迭代明细」章内**且与总表**同序**。只数行数查不出"19 段明细被插到总表之前"这类错乱（2026-11-05 实际发生过，行数照样对得上） |
+
+---
+
+### 2.5 AI 链路回归（两个视角，别只跑一个）
+
+| 脚本 | 扮演谁 | 验的是 | 用法 |
+| --- | --- | --- | --- |
+| `pipeline-demo.mjs` | **AI 服务**（带 `X-AI-Service-Token`） | **写入契约**：五阶段 + 五类产物能否按契约写进主系统、并置为 DONE。⚠️ 需 `--token`（`AI_SERVICE_TOKEN`），会给选中 run 追加阶段行/产物行 | `node scripts/pipeline-demo.mjs --dry` → 去掉 `--dry` 并给 `--base/--user/--pass/--token [--task-id N]` |
+| `ai-flow-e2e.mjs` | **用户**（普通 JWT） | **业务闭环**：真实上传 → 真实 AI 解析（文本层/OCR）→ 切片 → 文档库 → 问答 → 引用回指**本附件那一页** → 同项目内不串。全程不伪造任何一步 | `node scripts/ai-flow-e2e.mjs --base <url> --project <id> --file <pdf> --question "<问题>" [--expect <子串>] [--attachment <id>] [--keep]` |
+
+两者互补：`pipeline-demo` 证明"上报接口与产物结构没坏"（AI 侧改动能被它挡住）；
+`ai-flow-e2e` 证明"用户真能用"（上传、OCR、向量、检索、引用、作用域任一处坏都过不了）。
+
+⚠️ `ai-flow-e2e.mjs` 是**写操作**（真传一个附件、真跑两次问答），只对测试/演示环境跑；
+跑完**默认清理**（删附件 → 级联删 AI 文档、OpenSearch 切片、向量、doc-meta）：测试脚本不允许在库里留数据；只有明确要留样本时才加 `--keep`。
+⚠️ AI 服务**只解析 pdf 与图片**：`txt`/`csv` 会在 PARSE 阶段报"不支持的格式"，
+所以素材请用 `ai-backend/work/samples/` 下的合成样本（`1` 电子版走文本层、`3` 扫描件走平台 OCR）。
 
 ---
 

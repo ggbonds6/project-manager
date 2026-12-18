@@ -32,6 +32,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -142,6 +143,38 @@ class AiPipelineReportServiceTest {
         assertEquals("识别", table.get().getStageName());
         assertEquals("PARSE", firstVo.getStageKey(), "阶段键会被归一化成大写");
         assertEquals("PARSE", secondVo.getStageKey());
+    }
+
+    /**
+     * 摘要超长必须被截断到列长度（500），而不是让整条上报 500。
+     *
+     * <p>真实事故（2026-11-06）：CLEAN 逐页拼 sha1（30 页 ≈600 字符）、CHUNK 拼 20 个 chunk_key
+     * （≈1200 字符）都超过 `ai_pipeline_stage.output_digest VARCHAR2(500)`，
+     * 崖山直接报 `YAS-02359 exceeds maxsize 500 CHARS` → 上报 500 → 阶段永远停在「进行中」。
+     */
+    @Test
+    void 摘要超长被截断到500而不是让整条上报失败() {
+        when(taskMapper.selectById(12L)).thenReturn(runningTask());
+        AtomicReference<AiPipelineStage> table = new AtomicReference<>();
+        when(stageMapper.selectOne(any())).thenAnswer(inv -> table.get());
+        when(stageMapper.insert(any(AiPipelineStage.class))).thenAnswer(inv -> {
+            AiPipelineStage row = inv.getArgument(0);
+            row.setId(901L);
+            table.set(row);
+            return 1;
+        });
+
+        StageReportRequest req = new StageReportRequest();
+        req.setStatus("DONE");
+        req.setItemCount(41);
+        req.setInputDigest("i".repeat(800));
+        req.setOutputDigest("o".repeat(1200));
+
+        assertDoesNotThrow(() -> service.reportStage("run-12", "CHUNK", req));
+
+        assertEquals(500, table.get().getOutputDigest().length(), "output_digest 必须被截到列长");
+        assertEquals(500, table.get().getInputDigest().length(), "input_digest 同样要截断");
+        assertEquals("DONE", table.get().getStatus(), "截断不能影响状态落库");
     }
 
     @Test

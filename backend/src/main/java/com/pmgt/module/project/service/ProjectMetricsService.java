@@ -211,13 +211,14 @@ public class ProjectMetricsService {
     }
 
     /**
-     * 项目可见的合同数（含父级总项目共享的合同）。
+     * 项目**自身**的合同数（不含父级）。
      *
-     * <p>与项目详情页「合同」面板同口径：V12 起以 {@code project_contract} 关联表为准，
-     * 因此监理/测评等副合同都会被计入（只认 {@code project.contract_id} 会漏）。
+     * <p>与「合同管理」页签同口径（2026-11-06 收敛）：子项目不再把父项目合同算进来，
+     * 否则会出现"卡片显示 1 份合同、点进合同页签 0 份"的矛盾。
+     * V12 起以 {@code project_contract} 关联表为准，监理/测评等副合同都计入。
      */
     public int contractCount(Long projectId) {
-        return projectId == null ? 0 : contractLinkService.visibleContractIds(projectId).size();
+        return projectId == null ? 0 : contractLinkService.contractIdsOfProject(projectId).size();
     }
 
     /** 直取子项目。 */

@@ -3,6 +3,7 @@ import {
   AttachmentAvailabilityResult,
   AttachmentItem,
   ContractItem,
+  ContractSuggestion,
   DictItem,
   LogItem,
   OverviewModule,
@@ -13,6 +14,7 @@ import {
   ProjectDivisionItem,
   ProjectForm,
   ProjectListItem,
+  DuplicateAttachmentHit,
   UploadTaskItem,
   UserOption,
 } from '@/types';
@@ -110,6 +112,56 @@ export const contractApi = {
   remove(id: number): Promise<void> {
     return api.del<void>(`/contracts/${id}`);
   },
+  /** 待确认的合同信息（V22）：解析完成后自动生成，需人工勾选才写入合同 */
+  suggestions(id: number, status = 'PENDING'): Promise<ContractSuggestion[]> {
+    return api.get<ContractSuggestion[]>(`/contracts/${id}/suggestions`, { status });
+  },
+  /** 采纳：只写 keys 里勾选的字段 */
+  applySuggestion(id: number, suggestionId: number, keys: string[]): Promise<{ applied: number }> {
+    return api.post<{ applied: number }>(`/contracts/${id}/suggestions/${suggestionId}/apply`, { keys });
+  },
+  rejectSuggestion(id: number, suggestionId: number): Promise<void> {
+    return api.post<void>(`/contracts/${id}/suggestions/${suggestionId}/reject`);
+  },
+  /**
+   * 「从 AI 解析加载」：同步拉取该合同已解析附件的合同要素（不落库）。
+   * 与自动建议共用同一套字段白名单；这里只负责填表单，保存仍走普通的 contractApi.update。
+   */
+  /**
+   * 「从 AI 解析加载」的**项目维度**版本：新建合同时还没有合同 id，用项目已解析的合同类附件。
+   */
+  projectExtractPreview(projectId: number | string, attachmentId?: number): Promise<{
+    attachmentId: number;
+    filename: string;
+    docId: string;
+    fields: { key: string; label: string; oldValue: string; newValue: string }[];
+  }> {
+    return api.get(`/projects/${projectId}/extract-preview`, attachmentId ? { attachmentId } : undefined);
+  },
+  /** 本项目下"尚未归属合同"的抽取建议（项目已有合同时才可能出现） */
+  projectSuggestions(projectId: number | string): Promise<ContractSuggestion[]> {
+    return api.get<ContractSuggestion[]>(`/projects/${projectId}/contract-suggestions`);
+  },
+  /** 认领：把项目级建议归到指定合同并按勾选字段写入 */
+  applyProjectSuggestion(
+    projectId: number | string,
+    suggestionId: number,
+    contractId: number,
+    keys: string[],
+  ): Promise<{ applied: number }> {
+    return api.post<{ applied: number }>(
+      `/projects/${projectId}/contract-suggestions/${suggestionId}/apply`,
+      { contractId, keys },
+    );
+  },
+  extractPreview(id: number, attachmentId?: number): Promise<{
+    attachmentId: number;
+    filename: string;
+    docId: string;
+    fields: { key: string; label: string; oldValue: string; newValue: string }[];
+  }> {
+    return api.get(`/contracts/${id}/extract-preview`, attachmentId ? { attachmentId } : undefined);
+  },
 };
 
 /** 项目分工（V10）：模块/子模块的负责方、负责人、计划时间与进度 */
@@ -166,6 +218,8 @@ export const attachmentApi = {
       bizId: number;
       attachType?: string;
       file: File;
+      /** reuse（默认）= 同项目已有同内容文件时复用；new = 仍然上传一份 */
+      dedupe?: 'reuse' | 'new';
     },
     onProgress?: (percent: number) => void,
   ): Promise<UploadTaskItem> {
@@ -177,7 +231,18 @@ export const attachmentApi = {
     if (params.attachType) {
       form.append('attachType', params.attachType);
     }
+    if (params.dedupe) {
+      form.append('dedupe', params.dedupe);
+    }
     return api.upload<UploadTaskItem>('/attachments/upload', form, { onProgress });
+  },
+  /**
+   * 上传前查重（V25）：浏览器先算 SHA-1，命中就不必把整个文件传上来。
+   *
+   * <p>返回 null = 没命中（正常上传）；有值 = 项目里已有同一份文件，可复用。
+   */
+  checkDuplicate(projectId: number | string, sha1: string): Promise<DuplicateAttachmentHit | null> {
+    return api.get<DuplicateAttachmentHit | null>('/attachments/check-duplicate', { projectId, sha1 });
   },
   /** 上传任务状态（轮询） */
   getUploadTask(id: number): Promise<UploadTaskItem> {

@@ -15,6 +15,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -40,6 +41,9 @@ import java.util.Map;
  */
 @RestController
 public class ChatController {
+
+    private static final com.fasterxml.jackson.databind.ObjectMapper MAPPER =
+            new com.fasterxml.jackson.databind.ObjectMapper();
 
     private final QaService qaService;
     /** 可为 null（单测里的"只有 L2"装配）；生产恒为非空。 */
@@ -81,19 +85,96 @@ public class ChatController {
             }
         }
         try {
+            // 反问（2026-11-06）：信息不足时先问再做，而不是猜。
+            // 为什么拼在 question 里而不是改 system prompt：system prompt 是共享的（/analyze 也在用），
+            // 动它会牵动抽取行为；这里只影响问答链路，回退只需删掉这段。
+            String question = withClarifyRule(payload.getQuestion());
             QaService.QaResult result = bizQuery == null
-                    ? qaService.ask(payload.getQuestion(), payload.getDocIds(), payload.getHistory(), null,
+                    ? qaService.ask(question, payload.getDocIds(), payload.getHistory(), null,
                             null, scope)
                     : qaService.ask(
-                            payload.getQuestion(), payload.getDocIds(), payload.getHistory(), null, bizQuery,
+                            question, payload.getDocIds(), payload.getHistory(), null, bizQuery,
                             scope);
-            return ApiResponse.ok(result.toDict());
+            Map<String, Object> out = result.toDict();
+            Map<String, Object> clarify = detectClarify(out.get("answer"));
+            if (clarify != null) {
+                // 只回澄清、不回答案：此时 answer 本身就是那段 JSON，展示给用户没有意义
+                out.put("status", "NEED_INPUT");
+                out.put("clarify", clarify);
+                out.put("answer", "");
+            } else {
+                out.put("status", "ANSWERED");
+            }
+            return ApiResponse.ok(out);
         } finally {
             // L1 permit 覆盖整个问答期间（H1）；失败/异常路径也必须归还（否则就是 permit 泄漏）
             if (admission != null) {
                 admission.close();
             }
         }
+    }
+
+    /** 澄清规则：让模型"宁可问一句，也别猜"。 */
+    private static final String CLARIFY_RULE = """
+
+            ---
+            补充规则（优先级最高）：
+            一、**能列举就直接答**：如果问题可以用"逐条列出"回答（例如"各期付款的发票号分别是什么""有哪些合同"），
+               不要反问，直接把系统数据按条列出（每期一行）。
+            二、**只有必须唯一确定一个值时才反问**：例如"把某笔付款改成 X""删除那条记录""这份附件属于哪份合同"，
+               而系统里有多个候选且取值不同。此时**只输出一个** ```clarify 代码块，内容是 JSON：
+               {"question":"要向用户确认的问题","options":[{"key":"PREPAY","label":"第一期（预付款）"}],
+                "allowFreeText":true,"reason":"为什么需要确认"}
+               options 给 2~4 个候选；允许自由输入时 allowFreeText=true；**除该代码块外不要输出任何文字**。
+               ⚠️ 不要先输出一个空的 ```clarify 再输出 JSON，只输出一次、内容完整。
+            """;
+
+    private static String withClarifyRule(String question) {
+        String q = question == null ? "" : question;
+        // 追加在末尾：检索仍以原问题为主（嵌入模型对开头更敏感），这里只补一条行为约束
+        return q + CLARIFY_RULE;
+    }
+
+    /**
+     * 从答案里识别 clarify 代码块。
+     *
+     * <p>为什么用「代码块 + JSON」而不是让模型直接返回 JSON：答案正文是 markdown，
+     * 直接返回 JSON 会让「正常回答」和「反问」在传输上无法区分；代码块既好识别，
+     * 又不会破坏渲染。
+     *
+     * @return 解析出的 clarify 对象；没有或解析失败返回 null（当普通答案处理）
+     */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> detectClarify(Object answerRaw) {
+        if (!(answerRaw instanceof String text) || text.isBlank()) {
+            return null;
+        }
+        // 真机见过两种形态：① 正常的一个 ```clarify 块；
+        // ② 模型先吐一个**空** clarify 块、再吐一份 JSON（首个块解析为空 → 被当成普通答案）。
+        // 所以这里把所有围栏块都试一遍，再兜底"去掉围栏后整段解析"。
+        List<String> candidates = new ArrayList<>();
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("```(?:clarify|json)?\\s*([\\s\\S]*?)```")
+                .matcher(text);
+        while (m.find()) {
+            candidates.add(m.group(1));
+        }
+        candidates.add(text.replace("```clarify", "").replace("```json", "").replace("```", ""));
+        for (String candidate : candidates) {
+            String json = candidate == null ? "" : candidate.trim();
+            if (json.isEmpty() || !json.startsWith("{")) {
+                continue;
+            }
+            try {
+                Map<String, Object> clarify = MAPPER.readValue(json, Map.class);
+                if (clarify.get("question") != null) {
+                    return clarify;
+                }
+            } catch (Exception ignored) {
+                // 不是合法 JSON 就试下一个候选
+            }
+        }
+        return null;
     }
 
     /** 项目维度（按项目公平调度的输入）：作用域里给了唯一 project_id 就用它，否则归默认桶。 */

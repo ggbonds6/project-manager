@@ -140,4 +140,26 @@ public class DocRepository {
         }
         openSearchIndex.deleteStoredDoc(docId);
     }
+
+    /**
+     * 删除该文档在切片索引里的全部切片，返回删掉的条数（删除级联的<b>第一步</b>）。
+     *
+     * <p>为什么切片必须单独删、而且必须先删：{@code pm-ai-docs}（产物）与
+     * {@code pm-ai-chunks}（检索单元）是两个索引，只清前者会留下"检索得到、却回源不到"的
+     * 孤儿切片——它们照样进候选池，生成的引用在主系统里映射不到附件。
+     */
+    public int deleteChunks(String docId) {
+        if (!osDocsAvailable()) {
+            return 0;
+        }
+        return openSearchIndex.deleteDoc(docId);
+    }
+
+    /** 该文档在切片索引里的切片数（判"文档是否还存在"时与产物索引一并算）。 */
+    public long countChunks(String docId) {
+        if (!osDocsAvailable()) {
+            return 0;
+        }
+        return openSearchIndex.countChunks(docId);
+    }
 }

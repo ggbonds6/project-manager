@@ -51,7 +51,11 @@ public enum AiQueryEntity {
                             "FINAL_ACCEPT", "WARRANTY")),
                     f("status", "字符串", "付款状态", List.of("UNPAID", "PART", "PAID"))
             ),
-            "{\"filters\":{\"projectId\":12,\"status\":\"PAID\"},\"limit\":20}"),
+            "{\"filters\":{\"projectId\":12,\"status\":\"PAID\"},\"limit\":20}"
+            // 返回列（给模型的自述）：不写清"返回里有什么"，模型会把"没投影"误判成"库里没有"
+            + "；返回：paymentId/projectName/nodeCode/nodeName/planAmount/paidAmount/planDate/paidDate/"
+            + "status/contractId/contractName/vendorName/payMethod/handler/invoiceNo/voucherNo/"
+            + "payeeName/payeeBank/payeeAccount/remark"),
 
     PHASES("phases",
             fields(

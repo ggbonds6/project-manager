@@ -258,6 +258,80 @@ class PipelineRevTest {
         return new Fixture(settings, store, indexer);
     }
 
+    // ══════════════════════════════════════════════════════════════
+    // doc_id 确定性（无状态化 D 项，改造方案 §3.D）
+    // ══════════════════════════════════════════════════════════════
+
+    /*
+     * 为什么这四条必须钉住：doc_id 是"附件 ↔ 索引"的唯一连接点。
+     * 它是随机的 ⇒ 每次重解析都新建一份文档，旧切片永远留着（磁盘与检索结果双膨胀，
+     * 且问答会引用到同一份合同的旧版本内容）；它只看内容哈希 ⇒ 同一份文件挂到两个附件上
+     * 共用同一个文档，删其中一个附件会把另一个的索引一起删掉。
+     * 两种错法都不会报错，只会在数据里慢慢体现。
+     */
+
+    @Test
+    @DisplayName("doc_id 确定性：同附件 + 同内容 + 同版本 ⇒ 同 id（重解析切片数不增长）")
+    void docIdIsStableForSameAttachmentAndContent() {
+        AiSettings settings = new AiSettings();
+        PipelineRev.activate(settings);
+        try {
+            String first = PipelineRev.docIdOf("101", "abc123");
+            String again = PipelineRev.docIdOf("101", "abc123");
+            assertNotNull(first);
+            assertEquals(first, again);
+            assertEquals(16, first.length(), "doc_id 固定 16 位十六进制（索引 _id 与切片键都用它）");
+        } finally {
+            PipelineRev.reset();
+        }
+    }
+
+    @Test
+    @DisplayName("doc_id 含附件维度：同内容挂两个附件 ⇒ 不同 id（删一个不连带清另一个）")
+    void docIdIncludesAttachmentDimension() {
+        AiSettings settings = new AiSettings();
+        PipelineRev.activate(settings);
+        try {
+            assertNotEquals(PipelineRev.docIdOf("101", "abc123"), PipelineRev.docIdOf("102", "abc123"),
+                    "只按内容哈希会让两份附件共用一个文档，删除时互相牵连");
+        } finally {
+            PipelineRev.reset();
+        }
+    }
+
+    @Test
+    @DisplayName("doc_id 随 pipeline_rev 变化：版本变了 ⇒ 不与旧索引混用")
+    void docIdChangesWithPipelineRev() {
+        AiSettings settings = new AiSettings();
+        PipelineRev.activate(settings);
+        String before;
+        try {
+            before = PipelineRev.docIdOf("101", "abc123");
+        } finally {
+            PipelineRev.reset();
+        }
+
+        settings.getPipeline().setCleanRev(settings.getPipeline().getCleanRev() + 1);
+        PipelineRev.activate(settings);
+        try {
+            assertNotEquals(before, PipelineRev.docIdOf("101", "abc123"),
+                    "清洗/切分版本变化必须换 doc_id，否则新旧切片混在同一份文档下");
+        } finally {
+            PipelineRev.reset();
+        }
+    }
+
+    @Test
+    @DisplayName("无内容指纹 ⇒ null（不编造 doc_id，调用方按\"没有指纹\"降级）")
+    void docIdIsNullWithoutContentHash() {
+        assertNull(PipelineRev.docIdOf("101", null));
+        assertNull(PipelineRev.docIdOf("101", "   "));
+        assertNull(PipelineRev.docIdOf(null, null));
+        // 无附件维度的重载：可用，但前缀不同（不会与"附件 101"撞车）
+        assertNotNull(PipelineRev.docIdOf("abc123"));
+        assertNotEquals(PipelineRev.docIdOf("101", "abc123"), PipelineRev.docIdOf("abc123"));
+    }
+
     /** 本用例不真正向量化，只要一个能满足装配的替身。 */
     static final class CountingVec implements VecApi {
 

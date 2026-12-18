@@ -64,6 +64,12 @@ http.interceptors.response.use(
     if (status === 401) {
       message.error('登录已过期，请重新登录');
       gotoLogin();
+    } else if (status === 413) {
+      // 413 不是后端返回的（后端超限会给 code=400 + 明确文案），而是**入口网关**拦下的。
+      // 实测 app.lhim.com 网关单请求上限 ≈100MB（100MB 通过 / 110MB 被拒），
+      // 直连 nginx（10.254.208.86:8180）可到 500MB。默认的 "Request failed with status code 413"
+      // 对用户毫无信息量，这里直接给可执行的下一步。
+      message.error('文件超过当前入口网关上限（约 100MB）。可改用内网直连地址 http://10.254.208.86:8180 上传，或压缩/拆分后重试');
     } else {
       message.error(msg);
     }

@@ -1,9 +1,14 @@
 package com.pmgt.ai.common.config;
 
+import com.pmgt.ai.module.retrieval.DocMeta;
 import com.pmgt.ai.module.retrieval.DocMetaStore;
+import com.pmgt.ai.module.retrieval.OpenSearchIndex;
 import com.pmgt.ai.module.store.DocStore;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+
+import java.util.Collection;
+import java.util.Map;
 
 /**
  * 少量需要显式装配的 Bean。
@@ -20,9 +25,24 @@ public class BeansConfig {
         return DocStore.underWorkDir(settings.getWorkDir());
     }
 
-    /** 文档过滤元数据（`work/doc-meta.json`）：与 DocStore 同理，按 workDir 装配一次。 */
+    /**
+     * 文档过滤元数据：本地 {@code work/doc-meta.json} 作为<b>读缓存</b>，
+     * 真相取 OS 产物索引（多副本一致，见 {@link DocMetaStore#withRemote}）。
+     */
     @Bean
-    public DocMetaStore docMetaStore(AiSettings settings) {
-        return new DocMetaStore(settings.getWorkDir());
+    public DocMetaStore docMetaStore(AiSettings settings, OpenSearchIndex openSearchIndex) {
+        return new DocMetaStore(settings.getWorkDir())
+                .withRemote(new DocMetaStore.RemoteMetaSource() {
+                    @Override
+                    public DocMeta get(String docId) {
+                        return openSearchIndex.configured() ? openSearchIndex.getStoredDocMeta(docId) : null;
+                    }
+
+                    @Override
+                    public Map<String, DocMeta> getAll(Collection<String> docIds) {
+                        return openSearchIndex.configured()
+                                ? openSearchIndex.storedDocMetas(docIds) : Map.of();
+                    }
+                });
     }
 }

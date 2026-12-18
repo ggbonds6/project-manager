@@ -39,13 +39,16 @@ public class UploadTaskController {
             @RequestParam(name = "dpi", defaultValue = "0") int dpi,
             @RequestParam(name = "run_id", required = false) String runId,
             @RequestParam(name = "project_id", required = false) String projectId,
+            @RequestParam(name = "attachment_id", required = false) String attachmentId,
             @RequestParam(name = "task_key", required = false) String taskKey) {
         Path path = tempUploads.save(file);
-        // run_id / project_id 由主系统透传：前者是阶段上报的唯一合法标识（run-<taskId>），
-        // 后者是 L1 闸门"按项目公平调度"的维度。缺失时仍可解析，只是不上报、按默认桶排队。
+        // run_id / project_id / attachment_id 由主系统透传：run_id 是阶段上报的唯一合法标识
+        // （run-<taskId>），project_id 是 L1 闸门"按项目公平调度"的维度，
+        // attachment_id 是 doc_id 的归属维度（决定"同内容不同附件"能否各自独立）。
+        // 缺失时仍可解析，只是不上报 / 按默认桶排队 / doc_id 退化为"无归属"。
         UploadTask task = taskService.submit(
                 path, tempUploads.originalName(file), file.getSize(), dpi > 0 ? dpi : null,
-                projectId, taskKey, runId);
+                projectId, taskKey, runId, attachmentId);
         return ApiResponse.ok(task.toBrief());
     }
 

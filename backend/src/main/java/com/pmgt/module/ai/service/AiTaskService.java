@@ -157,6 +157,22 @@ public class AiTaskService {
         pipeline.decorateNewTask(task, action);
         taskMapper.insert(task);
 
+        // ★ 重新解析 = 替换（2026-11-05）：AI 侧每次解析都生成<b>新的</b> docId（UUID），
+        //   而下面这行 updateAttachmentIndex 会把 attachment.ai_doc_id 置空——旧 docId 从此
+        //   再也没有任何指向它的引用，它在 OS 里的产物与切片会永久留存（还带着项目/附件元数据，
+        //   照样能被召回，于是引用映射不到主系统附件，用户看到"出处已查不到对应附件"）。
+        //   所以必须在清空之前把旧文档删掉；删失败只 WARN（留 docId 便于运维 delete_by_query）。
+        String staleDocId = att.getAiDocId();
+        if (StringUtils.hasText(staleDocId)) {
+            try {
+                ai.deleteDocument(staleDocId);
+                log.info("[ai] 附件 {} 重新解析，已清理上一版 AI 文档 {}", attachmentId, staleDocId);
+            } catch (RuntimeException e) {
+                log.warn("[ai] 附件 {} 的上一版 AI 文档 {} 清理失败（它会成为孤儿切片，"
+                        + "可手工 delete_by_query doc_id）：{}", attachmentId, staleDocId, e.getMessage());
+            }
+        }
+
         // 先把附件标记为「解析中」：前端附件列表立刻能看到标签变化，
         // 不必等第一次对账（对账最短也要等用户下次轮询）
         updateAttachmentIndex(att.getId(), AiScopeResolver.STATUS_PARSING, null, null);
@@ -168,7 +184,9 @@ public class AiTaskService {
                     att.getFileName(), AiServiceClient.contentTypeOf(att.getFileName()), in,
                     // run_id 必须在这里给：AI 侧的五阶段/产物/终态上报只认 run-<taskId>，
                     // 自建 id 会被主系统 400 拒收（随后被 best-effort 吞掉 ⇒ 任务流一片空白）。
-                    AiPipelineKeys.runIdOf(task.getId()), task.getProjectId());
+                    // attachment_id 是 AI 侧 doc_id 的归属维度：不传就会退化成"纯内容哈希"，
+                    // 同一份文件挂两个附件时会共用文档，删一条连带清掉另一条的索引。
+                    AiPipelineKeys.runIdOf(task.getId()), task.getProjectId(), att.getId());
             task.setContentHash(AiPipelineKeys.digestHex(in));
             task.setAiTaskId(AiJson.nullableText(submitted, "task_id"));
             task.setStatus(translateStatus(AiJson.text(submitted, "status")));

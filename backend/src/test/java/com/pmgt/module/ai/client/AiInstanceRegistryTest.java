@@ -71,6 +71,28 @@ class AiInstanceRegistryTest {
     }
 
     @Test
+    void 顺序调用时两台轮流承接而不是全压第一台() {
+        AiInstanceRegistry registry = new AiInstanceRegistry(
+                props("http://a:8100,http://b:8100"));
+        // 真机事故：least-loaded 在"两台都空闲"时按列表顺序取，顺序 20 次实测 22:0 全压一台。
+        // in-flight 只在"有请求正在飞"时才有区分度，而本系统低并发是常态（人工点几次），
+        // 所以平手必须有裁决，否则第二台等于备机、§8.8 第 13 条的分布要求永远不达标。
+        int a = 0;
+        int b = 0;
+        for (int i = 0; i < 6; i++) {
+            String url = registry.acquire();
+            registry.release(url); // 逐个归还：每次进来时两台 in-flight 都是 0（纯平手场景）
+            if ("http://a:8100".equals(url)) {
+                a++;
+            } else if ("http://b:8100".equals(url)) {
+                b++;
+            }
+        }
+        assertEquals(3, a, "顺序调用应有一半落在 a");
+        assertEquals(3, b, "顺序调用应有一半落在 b（修复前这里是 6:0）");
+    }
+
+    @Test
     void 名额成对释放后inFlight归零() {
         AiInstanceRegistry registry = new AiInstanceRegistry(props("http://a:8100"));
         String url = registry.acquire();

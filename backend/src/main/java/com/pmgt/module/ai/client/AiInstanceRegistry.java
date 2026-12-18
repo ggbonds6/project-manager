@@ -40,6 +40,8 @@ public class AiInstanceRegistry {
     private final boolean multi;
     private final long downMillis;
     private final boolean roundRobin;
+    /** "最近一次被选中"的全局单调序号（不是时间戳：毫秒级撞车会让轮转退化成压一台）。 */
+    private final AtomicLong pickSeq = new AtomicLong();
 
     public AiInstanceRegistry(AiProperties props) {
         List<String> urls = props.effectiveBaseUrls();
@@ -91,8 +93,16 @@ public class AiInstanceRegistry {
                 if (inst.lastPicked.get() < best.lastPicked.get()) {
                     best = inst;
                 }
-            } else if (inst.inFlight.get() < best.inFlight.get()) {
-                best = inst;
+            } else {
+                int cur = inst.inFlight.get();
+                int ref = best.inFlight.get();
+                // in-flight 相等即"一样闲"。此时若还按列表顺序取，低并发（本系统真实形态：
+                // 几个经办人零星提几次问）下会永远选中第一台，第二台只在第一台"正在飞"时才接手，
+                // 实际退化成备机——真机实测顺序 20 次曾 22:0 全压一台。用"最久没被选过"做平手裁决：
+                // 低频时自然轮流，高频时 in-flight 仍然主导，两种形态都不会偏。
+                if (cur < ref || (cur == ref && inst.lastPicked.get() < best.lastPicked.get())) {
+                    best = inst;
+                }
             }
         }
         if (best == null) {
@@ -106,7 +116,9 @@ public class AiInstanceRegistry {
         }
         best.inFlight.incrementAndGet();
         best.requests.incrementAndGet();
-        best.lastPicked.set(now);
+        // 必须是"单调序号"而不是时间戳：同一毫秒内连发两次会让两个时间戳相等，
+        // 平手裁决又变回"按列表顺序"（实测 6 次顺序调用退回 5:1）
+        best.lastPicked.set(pickSeq.incrementAndGet());
         return best.url;
     }
 
@@ -186,7 +198,8 @@ public class AiInstanceRegistry {
         private final AtomicLong downUntil = new AtomicLong();
         private final AtomicLong requests = new AtomicLong();
         private final AtomicLong failures = new AtomicLong();
-        /** round-robin 用：上次被选中的时间戳（单调即可，不需要严格轮转）。 */
+        /** 上次被选中的全局单调序号（越小越久没被选）：round-robin 直接按它排序，
+         *  least-loaded 用它做"同样闲"时的平手裁决。 */
         private final AtomicLong lastPicked = new AtomicLong();
 
         private Instance(String url) {

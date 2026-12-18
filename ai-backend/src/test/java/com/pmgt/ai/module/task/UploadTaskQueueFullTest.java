@@ -1,6 +1,5 @@
 package com.pmgt.ai.module.task;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pmgt.ai.common.config.AiSettings;
 import com.pmgt.ai.common.web.ApiException;
 import com.pmgt.ai.module.store.DocStore;
@@ -52,7 +51,7 @@ class UploadTaskQueueFullTest {
     private UploadTaskService service(ThreadPoolTaskExecutor executor, SimpleMeterRegistry registry) {
         AiSettings settings = new AiSettings();
         settings.setWorkDir(tmp);
-        return new UploadTaskService(settings, new ObjectMapper(), null, null,
+        return new UploadTaskService(settings, null, null,
                 new DocStore(tmp.resolve("docs")), null, executor, registry);
     }
 

@@ -3,6 +3,8 @@ package com.pmgt.module.ai.service;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.pmgt.module.attach.entity.Attachment;
 import com.pmgt.module.attach.mapper.AttachmentMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.time.LocalDateTime;
@@ -22,7 +24,21 @@ import java.time.LocalDateTime;
 @Component
 public class AiAttachmentIndexWriter {
 
+    private static final Logger LOG = LoggerFactory.getLogger(AiAttachmentIndexWriter.class);
+
     private final AttachmentMapper attachmentMapper;
+
+    /**
+     * 合同要素抽取（V22）。**setter 注入 + 可空**：本类在大量单测里直接 new，
+     * 加构造参数会把那些测试全改一遍；而不注入时的行为就是"不触发抽取"，与改造前一致。
+     */
+    private com.pmgt.module.project.service.ContractExtractService contractExtractService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setContractExtractService(
+            com.pmgt.module.project.service.ContractExtractService contractExtractService) {
+        this.contractExtractService = contractExtractService;
+    }
 
     public AiAttachmentIndexWriter(AttachmentMapper attachmentMapper) {
         this.attachmentMapper = attachmentMapper;
@@ -59,6 +75,19 @@ public class AiAttachmentIndexWriter {
                     new LambdaUpdateWrapper<Attachment>()
                             .eq(Attachment::getId, attachmentId)
                             .set(Attachment::getAiIndexedAt, null));
+        }
+        // 解析成功（READY + docId）是"可以做合同抽取"的唯一信号。
+        // 必须挂在这里而不是 finish 回调：READY 有两个写入者（finish 与对账
+        // AiTaskService.applyRemote），只挂 finish 会漏掉"AI 服务先完成、主系统靠对账才发现"
+        // 这一大类（真机首跑就是这样：状态已 READY，抽取却从没触发）。
+        // 抽取本身异步且幂等（已存在 PENDING 建议则跳过），重复调用无副作用。
+        if (AiScopeResolver.STATUS_READY.equals(status) && docId != null && !docId.isBlank()) {
+            if (contractExtractService == null) {
+                LOG.warn("[attach-index] 附件 {} 已 READY，但合同抽取服务未注入（setter 未生效），跳过", attachmentId);
+            } else {
+                LOG.info("[attach-index] 附件 {} 已 READY，提交合同抽取检查（docId={}）", attachmentId, docId);
+                contractExtractService.triggerAfterParsed(attachmentId, docId);
+            }
         }
     }
 }

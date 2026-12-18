@@ -340,7 +340,7 @@ public class AiServiceClient {
     }
 
     /**
-     * 提交解析（<b>带流水线标识</b>，生产路径）。
+     * 提交解析（<b>带流水线标识</b>；不带附件归属，等价于调用下面的 6 参版本且 {@code attachmentId=null}）。
      *
      * <p>为什么要带 {@code run_id}：AI 侧的五阶段上报只认主系统的 {@code run-<taskId>}
      * （{@code AiPipelineRunLookup}）。不传的话 AI 会自建 {@code upload-<uuid>}，
@@ -351,6 +351,21 @@ public class AiServiceClient {
      */
     public Map<String, Object> submitParse(String filename, String contentType, InputStream content,
                                            String runId, Long projectId) {
+        return submitParse(filename, contentType, content, runId, projectId, null);
+    }
+
+    /**
+     * 提交解析（<b>带附件归属</b>，当前生产路径）。
+     *
+     * <p>为什么要把 {@code attachment_id} 传到 AI 侧：它决定 AI 侧 doc_id 的<b>归属维度</b>
+     * （{@code sha1(att:<id>|内容sha1|pipeline_rev)}）。doc_id 若只由内容哈希决定，
+     * 「同一份合同复印件挂在两个项目/两个附件下」会共用一个文档：
+     * ① {@code attachment.ai_doc_id} 只能指向一处，引用回填必然错挂；
+     * ② 重新解析/删除其中一条会连带清掉另一条的切片与产物，附件"突然搜不到了"。
+     * 这个事实只有主系统知道，所以必须显式下发。
+     */
+    public Map<String, Object> submitParse(String filename, String contentType, InputStream content,
+                                           String runId, Long projectId, Long attachmentId) {
         String safeName = filename == null || filename.isBlank() ? "file" : filename;
         MultipartBodyBuilder builder = new MultipartBodyBuilder();
         builder.part("file", new InputStreamResource(content) {
@@ -370,6 +385,9 @@ public class AiServiceClient {
         if (projectId != null) {
             builder.part("project_id", String.valueOf(projectId)).contentType(MediaType.TEXT_PLAIN);
         }
+        if (attachmentId != null) {
+            builder.part("attachment_id", String.valueOf(attachmentId)).contentType(MediaType.TEXT_PLAIN);
+        }
         MultiValueMap<String, org.springframework.http.HttpEntity<?>> parts = builder.build();
 
         // ⚠️ retryable=false：multipart 的 InputStream 已被消费，换台重发会传空文件
@@ -378,6 +396,67 @@ public class AiServiceClient {
                 .contentType(MediaType.MULTIPART_FORM_DATA)
                 .body(parts)
                 .retrieve())
+                .body(mapType())));
+    }
+
+    /**
+     * 合同要素抽取（{@code POST /analyze}）：把一份合同类附件交给 AI 侧做一次结构化抽取。
+     *
+     * <p>返回 {@code data} 段（含 {@code markdown} 与 {@code doc}/{@code llm} 元信息）。
+     * 提示词由调用方给（{@code instruction}），主系统只负责"抽什么字段"，
+     * 具体怎么问模型属于 AI 侧的实现细节——但反过来把字段映射放在 AI 侧，
+     * 主系统就失去了对"哪些字段能自动填"的控制权，也不利于审计。
+     *
+     * <p>⚠️ {@code retryable=false}：multipart 的 {@code InputStream} 已被消费，换台重发会传空文件。
+     * ⚠️ 走长超时（chat）：抽取是一次大模型调用，几秒到一两分钟。
+     */
+    public Map<String, Object> analyze(String filename, String contentType, InputStream content,
+                                       String instruction) {
+        String safeName = filename == null || filename.isBlank() ? "file" : filename;
+        MultipartBodyBuilder builder = new MultipartBodyBuilder();
+        builder.part("file", new InputStreamResource(content) {
+            @Override
+            public String getFilename() {
+                return safeName;
+            }
+
+            @Override
+            public long contentLength() {
+                return -1;
+            }
+        }).contentType(MediaType.parseMediaType(
+                contentType == null || contentType.isBlank() ? "application/octet-stream" : contentType));
+        if (instruction != null && !instruction.isBlank()) {
+            builder.part("instruction", instruction).contentType(MediaType.TEXT_PLAIN);
+        }
+        MultiValueMap<String, org.springframework.http.HttpEntity<?>> parts = builder.build();
+        return on("合同要素抽取", true, false, c -> dataObject("合同要素抽取", () -> statusHandler("合同要素抽取", c.post()
+                .uri("/analyze")
+                .contentType(MediaType.MULTIPART_FORM_DATA)
+                .body(parts)
+                .retrieve())
+                .body(mapType())));
+    }
+
+    /**
+     * 对**已解析文档**做抽取（{@code POST /documents/{docId}/extract}）—— 合同要素回填走这条。
+     *
+     * <p>为什么不用 {@link #analyze}：那条要把文件重新传一遍，AI 侧会把 OCR 再跑一次。
+     * 合同类附件在上传阶段已经解析过（全文+页码都已入库），为抽几个字段重跑 30 页扫描件的 OCR
+     * 完全是浪费（实测 1.3~1.7s/页）。这条只发 docId，AI 侧读已存文本，只剩一次大模型调用。
+     *
+     * <p>{@code retryable=true}：请求体只有 docId 与提示词，没有一次性流，换台重发是安全的。
+     */
+    public Map<String, Object> extractFromDoc(String docId, String instruction) {
+        org.springframework.util.LinkedMultiValueMap<String, String> form =
+                new org.springframework.util.LinkedMultiValueMap<>();
+        form.add("instruction", instruction == null ? "" : instruction);
+        return on("合同要素抽取", true, true, c -> dataObject("合同要素抽取", () -> statusHandler("合同要素抽取",
+                c.post()
+                        .uri("/documents/{docId}/extract", docId)
+                        .contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                        .body(form)
+                        .retrieve())
                 .body(mapType())));
     }
 

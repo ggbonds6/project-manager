@@ -30,6 +30,19 @@ public class AttachmentUploadTaskVO {
     /** 成功后关联的正式附件 id（前端据此刷新列表/预览） */
     private Long attachmentId;
     private Long uploadUserId;
+
+    /**
+     * 是否为"命中重复、复用已有附件"的结果（V25）。
+     *
+     * <p>为 true 时不会新建附件、也不会触发解析——前端应提示"该文件已存在，已复用"而不是轮询进度。
+     */
+    private Boolean reused;
+
+    /** 复用时命中的已有附件 id（与 {@link #reused} 同时出现） */
+    private Long reusedAttachmentId;
+
+    /** 复用时命中的附件上传时间，用于提示"已于某时上传" */
+    private String reusedUploadTime;
     private LocalDateTime createTime;
     private LocalDateTime finishTime;
 }

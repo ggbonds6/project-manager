@@ -2,12 +2,15 @@ package com.pmgt.module.ai.controller;
 
 import com.pmgt.common.api.R;
 import com.pmgt.common.exception.BizException;
+import com.pmgt.common.security.AuthContext;
 import com.pmgt.common.security.RequireRole;
 import com.pmgt.common.security.Role;
 import com.pmgt.module.ai.dto.AiAttachmentStatusVO;
 import com.pmgt.module.ai.dto.AiAskLogVO;
 import com.pmgt.module.ai.dto.AiChatRequest;
+import com.pmgt.module.ai.dto.AiChatResumeRequest;
 import com.pmgt.module.ai.dto.AiChatResponse;
+import com.pmgt.module.ai.dto.AiDraftVO;
 import com.pmgt.module.ai.dto.AiConversationVO;
 import com.pmgt.module.ai.dto.AiDocumentVO;
 import com.pmgt.module.ai.dto.AiHealthVO;
@@ -54,15 +57,18 @@ public class AiController {
     private final AiDocumentService documentService;
     private final AiTaskService taskService;
     private final AiChatService chatService;
+    private final com.pmgt.module.ai.draft.AiAgentDraftService draftService;
 
     public AiController(AiHealthService healthService,
                         AiDocumentService documentService,
                         AiTaskService taskService,
-                        AiChatService chatService) {
+                        AiChatService chatService,
+                        com.pmgt.module.ai.draft.AiAgentDraftService draftService) {
         this.healthService = healthService;
         this.documentService = documentService;
         this.taskService = taskService;
         this.chatService = chatService;
+        this.draftService = draftService;
     }
 
     // ── #1 服务自检（登录即可） ──────────────────────────────────────
@@ -146,6 +152,90 @@ public class AiController {
     @PostMapping("/chat")
     public R<AiChatResponse> chat(@Valid @RequestBody AiChatRequest request) {
         return R.ok(chatService.ask(request));
+    }
+
+    // ── #9b 澄清恢复（V24）：用户回答反问后继续同一轮 ────────────────
+    //
+    // 为什么单独一个端点而不是复用 /chat：resume 必须先把挂起轮次置为终态（防止重复消费），
+    // 再按同一会话继续；混进 /chat 会让"新问题"和"回答澄清"两条语义纠缠在一起。
+    @PostMapping("/chat/resume")
+    public R<AiChatResponse> resume(@RequestBody AiChatResumeRequest request) {
+        return R.ok(chatService.resume(request));
+    }
+
+
+    // ── #9c AI 草稿（V24）：起草 → Diff → 确认/拒绝 ─────────────────
+    //
+    // 为什么确认走独立端点而不是让 Agent 工具调：模型若能"确认自己的草稿"，
+    // 人工确认这道闸门就形同虚设。所以 confirm/reject **永不注册给模型**。
+
+    /** 草稿列表（默认只看本项目待确认的）。 */
+    @GetMapping("/drafts")
+    public R<List<AiDraftVO>> drafts(@RequestParam(required = false) Long projectId,
+                                     @RequestParam(required = false) String status,
+                                     @RequestParam(required = false, defaultValue = "30") Integer limit) {
+        return R.ok(draftService.list(projectId, status, limit == null ? 30 : limit));
+    }
+
+    /** 草稿详情（含逐字段 diff 与依据）。 */
+    @GetMapping("/drafts/{draftId}")
+    public R<AiDraftVO> draft(@PathVariable String draftId) {
+        return R.ok(draftService.get(draftId));
+    }
+
+    /**
+     * 创建草稿。正常由写工具调用；这个端点同时供前端联调与"人工预置草稿"。
+     *
+     * <p>注意：**创建草稿不改任何业务数据**，所以它对权限的要求低于 confirm（仍限 ADMIN/MANAGER）。
+     */
+    @RequireRole({Role.ADMIN, Role.MANAGER})
+    @PostMapping("/drafts")
+    @SuppressWarnings("unchecked")
+    public R<AiDraftVO> createDraft(@RequestBody Map<String, Object> body) {
+        AuthContext.Current current = AuthContext.get();
+        if (current == null) {
+            throw new BizException(401, "未登录");
+        }
+        Object action = body.get("action");
+        if (action == null) {
+            throw new BizException(400, "action 不能为空");
+        }
+        Long projectId = body.get("projectId") == null ? null : Long.valueOf(String.valueOf(body.get("projectId")));
+        Map<String, Object> payload = body.get("payload") instanceof Map<?, ?> m
+                ? new LinkedHashMap<>((Map<String, Object>) m) : Map.of();
+        Map<String, Object> evidence = body.get("evidence") instanceof Map<?, ?> e
+                ? new LinkedHashMap<>((Map<String, Object>) e) : Map.of();
+        Long userId = current.userId();
+        com.pmgt.module.ai.entity.AiAgentDraft draft = draftService.create(
+                body.get("agentKey") == null ? "pm" : String.valueOf(body.get("agentKey")),
+                body.get("conversationId") == null ? null : String.valueOf(body.get("conversationId")),
+                projectId, String.valueOf(action), payload, evidence, userId,
+                java.util.Set.of(current.role().name()));
+        return R.ok(draftService.get(draft.getDraftId()));
+    }
+
+    /** 确认并执行（幂等：同草稿重复确认只生效一次）。 */
+    @RequireRole({Role.ADMIN, Role.MANAGER})
+    @PostMapping("/drafts/{draftId}/confirm")
+    public R<AiDraftVO> confirmDraft(@PathVariable String draftId) {
+        AuthContext.Current current = AuthContext.get();
+        if (current == null) {
+            throw new BizException(401, "未登录");
+        }
+        return R.ok(draftService.confirm(draftId, current.userId(), java.util.Set.of(current.role().name())));
+    }
+
+    /** 拒绝（可带原因）。 */
+    @RequireRole({Role.ADMIN, Role.MANAGER})
+    @PostMapping("/drafts/{draftId}/reject")
+    public R<AiDraftVO> rejectDraft(@PathVariable String draftId,
+                                    @RequestBody(required = false) Map<String, Object> body) {
+        AuthContext.Current current = AuthContext.get();
+        if (current == null) {
+            throw new BizException(401, "未登录");
+        }
+        String reason = body == null || body.get("reason") == null ? null : String.valueOf(body.get("reason"));
+        return R.ok(draftService.reject(draftId, current.userId(), reason));
     }
 
     // ── #10 问答历史（V17）：当前用户自己的最近提问，倒序 ────────────

@@ -24,6 +24,7 @@ import {
   Tabs,
   Tag,
   Tooltip,
+  Typography,
   Avatar,
   message,
 } from 'antd';
@@ -45,6 +46,8 @@ import {
 import dayjs, { Dayjs } from 'dayjs';
 import { useNavigate, useLocation, useParams } from 'react-router-dom';
 import './flow.css';
+import { clearDocAttachmentCache } from '@/api/ai';
+import type { ContractSuggestion, ContractSuggestionField } from '@/types';
 import { attachmentApi, attachmentUrl, contractApi, divisionApi, paymentApi, projectApi } from '@/api/project';
 import AttachmentAiStatusTag from '@/components/ai/AttachmentAiStatusTag';
 import {
@@ -114,6 +117,25 @@ export default function ProjectDetailPage() {
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [payments, setPayments] = useState<PaymentItem[]>([]);
   const [contracts, setContracts] = useState<ContractItem[]>([]);
+  /**
+   * 合同要素抽取的「待确认建议」（V22）。
+   *
+   * 为什么不在上传后弹窗：解析是异步的（上传→排队→OCR→模型，可能几分钟），
+   * 用户早离开了。这里改为"进合同页看到待确认角标"，时间差不再是问题。
+   */
+  const [suggests, setSuggests] = useState<Record<number, ContractSuggestion[]>>({});
+  const [suggestModal, setSuggestModal] = useState<{
+    contractId: number;
+    suggestion: ContractSuggestion;
+    fields: ContractSuggestionField[];
+  } | null>(null);
+  const [pickedKeys, setPickedKeys] = useState<string[]>([]);
+  /** 「从 AI 解析加载」的加载态（一次大模型调用，5~15s，必须给反馈） */
+  const [extracting, setExtracting] = useState(false);
+  /** 项目级"待归属"建议（V23）：项目已有合同时，新传的合同文件不会自动建第二份，而是等认领 */
+  const [unassigned, setUnassigned] = useState<ContractSuggestion[]>([]);
+  /** 认领弹窗里选择的归属合同 */
+  const [assignContractId, setAssignContractId] = useState<number | null>(null);
   const [divisions, setDivisions] = useState<ProjectDivisionItem[]>([]);
   const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
   const [logs, setLogs] = useState<LogItem[]>([]);
@@ -138,12 +160,15 @@ export default function ProjectDetailPage() {
   const [submitting, setSubmitting] = useState(false);
 
   // 合同登记/编辑弹窗（资金区折叠面板 = 合同（父）→ 付款（子））
-  const { open: openContractModal, el: contractModalEl } = useFormModal();
+  const { open: openContractModal, el: contractModalEl, form: contractForm } = useFormModal();
   const openContractForm = (editing: ContractItem | null) => {
     openContractModal(
       editing ? `编辑合同：${editing.name}` : '登记本项目合同（每个项目独立签订）',
       [
-        { name: 'name', label: '合同名称', el: <Input placeholder="如：数据库一体机采购合同" />, rules: [{ required: true }] },
+        // ── ① 基本信息（谁、什么、哪份）────────────────────────────
+        // 分组依据是政府采购/IT 合同的惯例要素：主体、标的、金额、工期、质保、收款、验收。
+        // 20+ 字段平铺会让人抓不到重点，所以按"合同要素"分段（只改版式，不改数据）。
+        { section: '基本信息', name: 'name', label: '合同名称', el: <Input placeholder="如：数据库一体机采购合同" />, rules: [{ required: true }] },
         {
           name: 'contractType',
           label: '合同类型',
@@ -170,29 +195,28 @@ export default function ProjectDetailPage() {
         { name: 'partyA', label: '甲方（建设单位）', el: <Input placeholder="如：XX市卫生健康委员会" /> },
         { name: 'vendorName', label: '乙方（承接单位）', el: <Input placeholder="供应商 / 承接单位" /> },
         { name: 'vendorContact', label: '乙方联系人 / 电话', el: <Input /> },
-        {
-          name: 'contractAmount',
-          label: '合同金额(元)',
-          el: <InputNumber min={0} precision={2} style={{ width: '100%' }} />,
-          rules: [{ required: true, message: '请录入合同金额' }],
-        },
+
+        // ── ② 金额（最有审计价值的一组，集中放，便于互相校验）──────
+        { section: '金额', name: 'contractAmount', label: '合同金额(元)', el: <InputNumber min={0} precision={2} style={{ width: '100%' }} />, rules: [{ required: true, message: '请录入合同金额' }] },
         { name: 'bidAmount', label: '中标金额(元)', el: <InputNumber min={0} precision={2} style={{ width: '100%' }} /> },
         { name: 'changeAmount', label: '变更金额(元)', el: <InputNumber precision={2} style={{ width: '100%' }} /> },
         { name: 'settleAmount', label: '结算金额(元)', el: <InputNumber precision={2} style={{ width: '100%' }} /> },
         { name: 'warrantyAmount', label: '质保金(元)', el: <InputNumber precision={2} style={{ width: '100%' }} /> },
-        { name: 'signDate', label: '签订日期', el: <DatePicker style={{ width: '100%' }} /> },
+
+        // ── ③ 工期（签订/生效/起止，判断履约是否逾期靠这组）────────
+        { section: '工期', name: 'signDate', label: '签订日期', el: <DatePicker style={{ width: '100%' }} /> },
         { name: 'effectiveDate', label: '生效日期', el: <DatePicker style={{ width: '100%' }} /> },
         { name: 'startDate', label: '工期开始', el: <DatePicker style={{ width: '100%' }} /> },
         { name: 'endDate', label: '工期结束', el: <DatePicker style={{ width: '100%' }} /> },
-        { name: 'payeeName', label: '收款户名', el: <Input /> },
+
+        // ── ④ 质保与验收（政府项目重点核查项）──────────────────────
+        { section: '质保与验收', name: 'warrantyMonths', label: '质保期(月)', el: <InputNumber min={0} style={{ width: '100%' }} /> },
+        { name: 'acceptanceStandard', label: '验收标准', el: <Input.TextArea rows={2} placeholder="如：按招标文件及国家现行标准，由采购人组织专家验收" /> },
+
+        // ── ⑤ 收款与备注（付款凭证核对靠这组；合同账户可能中途变更）──
+        { section: '收款与备注', name: 'payeeName', label: '收款户名', el: <Input /> },
         { name: 'payeeBank', label: '收款开户行', el: <Input /> },
         { name: 'payeeAccount', label: '收款账号', el: <Input /> },
-        {
-          name: 'acceptanceStandard',
-          label: '验收标准',
-          el: <Input.TextArea rows={2} placeholder="如：按招标文件及国家现行标准，由采购人组织专家验收" />,
-        },
-        { name: 'warrantyMonths', label: '质保期(月)', el: <InputNumber min={0} style={{ width: '100%' }} /> },
         { name: 'scopeRemark', label: '范围说明', el: <Input.TextArea rows={2} /> },
         { name: 'remark', label: '备注', el: <Input.TextArea rows={2} /> },
       ],
@@ -264,6 +288,59 @@ export default function ProjectDetailPage() {
         reload();
       },
       800,
+      (
+        <Alert
+          type="info"
+          showIcon
+          message={editing?.id ? '可以从已解析的合同附件自动填充' : '可以从本项目已解析的附件自动生成合同信息'}
+          description={editing?.id
+            ? '用 AI 抽取该合同下已解析完成的附件（合同正本 / 补充协议 / 中标通知书等），结果只填进表单，保存前你仍可修改。'
+            : '用 AI 抽取本项目下已解析完成的合同类附件（合同正本 / 中标通知书 / 补充协议等），填好后保存即建立合同。'}
+          action={
+            <Button
+              size="small"
+              type="primary"
+              ghost
+              loading={extracting}
+              onClick={async () => {
+                try {
+                  setExtracting(true);
+                  // 新建时还没有合同 id → 走项目维度（取本项目已解析的合同类附件）
+                  const r = editing?.id
+                    ? await contractApi.extractPreview(editing.id)
+                    : await contractApi.projectExtractPreview(id as string);
+                  const money = new Set(['contractAmount', 'bidAmount', 'changeAmount', 'settleAmount', 'warrantyAmount']);
+                  const dates = new Set(['signDate', 'effectiveDate', 'startDate', 'endDate']);
+                  const patch: Record<string, unknown> = {};
+                  for (const f of r.fields) {
+                    if (money.has(f.key) || f.key === 'warrantyMonths') {
+                      const n = Number(f.newValue);
+                      if (Number.isFinite(n)) patch[f.key] = n;
+                    } else if (dates.has(f.key)) {
+                      const d2 = dayjs(f.newValue);
+                      if (d2.isValid()) patch[f.key] = d2;
+                    } else {
+                      patch[f.key] = f.newValue;
+                    }
+                  }
+                  if (!Object.keys(patch).length) {
+                    message.info('没有可填充的新字段（抽取值与现值一致）');
+                    return;
+                  }
+                  contractForm.setFieldsValue(patch);
+                  message.success(`已从「${r.filename}」填充 ${Object.keys(patch).length} 个字段，请核对后保存`);
+                } catch (e) {
+                  // 错误提示由请求层统一弹（含"还没有解析完成的附件"这类可操作原因）
+                } finally {
+                  setExtracting(false);
+                }
+              }}
+            >
+              从 AI 解析加载
+            </Button>
+          }
+        />
+      ),
     );
   };
 
@@ -423,6 +500,20 @@ export default function ProjectDetailPage() {
       setDetail(d);
       setPayments(ps);
       setContracts(cs);
+      // 待确认建议：每份合同一次，份数很少（1~5），比"再加一个批量接口"更省事
+      void Promise.all(
+        cs.map((c) =>
+          contractApi
+            .suggestions(c.id!)
+            .then((list) => [c.id!, list] as const)
+            .catch(() => [c.id!, []] as const),
+        ),
+      ).then((pairs) => setSuggests(Object.fromEntries(pairs)));
+      // 项目级待归属建议（合同不存在/已有多份时产生）
+      void contractApi
+        .projectSuggestions(id)
+        .then(setUnassigned)
+        .catch(() => setUnassigned([]));
       setDivisions(dv);
       setAttachments(as);
       setLogs(ls);
@@ -486,7 +577,9 @@ export default function ProjectDetailPage() {
       if (a.bizType === 'PROJECT_PHASE') {
         key = `PHASE:${a.bizId}`;
         kind = 'PHASE';
-        title = `阶段：${a.phaseName || '未知阶段'}`;
+        // phaseName 来自后端按"本项目阶段"匹配；匹配不到说明附件指向的阶段已删除/不属于本项目
+        // （重灌演示数据后旧附件仍指着老阶段 id 就会这样），如实说明而不是只写"未知阶段"
+        title = `阶段：${a.phaseName || '未匹配（阶段可能已删除）'}`;
         phaseName = a.phaseName || undefined;
       } else if (a.bizType === 'PAYMENT') {
         const pay = payments.find((pr) => pr.id === a.bizId);
@@ -659,13 +752,25 @@ export default function ProjectDetailPage() {
   useEffect(() => {
     if (!id) return;
     const params = new URLSearchParams(location.search);
-    const aid = params.get(AI_PREVIEW_ATTACHMENT_PARAM);
+    const raw = params.get(AI_PREVIEW_ATTACHMENT_PARAM);
+    /*
+     * 没有这个参数就直接 return —— 这一行是必须的，不是"优化"。
+     *
+     * 2026-11-06 线上问题：本 effect 原先**无条件**往下走，没参数时 `params.get()` 返回 null，
+     * `Number(null)` 得到 **0**，而 `0 ?? null` 仍然是 0、`!0` 又是 true，于是调用方判定
+     * "三个标识全空"，**每打开一个项目详情页就弹一次**「这条引用没有可定位的附件标识」。
+     * 用户看到的现象像是"AI 引用坏了"，实际与引用、附件、解析全都无关，纯前端空参数没挡住。
+     * 所以这里既要先判空，也要把非法值过滤掉（`abc`、0、负数都不是合法附件 id）。
+     */
+    if (!raw) return;
+    const aid = Number(raw);
+    if (!Number.isFinite(aid) || aid <= 0) return;
     // 已处理标记带上项目 id：从 AI 跳到项目 B、再跳到项目 C 时参数值相同也要各弹一次
     const handledKey = `${id}:${aid}`;
     if (handledPreviewRef.current === handledKey) return;
     handledPreviewRef.current = handledKey;
     void aiPreview.open({
-      attachmentId: Number(aid),
+      attachmentId: aid,
       filename: params.get(AI_PREVIEW_FILENAME_PARAM),
     });
     // aiPreview.open 每次渲染都是新引用，故不进依赖：这里只在 URL 参数变化时执行一次
@@ -1709,6 +1814,33 @@ export default function ProjectDetailPage() {
         </span>
       </div>
 
+      {unassigned.length ? (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 10 }}
+          message={`有 ${unassigned.length} 项从附件解析出的合同信息尚未归属合同`}
+          description="项目里已有合同，为避免重复建档，这几项没有自动写入。请点右侧按钮指定归属合同（也可先登记新合同再回来认领）。"
+          action={
+            <Button
+              size="small"
+              onClick={() => {
+                const first = unassigned[0];
+                setSuggestModal({
+                  contractId: 0,
+                  suggestion: first,
+                  fields: JSON.parse(first.fieldsJson || '[]') as ContractSuggestionField[],
+                });
+                setPickedKeys((JSON.parse(first.fieldsJson || '[]') as ContractSuggestionField[]).map((f) => f.key));
+                setAssignContractId(contracts.length === 1 ? contracts[0].id! : null);
+              }}
+            >
+              去归属
+            </Button>
+          }
+        />
+      ) : null}
+
       {contracts.length === 0 ? (
         <Empty description="尚未登记合同" />
       ) : (
@@ -1744,6 +1876,25 @@ export default function ProjectDetailPage() {
                   <Tag color={cAtts.length ? 'blue' : 'default'} style={{ marginInlineEnd: 0 }}>
                     附件 {cAtts.length}
                   </Tag>
+                  {suggests[c.id!]?.length ? (
+                    // 待确认角标：解析完成后自动出现。点它不会展开/收起折叠面板（stopPropagation）
+                    <Tag
+                      color="gold"
+                      style={{ cursor: 'pointer', marginInlineEnd: 0 }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const first = suggests[c.id!][0];
+                        setSuggestModal({
+                          contractId: c.id!,
+                          suggestion: first,
+                          fields: JSON.parse(first.fieldsJson || '[]') as ContractSuggestionField[],
+                        });
+                        setPickedKeys((JSON.parse(first.fieldsJson || '[]') as ContractSuggestionField[]).map((f) => f.key));
+                      }}
+                    >
+                      待确认 {suggests[c.id!].length} 项合同信息
+                    </Tag>
+                  ) : null}
                 </Space>
               ),
               extra: canManagePay ? (
@@ -2275,10 +2426,14 @@ export default function ProjectDetailPage() {
                                 onClick={() => {
                                   Modal.confirm({
                                     title: '删除附件',
-                                    content: `确定删除「${a.fileName}」吗？将做逻辑删除保留文件。`,
+                                    // 2026-11-06：删除已是全链路清理（文件、AI 索引、解析历史一起删），
+                                    // 旧文案"保留文件"与实际行为不符，会让人以为还能找回。
+                                    content: `确定删除「${a.fileName}」吗？文件、解析产物与检索索引将一并清除，且不可恢复。`,
                                     okButtonProps: { danger: true },
                                     onOk: async () => {
                                       await attachmentApi.remove(a.id);
+                                      // docId → attachmentId 的映射缓存必须失效，否则引用还会跳到已删附件
+                                      clearDocAttachmentCache();
                                       reload();
                                     },
                                   });
@@ -2484,16 +2639,17 @@ export default function ProjectDetailPage() {
         activeKey={activeTab}
         onChange={setActiveTab}
         items={[
-          ...(isContainer
-            ? []
-            : [{ key: 'phases', label: '流程进展', children: phaseContent }]),
+          // 流程进展**总是**显示：总项目也可能有自己的阶段（线上 66 就有 11 个阶段 +
+          // 挂在阶段上的合同附件）。按"容器"一刀切隐藏，用户看到的是"页签凭空少了一个"，
+          // 而阶段数据其实存在。没有阶段时组件本身已渲染「暂无阶段」，不需要靠隐藏兜底。
+          { key: 'phases', label: '流程进展', children: phaseContent },
           { key: 'info', label: '项目信息', children: infoContent },
           ...(isContainer
             ? [{ key: 'children', label: `子项目（${children.length}）`, children: childrenTabContent }]
             : []),
-          ...(isContainer
-            ? []
-            : [{ key: 'fund', label: '资金情况', children: fundContent }]),
+          // 资金情况对总项目**同样必要**：合同与付款就挂在总项目上（66 有 1 份合同 / 4 笔付款），
+          // 隐藏它会让"钱"在总项目视角彻底不可见——用户看到的就是"页签少了一个"。
+          { key: 'fund', label: '资金情况', children: fundContent },
           {
             key: 'contracts',
             label: `合同管理（${contracts.length}）`,
@@ -2529,6 +2685,120 @@ export default function ProjectDetailPage() {
         onOk={onPhaseSaved}
         onCancel={() => setPhaseModal({ open: false, phase: null })}
       />
+        {/* 合同信息待确认（V22）：解析是异步的，所以不做"上传后弹窗"，改为进合同页确认 */}
+        <Modal
+          open={!!suggestModal}
+          title="确认从附件解析出的合同信息"
+          width={760}
+          okText="保存勾选项"
+          cancelText="稍后"
+          onCancel={() => setSuggestModal(null)}
+          onOk={async () => {
+            if (!suggestModal) return;
+            if (!pickedKeys.length) {
+              message.warning('请至少勾选一项');
+              return;
+            }
+            // contractId=0 表示"项目级待归属"：必须先选一份合同
+            if (!suggestModal.suggestion.contractId) {
+              if (!assignContractId) {
+                message.warning('请先选择归属合同');
+                return;
+              }
+              const r2 = await contractApi.applyProjectSuggestion(
+                id as string,
+                suggestModal.suggestion.id,
+                assignContractId,
+                pickedKeys,
+              );
+              message.success(`已写入 ${r2.applied} 个字段`);
+              setSuggestModal(null);
+              reload();
+              return;
+            }
+            const r = await contractApi.applySuggestion(
+              suggestModal.contractId,
+              suggestModal.suggestion.id,
+              pickedKeys,
+            );
+            message.success(`已写入 ${r.applied} 个字段`);
+            setSuggestModal(null);
+            reload();
+          }}
+          footer={(_, { OkBtn, CancelBtn }) => (
+            <Space>
+              <Button
+                danger
+                onClick={async () => {
+                  if (!suggestModal) return;
+                  await contractApi.rejectSuggestion(suggestModal.contractId, suggestModal.suggestion.id);
+                  message.success('已忽略本次解析结果');
+                  setSuggestModal(null);
+                  reload();
+                }}
+              >
+                全部忽略
+              </Button>
+              <CancelBtn />
+              <OkBtn />
+            </Space>
+          )}
+        >
+          {suggestModal ? (
+            <Space direction="vertical" style={{ width: '100%' }} size={10}>
+              <Alert
+                type="info"
+                showIcon
+                message={suggestModal.suggestion.sourceNote || '来自附件解析'}
+                description="解析结果只作建议，勾选并保存后才会写入合同；现值与解析值不一致的请重点核对金额与日期。"
+              />
+              {!suggestModal.suggestion.contractId ? (
+                <Space>
+                  <span style={{ fontSize: 13 }}>归属合同：</span>
+                  <Select
+                    style={{ width: 360 }}
+                    placeholder="选择本合同信息应写入哪份合同"
+                    value={assignContractId ?? undefined}
+                    onChange={setAssignContractId}
+                    options={contracts.map((c) => ({
+                      value: c.id!,
+                      label: c.name + (c.contractNo ? `（${c.contractNo}）` : ''),
+                    }))}
+                  />
+                </Space>
+              ) : null}
+              <Table
+                size="small"
+                rowKey="key"
+                pagination={false}
+                dataSource={suggestModal.fields}
+                rowSelection={{
+                  selectedRowKeys: pickedKeys,
+                  onChange: (keys) => setPickedKeys(keys as string[]),
+                }}
+                columns={[
+                  { title: '字段', dataIndex: 'label', width: 130 },
+                  {
+                    title: '现值',
+                    dataIndex: 'oldValue',
+                    render: (v: string) => (v ? v : <Typography.Text type="secondary">未填写</Typography.Text>),
+                  },
+                  {
+                    title: '解析值',
+                    dataIndex: 'newValue',
+                    render: (v: string, r: ContractSuggestionField) =>
+                      r.oldValue && r.oldValue !== v ? (
+                        <Typography.Text strong type="warning">{v}</Typography.Text>
+                      ) : (
+                        <Typography.Text strong>{v}</Typography.Text>
+                      ),
+                  },
+                ]}
+              />
+            </Space>
+          ) : null}
+        </Modal>
+
       {upload && (
         <AttachmentUploadModal
           open={upload.open}

@@ -9,6 +9,8 @@ export interface UploadStartParams {
   bizId: number;
   attachType?: string;
   file: File;
+  /** reuse（默认）= 命中同内容文件时复用；new = 仍然上传一份 */
+  dedupe?: 'reuse' | 'new';
 }
 
 /** 正在「传输到服务器」阶段的状态（此时还没有任务 id，进度来自 axios onUploadProgress） */
@@ -25,7 +27,8 @@ interface UploadTaskState {
   transfer: TransferState | null;
   /** 进行中（PENDING/UPLOADING）任务数，用于按钮角标 */
   activeCount: number;
-  startUpload: (p: UploadStartParams) => Promise<void>;
+  /** 返回受理结果：`reused=true` 表示命中已有附件、没有新建任务 */
+  startUpload: (p: UploadStartParams) => Promise<UploadTaskItem>;
   refresh: () => Promise<void>;
 }
 
@@ -35,7 +38,7 @@ const Ctx = createContext<UploadTaskState>({
   tasks: [],
   transfer: null,
   activeCount: 0,
-  startUpload: async () => {},
+  startUpload: async () => Promise.reject(new Error('上传上下文尚未初始化')),
   refresh: async () => {},
 });
 
@@ -98,10 +101,17 @@ export function UploadTaskProvider({ children }: { children: ReactNode }) {
           setTransfer({ name: p.file.name, pct });
         });
         setTransfer(null);
+        if (t.reused) {
+          // 命中重复：没有新任务，也不需要解析。**不能**塞进任务列表——
+          // 那会凭空多出一条"已完成"的假任务，用户以为又传了一份。
+          await refresh();
+          return t;
+        }
         // 立刻并入列表（不等轮询），并标记有进行中任务以便开启轮询
         setTasks((prev) => [t, ...prev.filter((x) => x.id !== t.id)]);
         activeRef.current = true;
         void refresh();
+        return t;
       } catch (e) {
         setTransfer(null);
         throw e;

@@ -99,6 +99,13 @@ public class AiHealthService {
         Map<String, Object> config = AiJson.asMap(body.get("config"));
         vo.setVectorBackend(AiJson.nullableText(config, "vec_backend"));
 
+        // 模型自述（2026-11-06）：AI 侧 /health 增了 model 块；老版本 AI 服务没有它 → 保持 null，
+        // 前端显示"未上报"而不是编一个模型名。
+        Map<String, Object> model = AiJson.asMap(body.get("model"));
+        vo.setChatModel(AiJson.nullableText(model, "chat"));
+        Object maxChars = model.get("max_input_chars");
+        vo.setMaxInputChars(maxChars instanceof Number n ? n.intValue() : null);
+
         AiHealthVO.Models models = new AiHealthVO.Models();
         models.setOcr(ocrOk);
         if (deep) {

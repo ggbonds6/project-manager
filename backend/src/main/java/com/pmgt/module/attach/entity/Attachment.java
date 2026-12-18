@@ -29,6 +29,14 @@ public class Attachment implements Serializable {
     private String filePath;
     private Long fileSize;
     private String fileExt;
+    /**
+     * 内容指纹（SHA-1 十六进制，V25）：用于**同项目内**重复上传判定。
+     *
+     * <p>只做"是否同一份文件"的判断依据，不参与 docId 计算——docId 仍带 attachmentId，
+     * 否则两个附件共用文档会互相拖累（删一个连带清空另一个的索引）。
+     */
+    private String contentSha1;
+
     private Long uploadUserId;
     private LocalDateTime uploadTime;
 

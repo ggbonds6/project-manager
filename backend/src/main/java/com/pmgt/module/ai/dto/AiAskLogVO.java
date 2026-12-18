@@ -52,6 +52,14 @@ public class AiAskLogVO {
     /** 来自系统数据的条目（V21）：与附件引用互证。null = 未留存。 */
     private List<AiSystemDataVO> systemData;
 
+    /**
+     * 作用域 doc_id 完整值（V26，CLOB）——审计事实源。
+     * 优先读它；存量数据为 null 时回退到 doc_ids 列（V26 前该列即全量）。
+     */
+    private String docIdsFull;
+    /** 作用域附件 id 完整值（V26，CLOB）；存量数据为 null 时回退到 attachmentIds 列。 */
+    private String attachmentIdsFull;
+
     public static AiAskLogVO from(AiAskLog log) {
         AiAskLogVO vo = new AiAskLogVO();
         vo.setId(log.getId());
@@ -60,6 +68,10 @@ public class AiAskLogVO {
         vo.setAnswerDigest(log.getAnswerDigest());
         vo.setProjectId(log.getProjectId());
         vo.setAttachmentIds(log.getAttachmentIds());
+        // V26：完整值优先；存量行 full 列为 null 时回退旧列（那时旧列未截断、即全量）。
+        vo.setDocIdsFull(log.getDocIdsFull() != null ? log.getDocIdsFull() : log.getDocIds());
+        vo.setAttachmentIdsFull(log.getAttachmentIdsFull() != null
+                ? log.getAttachmentIdsFull() : log.getAttachmentIds());
         vo.setCitedCount(log.getCitedCount());
         vo.setElapsedMs(log.getElapsedMs());
         vo.setDegraded(log.getDegraded());

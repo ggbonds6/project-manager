@@ -29,11 +29,12 @@ import {
   SendOutlined,
 } from '@ant-design/icons';
 import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { aiApi } from '@/api/ai';
 import AiScopePicker, { AiScopeState } from '@/components/ai/AiScopePicker';
 import CitationTraceDrawer from '@/components/ai/CitationTraceDrawer';
 import { useAttachmentPreview } from '@/components/ai/useAttachmentPreview';
-import { AiAskLogItem, AiChatAnswer, AiCitation, AiConversationItem, AiSystemDatum } from '@/types/ai';
+import { AiAskLogItem, AiChatAnswer, AiCitation, AiClarify, AiConversationItem, AiSystemDatum } from '@/types/ai';
 import { fmtDateTime } from '@/utils/format';
 
 /** 会话内的一条消息（不引状态管理库，符合 §10「对话流用 useState 局部状态」） */
@@ -45,6 +46,15 @@ export interface AiChatMessage {
   answer?: AiChatAnswer;
   /** 仅 AI 消息：请求失败原因（与"未找到"是两回事） */
   error?: string;
+  /**
+   * 仅 AI 消息：模型需要澄清时的问题卡片（V24）。
+   *
+   * <p>为什么挂在消息上而不是全局 state：一条历史消息要能回看"当时问过什么"，
+   * 而且同一会话里可能连续出现多次澄清，用全局状态会被后一次覆盖。
+   */
+  clarify?: AiClarify & { turnId: string };
+  /** 该澄清是否已回答（回答后卡片置灰，不重复提交） */
+  clarifyAnswered?: boolean;
 }
 
 /** 外部驱动面板打开某个会话：`nonce` 变化即触发一次（同一个 id 重复点击也能重新加载） */
@@ -65,6 +75,13 @@ interface Props {
    * 只影响外壳，不影响消息渲染与引用/溯源逻辑。
    */
   layout?: 'panel' | 'workbench';
+  /**
+   * 上报当前对话规模（轮数 / 字符数），供外层渲染「上下文占用」。
+   *
+   * <p>为什么由内核上报而不是外层自己算：消息只存在内核里（工作台把内核当黑盒用），
+   * 外层拿不到；与其把消息状态提升（会牵动发送/引用/恢复等一堆逻辑），不如留一个只读出口。
+   */
+  onStats?: (stats: { turns: number; chars: number }) => void;
   /** 外部驱动打开某会话（左栏点击）；不传表示不由外部接管 */
   threadRequest?: AiThreadRequest | null;
   /** 当前会话变化时通知外部（左栏据此高亮） */
@@ -90,6 +107,7 @@ export default function AiChatPanel({
   height,
   layout = 'panel',
   threadRequest,
+  onStats,
   onConversationChange,
 }: Props) {
   const isWorkbench = layout === 'workbench';
@@ -103,6 +121,12 @@ export default function AiChatPanel({
   const [sending, setSending] = useState(false);
   /** 会话 id 由后端返回，继续提问时带上（P0 后端可忽略，但不影响契约） */
   const [conversationId, setConversationId] = useState<string | null>(null);
+  /**
+   * 会话粘性（2026-11-06）：conversationId 原先只活在组件内存里，关掉悬浮窗/刷新页面就丢了，
+   * 用户看到的就是"每次对话都是新的、没有上下文"。这里按"范围"把它存进 localStorage，
+   * 重新打开同一范围时自动接上上一轮（消息也从服务端拉回来，不是空面板）。
+   */
+  const convStorageKey = `pm.ai.conv.${scopeKey ?? 'all'}`;
   /** 正在解析附件 id 的引用 key（防止连点重复触发映射请求） */
   const [openingKey, setOpeningKey] = useState<string | null>(null);
   /** 溯源抽屉：当前要溯源的那条引用（null = 关闭） */
@@ -172,6 +196,26 @@ export default function AiChatPanel({
     void openThread(threadRequest.conversationId);
   }, [threadRequest, openThread]);
 
+  // 首次挂载：接上该范围上次的会话（只尝试一次；失败就当没有，不影响新对话）
+  const restoredRef = useRef(false);
+  useEffect(() => {
+    if (restoredRef.current) {
+      return;
+    }
+    restoredRef.current = true;
+    const saved = localStorage.getItem(convStorageKey);
+    if (saved) {
+      void openThread(saved).catch(() => localStorage.removeItem(convStorageKey));
+    }
+  }, [convStorageKey, openThread]);
+
+  // 会话 id 变化即落盘（只存非空；清空动作里显式删）
+  useEffect(() => {
+    if (conversationId) {
+      localStorage.setItem(convStorageKey, conversationId);
+    }
+  }, [conversationId, convStorageKey]);
+
   // 会话变化通知外部（左栏据此高亮当前线程）
   useEffect(() => {
     onConversationChange?.(conversationId);
@@ -187,8 +231,19 @@ export default function AiChatPanel({
     setConversationId(null);
     setInput('');
     // 静默清空会让用户以为"对话丢了"，明确告知原因
+    localStorage.removeItem(convStorageKey);
     void message.info('提问范围已变化，已清空当前会话避免引用与范围不一致');
   }, [scopeKey, message]);
+
+  // 上报对话规模（上下文占用）——只在消息变化时算，避免每次渲染都 setState
+  useEffect(() => {
+    if (!onStats) {
+      return;
+    }
+    const chars = messages.reduce((sum, m) => sum + (m.text ? m.text.length : 0), 0);
+    const turns = messages.filter((m) => m.role === 'user').length;
+    onStats({ turns, chars });
+  }, [messages, onStats]);
 
   // 新消息后滚到底部（对话流最常见的可用性细节）
   useEffect(() => {
@@ -211,9 +266,20 @@ export default function AiChatPanel({
         conversationId,
       });
       if (res.conversationId) setConversationId(res.conversationId);
+      // 反问：这一轮模型没有给答案，而是给出结构化问题。
+      // 消息正文留空（不渲染那段 JSON），由 clarify 卡片负责交互。
+      const needInput = res.status === 'NEED_INPUT' && res.clarify && res.turnId;
       setMessages((prev) => [
         ...prev,
-        { id: `a-${Date.now()}`, role: 'ai', text: res.answer || '', answer: res },
+        {
+          id: `a-${Date.now()}`,
+          role: 'ai',
+          text: needInput ? '' : res.answer || '',
+          answer: res,
+          clarify: needInput
+            ? { ...(res.clarify as AiClarify), turnId: res.turnId as string }
+            : undefined,
+        },
       ]);
     } catch (e) {
       // 请求失败 = 服务/网络/权限问题，明确区别于"未找到"
@@ -259,9 +325,65 @@ export default function AiChatPanel({
     [preview],
   );
 
+  /**
+   * 回答澄清（V24）：把选项/自由输入交回，继续同一轮。
+   *
+   * <p>先落一条用户消息（用户要看到自己选了什么），再把卡片的 answered 置真，
+   * 避免重复点击；失败时保留卡片可重试。
+   */
+  const answerClarify = useCallback(
+    async (msgId: string, turnId: string, payload: { optionKey?: string; answerText?: string; label: string }) => {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === msgId ? { ...m, clarifyAnswered: true } : m)),
+      );
+      setMessages((prev) => [
+        ...prev,
+        { id: `u-${Date.now()}`, role: 'user', text: payload.label },
+      ]);
+      setSending(true);
+      try {
+        const res = await aiApi.resumeChat({
+          turnId,
+          conversationId,
+          optionKey: payload.optionKey,
+          answerText: payload.answerText,
+        });
+        if (res.conversationId) setConversationId(res.conversationId);
+        const needInput = res.status === 'NEED_INPUT' && res.clarify && res.turnId;
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `a-${Date.now()}`,
+            role: 'ai',
+            text: needInput ? '' : res.answer || '',
+            answer: res,
+            clarify: needInput
+              ? { ...(res.clarify as AiClarify), turnId: res.turnId as string }
+              : undefined,
+          },
+        ]);
+      } catch (e) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `e-${Date.now()}`,
+            role: 'ai',
+            text: '',
+            error: e instanceof Error ? e.message : '提交澄清失败',
+          },
+        ]);
+      } finally {
+        setSending(false);
+      }
+    },
+    [conversationId],
+  );
+
   const clear = () => {
     setMessages([WELCOME]);
     setConversationId(null);
+    // 显式删掉"当前会话"，否则下次打开又会接回来（清空的意义就没了）
+    localStorage.removeItem(convStorageKey);
   };
 
   /**
@@ -403,8 +525,9 @@ export default function AiChatPanel({
         style={{
           flex: 1,
           overflow: 'auto',
-          padding: isWorkbench ? '16px 20px' : 12,
+          padding: isWorkbench ? '24px 20px 32px' : 12,
           background: isWorkbench ? '#fff' : '#fafbfc',
+          scrollBehavior: 'smooth',
         }}
       >
         {/* 工作台里消息区限宽居中：满屏宽的一行字在实际 27 寸屏上没法读 */}
@@ -417,6 +540,7 @@ export default function AiChatPanel({
               onCitationClick={openCitation}
               onCitationTrace={openTrace}
               openingKey={openingKey}
+              onClarifyAnswer={(msgId, turnId, payload) => void answerClarify(msgId, turnId, payload)}
             />
           ))}
           {sending ? (
@@ -633,7 +757,7 @@ export default function AiChatPanel({
                 <div>
                   {row.answer ? (
                     <div className="ai-md">
-                      <ReactMarkdown>{row.answer}</ReactMarkdown>
+                      <div className="md-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{row.answer}</ReactMarkdown></div>
                     </div>
                   ) : (
                     <Typography.Text type="secondary">
@@ -679,6 +803,75 @@ const AI_TOOL_NAME_TEXT: Record<string, string> = {
   read_page: '读取原文页',
   calculate: '计算',
 };
+
+/**
+ * 反问卡片（V24）：模型需要澄清时渲染的选项式问题。
+ *
+ * <p>为什么做成"选项 + 可自由输入"而不是纯文本追问：付款节点、合同归属这类问题的候选是**可枚举的**，
+ * 点一下比打字快得多，也避免用户答成模型看不懂的措辞；但保留自由输入，防止候选不全时卡死。
+ */
+function ClarifyCard({
+  msg,
+  onAnswer,
+}: {
+  msg: AiChatMessage;
+  onAnswer?: (msgId: string, turnId: string, payload: { optionKey?: string; answerText?: string; label: string }) => void;
+}) {
+  const clarify = msg.clarify!;
+  const [free, setFree] = useState('');
+  const answered = !!msg.clarifyAnswered;
+  return (
+    <div className="mt-1 rounded-xl border border-brand-100 bg-brand-50/50 p-3">
+      <div className="text-[13px] font-medium text-slate-900">{clarify.question}</div>
+      {clarify.reason ? (
+        <div className="mt-1 text-[12px] leading-5 text-slate-500">依据：{clarify.reason}</div>
+      ) : null}
+      {clarify.options?.length ? (
+        <div className="mt-2 flex flex-wrap gap-2">
+          {clarify.options.map((o) => (
+            <Button
+              key={o.key}
+              size="small"
+              disabled={answered}
+              onClick={() => onAnswer?.(msg.id, clarify.turnId, { optionKey: o.key, label: o.label })}
+            >
+              {o.label}
+            </Button>
+          ))}
+        </div>
+      ) : null}
+      {clarify.allowFreeText !== false ? (
+        <div className="mt-2 flex gap-2">
+          <Input
+            size="small"
+            placeholder="或直接输入你的回答"
+            value={free}
+            disabled={answered}
+            onChange={(e) => setFree(e.target.value)}
+            onPressEnter={() => {
+              const text = free.trim();
+              if (text) onAnswer?.(msg.id, clarify.turnId, { answerText: text, label: text });
+            }}
+          />
+          <Button
+            size="small"
+            type="primary"
+            disabled={answered || !free.trim()}
+            onClick={() => {
+              const text = free.trim();
+              if (text) onAnswer?.(msg.id, clarify.turnId, { answerText: text, label: text });
+            }}
+          >
+            提交
+          </Button>
+        </div>
+      ) : null}
+      {answered ? (
+        <div className="mt-2 text-[12px] text-slate-400">已提交，正在继续…</div>
+      ) : null}
+    </div>
+  );
+}
 
 export function aiToolNameText(name?: string | null): string {
   if (!name) return '未知工具';
@@ -762,34 +955,36 @@ export function MessageBubble({
   onCitationClick,
   onCitationTrace,
   openingKey,
+  onClarifyAnswer,
 }: {
   msg: AiChatMessage;
   onCitationClick: (c: AiCitation) => void;
   /** 溯源入口：看"这条引用是怎么来的"（点标签仍是打开原文，两者互不影响） */
   onCitationTrace: (c: AiCitation) => void;
   openingKey: string | null;
+  /** 回答澄清（V24）：把选项/自由输入交回，继续同一轮 */
+  onClarifyAnswer?: (
+    msgId: string,
+    turnId: string,
+    payload: { optionKey?: string; answerText?: string; label: string },
+  ) => void;
 }) {
   const isUser = msg.role === 'user';
   return (
-    <div
-      style={{
-        display: 'flex',
-        justifyContent: isUser ? 'flex-end' : 'flex-start',
-        marginBottom: 10,
-      }}
-    >
+    // 版式对齐主流 Agent 面板（2026-11-06）：用户右侧浅色气泡，AI 侧**不用气泡**、
+    // 只有头像 + 正文，靠留白区分——一张白卡片套文字在长答案下会显得很挤。
+    <div className={`mb-6 flex gap-3 ${isUser ? 'justify-end' : 'justify-start'}`}>
+      {!isUser ? (
+        <div className="mt-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-brand-50 text-[11px] font-semibold text-brand-600 ring-1 ring-brand-100">
+          AI
+        </div>
+      ) : null}
       <div
-        style={{
-          maxWidth: isUser ? '82%' : '94%',
-          background: isUser ? '#2f5d8a' : '#fff',
-          color: isUser ? '#fff' : '#1f2329',
-          borderRadius: 8,
-          padding: '8px 12px',
-          boxShadow: '0 1px 2px rgba(0,0,0,.06)',
-          fontSize: 13,
-          lineHeight: 1.7,
-          wordBreak: 'break-word',
-        }}
+        className={
+          isUser
+            ? 'max-w-[80%] whitespace-pre-wrap break-words rounded-2xl bg-slate-100 px-4 py-2.5 text-[14px] leading-7 text-slate-900'
+            : 'min-w-0 max-w-[92%] flex-1 break-words text-[14px] leading-7 text-slate-900'
+        }
       >
         {msg.error ? (
           <Alert
@@ -807,6 +1002,8 @@ export function MessageBubble({
           />
         ) : isUser ? (
           <span style={{ whiteSpace: 'pre-wrap' }}>{msg.text}</span>
+        ) : msg.clarify ? (
+          <ClarifyCard msg={msg} onAnswer={onClarifyAnswer} />
         ) : (
           <>
             {/* markdown 渲染复用既有依赖 react-markdown（§10 不新增依赖） */}
@@ -816,7 +1013,7 @@ export function MessageBubble({
                   复制
                 </Typography.Text>
               </div>
-              <ReactMarkdown>{msg.text}</ReactMarkdown>
+              <div className="md-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.text}</ReactMarkdown></div>
             </div>
 
             {msg.answer?.degraded ? (

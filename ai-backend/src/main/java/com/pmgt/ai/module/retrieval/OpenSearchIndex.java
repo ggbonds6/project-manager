@@ -671,12 +671,32 @@ public class OpenSearchIndex {
         return response.path("count").asLong(0);
     }
 
-    /** 删除某个文档的全部切片（按 {@code doc_id} 条件删，用 {@code delete_by_query}）。 */
-    public void deleteDoc(String docId) {
+    /**
+     * 删除某个文档的全部切片（按 {@code doc_id} 条件删，用 {@code delete_by_query}）。
+     *
+     * <p><b>返回真正删掉的切片数</b>：调用方要靠它判断"这次删除是否清到了东西"——
+     * 删文档时如果只清产物索引、不清切片，残留切片仍会进检索候选池，引用就会指向
+     * 主系统里已经不存在的附件（2026-11-05 实测：{@code pm-ai-docs}=0 而
+     * {@code pm-ai-chunks}=89，用户看到的"出处已查不到对应附件"正是这么来的）。
+     */
+    public int deleteDoc(String docId) {
         ObjectNode body = MAPPER.createObjectNode();
         body.putObject("query").putObject("term").put("doc_id", docId);
-        withRetry("deleteByQuery",
+        JsonNode response = withRetry("deleteByQuery",
                 () -> send("POST", "/" + indexName() + "/_delete_by_query", body, timeoutSeconds()));
+        return response.path("deleted").asInt(0);
+    }
+
+    /** 某个文档在切片索引里的切片数（删除前判存在性 / 对账用；OS 未配置时返回 0）。 */
+    public long countChunks(String docId) {
+        if (!configured()) {
+            return 0;
+        }
+        ObjectNode body = MAPPER.createObjectNode();
+        body.putObject("query").putObject("term").put("doc_id", docId);
+        JsonNode response = withRetry("countByDoc",
+                () -> send("POST", "/" + indexName() + "/_count", body, timeoutSeconds()));
+        return response.path("count").asLong(0);
     }
 
     // ══════════════════════════════════════════════════════════════
@@ -830,6 +850,91 @@ public class OpenSearchIndex {
             throw new VecClient.VecException(unavailable("解析产物反序列化失败（docId=" + docId
                     + "）：" + e.getMessage()), e);
         }
+    }
+
+    /**
+     * 单文档的<b>过滤元数据</b>（{@code pm-ai-docs} 顶层的 keyword 字段）。
+     *
+     * <p>为什么要单独提供：元数据原先只存实例本地 {@code work/doc-meta.json}，
+     * 于是在副本 B 上跑一次 reindex，会把切片 / 产物里的 {@code project_id} 等字段写成空
+     * ——带约束的检索会把它们当"越界"排除，表现就是"文档明明在，按项目就是查不到"。
+     * 产物索引本来就是元数据的共享副本，读它即可消除这个副本差异。
+     *
+     * @return 文档不存在、或没有任何元数据时返回 {@code null}（不编造空对象）
+     */
+    public DocMeta getStoredDocMeta(String docId) {
+        HttpResponse<String> response = execute("GET",
+                "/" + docsIndexName() + "/_doc/" + sanitizeDocId(docId),
+                null, "application/json", timeoutSeconds(), false);
+        if (response.statusCode() == 404) {
+            return null;
+        }
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            throw new VecClient.VecException(unavailable("读取文档元数据失败（GET " + docsIndexName()
+                    + " 返回 HTTP " + response.statusCode() + "）" + snippet(response.body())));
+        }
+        try {
+            DocMeta meta = metaFromSource(MAPPER.readTree(response.body()).path("_source"));
+            return meta.isEmpty() ? null : meta;
+        } catch (VecClient.VecException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new VecClient.VecException(unavailable("文档元数据反序列化失败（docId=" + docId
+                    + "）：" + e.getMessage()), e);
+        }
+    }
+
+    /**
+     * 批量取元数据（一条 {@code terms} 查询，命中上限 = 传入的 id 数）。
+     *
+     * <p>用于 reindex 这类"一次要写几百份文档"的场景：逐份 {@link #getStoredDocMeta} 是 N 次
+     * HTTP，批量是一条。返回里<b>只含真有元数据的 docId</b>，缺失的不补空对象
+     * （补空会把"没有元数据"和"元数据是空"混为一谈，调用方无法区分）。
+     */
+    public Map<String, DocMeta> storedDocMetas(java.util.Collection<String> docIds) {
+        if (docIds == null || docIds.isEmpty()) {
+            return Map.of();
+        }
+        List<String> ids = docIds.stream().filter(id -> id != null && !id.isBlank()).distinct().toList();
+        if (ids.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, DocMeta> out = new java.util.LinkedHashMap<>();
+        // 分片查询：terms 查询的 clause 数不宜过大（几千个 id 一条会有解析与内存压力）
+        int batch = 500;
+        for (int from = 0; from < ids.size(); from += batch) {
+            List<String> slice = ids.subList(from, Math.min(ids.size(), from + batch));
+            ObjectNode body = MAPPER.createObjectNode();
+            body.put("size", slice.size());
+            body.putArray("_source")
+                    .add("doc_id").add("attachment_id").add("project_id").add("phase_code")
+                    .add("security_level").add("doc_type").add("source").add("created_at");
+            body.putObject("query").putObject("terms").putArray("doc_id").addAll(
+                    slice.stream().map(MAPPER.getNodeFactory()::textNode).toList());
+            JsonNode response = withRetry("storedDocMetas",
+                    () -> send("POST", "/" + docsIndexName() + "/_search", body, timeoutSeconds()));
+            for (JsonNode row : response.path("hits").path("hits")) {
+                JsonNode source = row.path("_source");
+                DocMeta meta = metaFromSource(source);
+                if (!meta.isEmpty()) {
+                    out.put(source.path("doc_id").asText(row.path("_id").asText("")), meta);
+                }
+            }
+        }
+        return out;
+    }
+
+    /** {@code _source} 顶层字段 → {@link DocMeta}（缺字段按空串，与 PUT /documents/{id}/meta 同一口径）。 */
+    private static DocMeta metaFromSource(JsonNode source) {
+        Map<String, Object> values = new java.util.LinkedHashMap<>();
+        for (String field : List.of("attachment_id", "project_id", "phase_code",
+                "security_level", "doc_type", "source", "created_at")) {
+            JsonNode value = source.path(field);
+            if (!value.isMissingNode() && !value.isNull()) {
+                values.put(field, value.asText(""));
+            }
+        }
+        return DocMeta.fromMap(values);
     }
 
     /**

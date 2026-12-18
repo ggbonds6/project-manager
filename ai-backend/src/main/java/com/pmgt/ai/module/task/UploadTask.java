@@ -61,6 +61,16 @@ public class UploadTask {
      * 而不是发一串必然 400 的请求。
      */
     private String runId = "";
+    /**
+     * 主系统侧的附件 id（**doc_id 确定性的归属维度**）。
+     *
+     * <p>为什么 doc_id 必须带它：一份合同复印件可能同时挂在两个项目/两个附件下，
+     * 若 doc_id 只由「内容哈希 + pipeline_rev」决定，两条附件会落到同一个文档上——
+     * ① {@code attachment.ai_doc_id} 只能指一处，引用回填必然错挂；
+     * ② 删/重解析其中一条会级联删掉共享文档，把另一条附件的检索能力一起清空。
+     * 空值 = 主系统没透传（老版本或直调 {@code POST /documents}），此时按「无归属」处理。
+     */
+    private String attachmentId = "";
     private String status = "QUEUED";
     private String stageKey = "receive";
     private String stage = STAGE_LABEL.get("receive");
@@ -120,6 +130,7 @@ public class UploadTask {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("task_id", taskId);
         out.put("run_id", runId);
+        out.put("attachment_id", attachmentId);
         out.put("filename", filename);
         out.put("size_bytes", sizeBytes);
         out.put("status", status);

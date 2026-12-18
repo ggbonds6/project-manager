@@ -11,7 +11,7 @@ import com.pmgt.module.attach.entity.Attachment;
 import com.pmgt.module.attach.mapper.AttachmentMapper;
 import com.pmgt.module.attach.mapper.AttachmentUploadTaskMapper;
 import com.pmgt.module.attach.service.AttachmentAvailabilityService;
-import com.pmgt.module.ai.service.AiDocumentService;
+import com.pmgt.module.attach.service.AttachmentPurgeService;
 import com.pmgt.module.attach.service.AttachmentUploadService;
 import com.pmgt.module.log.service.OperationLogService;
 import com.pmgt.module.project.mapper.ContractMapper;
@@ -122,12 +122,12 @@ class AttachmentAvailabilityEndpointTest {
                 mock(ContractMapper.class),
                 mock(ContractLinkService.class),
                 mock(SysUserMapper.class),
-                mock(OperationLogService.class),
                 storage,
                 mock(AttachmentUploadService.class),
+                mock(com.pmgt.module.attach.service.AttachmentDedupeService.class),
                 mock(AttachmentUploadTaskMapper.class),
                 availabilityService,
-                mock(AiDocumentService.class),
+                mock(AttachmentPurgeService.class),
                 mock(ProjectScopeService.class));
 
         mvc = MockMvcBuilders.standaloneSetup(controller)

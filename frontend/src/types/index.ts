@@ -215,6 +215,32 @@ export const PAYMENT_STATUS: Record<string, { text: string; color: string }> = {
 };
 
 /** 合同：可覆盖一个或多个(子)项目 */
+/**
+ * 合同要素抽取的「待确认建议」（V22）。
+ *
+ * 解析是异步的（上传 → 排队 → OCR → 模型可能几分钟），所以**不做"上传后弹窗"**：
+ * 抽到的字段先落成 PENDING 建议，合同页显示"待确认 N 项"，用户点开对比后再勾选保存。
+ */
+export interface ContractSuggestionField {
+  /** 合同字段名（后端白名单：contractAmount / signDate / contractNo ...） */
+  key: string;
+  label: string;
+  oldValue: string;
+  newValue: string;
+}
+
+export interface ContractSuggestion {
+  id: number;
+  contractId: number;
+  attachmentId: number;
+  docId?: string | null;
+  /** JSON 字符串：ContractSuggestionField[]（后端整存一列，读取时前端解析） */
+  fieldsJson: string;
+  status: 'PENDING' | 'APPLIED' | 'REJECTED';
+  sourceNote?: string | null;
+  createTime?: string | null;
+}
+
 export interface ContractItem {
   id?: number;
   name: string;
@@ -322,7 +348,19 @@ export interface AttachmentAvailabilityResult {
 }
 
 /** 后台上传任务（上传记录）：文件已受理，存储写入在后台进行 */
+export interface DuplicateAttachmentHit {
+  attachmentId: number;
+  fileName: string;
+  bizType: string;
+  bizId: number;
+  uploadTime?: string | null;
+}
+
 export interface UploadTaskItem {
+  /** true = 命中重复、复用了已有附件（不会新建、不会解析；前端不要轮询进度） */
+  reused?: boolean;
+  reusedAttachmentId?: number;
+  reusedUploadTime?: string;
   id: number;
   projectId?: number | null;
   bizType: string;

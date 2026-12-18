@@ -5,6 +5,7 @@ import com.pmgt.ai.module.check.Checks;
 import com.pmgt.ai.module.doc.DocumentReader;
 import com.pmgt.ai.module.doc.DocumentText;
 import com.pmgt.ai.module.doc.PageText;
+import com.pmgt.ai.module.store.StoredDoc;
 import org.springframework.stereotype.Service;
 
 import java.nio.file.Path;
@@ -159,6 +160,90 @@ public class AnalyzeService {
 
         return new AnalyzeResult(
                 markdown, docSummary, llm, verification, truncated, note, warning);
+    }
+
+    /**
+     * 对**已解析文档**做抽取（不重传文件、不重跑 OCR）。
+     *
+     * <p>为什么要有这条路径（2026-11-06，用户提出）：合同类附件在上传阶段已经解析过一次，
+     * 全文与页码都落在 {@code work/docs/<docId>.json} / OS 里。若再走 {@code /analyze}
+     * 传一遍文件，等于**重复 OCR**——扫描件 1.3~1.7s/页，30 页合同白等 45s 以上，
+     * 还多一次几十 MB 的上传与一份重复计费。复用已存文本时只剩一次大模型调用。
+     *
+     * <p>截断口径与文件路径保持一致（按页累加，至少保留一页），并在返回里如实标注
+     * {@code truncated} —— "只看了前 N 页"必须在结果里可见，不能让人以为覆盖了全文。
+     */
+    /**
+     * 要素抽取专用系统提示词。
+     *
+     * <p>不能复用 {@link Prompts#SYSTEM_PROMPT}：那条是"审计分析报告"的口径，
+     * 会强制输出「一、文件概要 / 二、关键信息」这类自拟结构，字段名与调用方约定的
+     * contractNo/contractAmount 完全对不上（真机实测：拿到的 JSON 里全是"项/内容/来源"）。
+     * 抽取要的是**固定字段的机器可读 JSON**，所以这条接口单独给一套严格的系统提示。
+     */
+    public static final String EXTRACT_SYSTEM_PROMPT =
+            "你是信息抽取器。严格按用户要求只输出一个 JSON 对象："
+            + "不要 markdown 代码围栏、不要任何解释文字、不要自拟字段名；"
+            + "原文没有的字段给空字符串，禁止编造。";
+
+    public AnalyzeResult analyzeParsed(StoredDoc doc, String instruction) {
+        return analyzeParsed(doc, instruction, Prompts.SYSTEM_PROMPT);
+    }
+
+    public AnalyzeResult analyzeParsed(StoredDoc doc, String instruction, String systemPrompt) {
+        double started = now();
+        if (doc == null) {
+            return AnalyzeResult.of("> ⚠️ 文档不存在或已被删除", Map.of(), "文档不存在");
+        }
+        List<StoredDoc.PageInfo> pages = doc.getPages() == null ? List.of() : doc.getPages();
+        int limit = settings.getLlm().getMaxInputChars();
+        List<String> kept = new ArrayList<>();
+        int total = 0;
+        boolean truncated = false;
+        for (int i = 0; i < pages.size(); i++) {
+            String body = pages.get(i).getText() == null ? "" : pages.get(i).getText().strip();
+            String block = "【第 " + (i + 1) + " 页】\n" + (body.isEmpty() ? "（本页未识别到文本）" : body);
+            if (!kept.isEmpty() && total + block.length() > limit) {
+                truncated = true;
+                break;
+            }
+            kept.add(block);
+            total += block.length();
+        }
+        if (kept.isEmpty()) {
+            return AnalyzeResult.of("> ⚠️ 该文档没有可用的文本（可能解析失败或全是空白页）",
+                    doc.toDict(), "无可用文本");
+        }
+        String note = truncated
+                ? "因篇幅限制，本次**仅提供前 " + kept.size() + " 页**（原文共 " + pages.size() + " 页），"
+                  + "未提供的页面未参与分析，因此结论**不覆盖**那部分内容。"
+                : "";
+        String userPrompt = Prompts.buildUserPrompt(String.join("\n\n", kept), pages.size(), instruction, note);
+
+        LlmClient.ChatResult chat;
+        try {
+            chat = llmClient.chat(userPrompt, systemPrompt, 0.0,
+                    (double) Math.max(1, settings.getGateway().getTimeoutSeconds()), null, null);
+        } catch (Exception exc) {
+            return AnalyzeResult.of("> ⚠️ **模型调用失败**：`" + exc.getClass().getSimpleName() + "` "
+                    + exc.getMessage(), doc.toDict(), "模型调用失败：" + exc.getMessage());
+        }
+        String markdown = chat.text();
+        if (markdown == null || markdown.isEmpty()) {
+            markdown = chat.isTruncated()
+                    ? "> ⚠️ 模型输出被 max_tokens 截断，未给出最终结论"
+                    : "> ⚠️ " + Prompts.EMPTY_OUTPUT_HINT;
+        }
+        Map<String, Object> llm = new LinkedHashMap<>();
+        llm.put("ok", true);
+        llm.put("model", chat.model());
+        llm.put("prompt_tokens", chat.promptTokens());
+        llm.put("completion_tokens", chat.completionTokens());
+        llm.put("reasoning_chars", chat.reasoningChars());
+        llm.put("finish_reason", chat.finishReason());
+        llm.put("elapsed", round2(now() - started));
+        return AnalyzeResult.of(markdown, doc.toDict(), llm, truncated, note,
+                truncated ? "原文超长，仅前若干页参与分析" : "");
     }
 
     /** 截断结果：文本、是否截断、给模型与前端看的说明。 */

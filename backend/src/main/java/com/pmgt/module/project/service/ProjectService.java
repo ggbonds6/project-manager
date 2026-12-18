@@ -7,6 +7,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pmgt.common.exception.BizException;
 import com.pmgt.common.security.AuthContext;
+import com.pmgt.module.attach.service.AttachmentPurgeService;
 import com.pmgt.module.log.service.OperationLogService;
 import com.pmgt.module.project.dto.PhaseUpdateRequest;
 import com.pmgt.module.project.dto.PhaseVO;
@@ -73,6 +74,8 @@ public class ProjectService {
     private final ProjectMetricsService metrics;
     private final ObjectMapper objectMapper;
     private final ProjectScopeService projectScopeService;
+    /** 附件全链路清理（删除项目时必须走它，否则附件行/OBS/AI 索引会留成孤儿）。 */
+    private final AttachmentPurgeService attachmentPurgeService;
 
     public ProjectService(ProjectMapper projectMapper,
                           ProjectOverviewMapper overviewMapper,
@@ -87,7 +90,8 @@ public class ProjectService {
                           OperationLogService operationLogService,
                           ProjectMetricsService metrics,
                           ObjectMapper objectMapper,
-                          ProjectScopeService projectScopeService) {
+                          ProjectScopeService projectScopeService,
+                          AttachmentPurgeService attachmentPurgeService) {
         this.projectMapper = projectMapper;
         this.overviewMapper = overviewMapper;
         this.phaseMapper = phaseMapper;
@@ -102,6 +106,7 @@ public class ProjectService {
         this.metrics = metrics;
         this.objectMapper = objectMapper;
         this.projectScopeService = projectScopeService;
+        this.attachmentPurgeService = attachmentPurgeService;
     }
 
     // ==================== 查询 ====================
@@ -433,9 +438,36 @@ public class ProjectService {
         if (exist == null) {
             throw new BizException(404, "项目不存在");
         }
+        // 先把子树 id 收全：deleteCascade 之后阶段/付款都没了，再想按项目反查附件就查不到
+        List<Long> subtreeIds = new ArrayList<>();
+        collectSubtreeIds(id, subtreeIds);
         deleteCascade(exist);
         // 清理不再被任何在库项目引用的孤儿合同（逻辑删除合同，付款同步被逻辑删）
         cleanupOrphanContracts();
+        // ── 附件全链路清理（2026-11-06 新增，用户要求）──────────────────────
+        // 改造前 deleteCascade **完全没碰附件**：项目删了，attachment 行还在、OBS 对象还在、
+        // OpenSearch 里的切片还能被检索到，用户看到"文档库有这份合同、点开说附件已删"。
+        // 现在统一走 AttachmentPurgeService（DB + 存储 + AI 索引/向量 + 解析历史）。
+        // best-effort：清理失败不能把"项目已删"变成"删除失败"，但要写进日志让人能补。
+        try {
+            List<AttachmentPurgeService.PurgeResult> purged =
+                    attachmentPurgeService.purgeByProjectIds(subtreeIds, "删除项目");
+            operationLogService.log("PROJECT", id, "ATTACH_PURGE",
+                    "删除项目时级联清理附件：" + attachmentPurgeService.summarize(purged));
+        } catch (Exception e) {
+            operationLogService.log("PROJECT", id, "ATTACH_PURGE_FAILED",
+                    "删除项目时附件清理异常（项目已删除，需人工复核）：" + e.getMessage());
+        }
+    }
+
+    /** 收集本项目及全部后代的 id（删除时用来一次性清理附件与任务）。 */
+    private void collectSubtreeIds(Long projectId, List<Long> out) {
+        out.add(projectId);
+        List<Project> children = projectMapper.selectList(new LambdaQueryWrapper<Project>()
+                .eq(Project::getParentId, projectId));
+        for (Project ch : children) {
+            collectSubtreeIds(ch.getId(), out);
+        }
     }
 
     /** 递归删除：子项目 → 本项目 的阶段/付款后逻辑删除项目本身 */

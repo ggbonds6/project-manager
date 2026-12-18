@@ -310,6 +310,8 @@ class AiQueryServiceTest {
         when(paymentMapper.selectList(any())).thenReturn(List.of(
                 payment(301L, 1L, 7L, "PREPAY", "120000"),
                 payment(302L, 1L, 7L, "ARRIVAL", "80000")));
+        // 合同数口径 2026-11-06 收敛为"本项目自身关联"（与合同页签一致），不再向上含父项目
+        when(contractLinkService.contractIdsOfProject(1L)).thenReturn(List.of(7L, 8L));
         when(contractLinkService.visibleContractIds(1L)).thenReturn(new LinkedHashSet<>(List.of(7L, 8L)));
 
         AiQueryData data = service.query("projects", request(Map.of("projectId", 1L), 20));
@@ -324,7 +326,7 @@ class AiQueryServiceTest {
         assertEquals(new BigDecimal("550000"), row.get("contractAmount"));
         // 已付 = 付款实付合计 = 120000 + 80000
         assertEquals(new BigDecimal("200000"), row.get("paidAmount"));
-        // 合同数 = 可见合同数（V12 关联表口径）
+        // 合同数 = 本项目自身关联的合同数（V12 关联表口径；2026-11-06 起不含父项目）
         assertEquals(2, row.get("contractCount"));
         // 进度 = (40×100 + 60×50%) / 100 = 70
         assertEquals(70, row.get("overallProgress"));

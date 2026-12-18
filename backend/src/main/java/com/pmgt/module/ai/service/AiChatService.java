@@ -9,7 +9,10 @@ import com.pmgt.module.ai.client.AiServiceClient;
 import com.pmgt.module.ai.client.AiUnavailableException;
 import com.pmgt.module.ai.config.AiProperties;
 import com.pmgt.module.ai.dto.AiChatRequest;
+import com.pmgt.module.ai.dto.AiCitationVO;
 import com.pmgt.module.ai.dto.AiChatResponse;
+import com.pmgt.module.ai.dto.AiChatResumeRequest;
+import com.pmgt.module.ai.entity.AiAgentTurn;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.pmgt.module.ai.dto.AiAskLogVO;
@@ -32,6 +35,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 
 /**
@@ -65,6 +69,18 @@ public class AiChatService {
     /** 答案摘要入库长度（列宽 500，留余量）。 */
     private static final int DIGEST_CHARS = 200;
 
+    /**
+     * 作用域 ID 列表入库列宽（V13 定义：doc_ids VARCHAR(2000 CHAR) / attachment_ids VARCHAR(1000 CHAR)）。
+     *
+     * <p>⚠️ 2026-12-18 修复（V26）：附件多时 {@code scope.docIds()} 拼接超列宽，崖山报
+     * {@code YAS-02359 column DOC_IDS exceeds maxsize 2000 CHARS} → 写留痕 INSERT 失败 →
+     * AI 已答完却整单 500。崖山不支持 VARCHAR→CLOB 的 MODIFY（YAS-04379），
+     * 故 V26 加 CLOB 列存全量（唯一审计事实源）；这两个旧列只按**逗号边界**截断做预览/兼容，
+     * 不留半截 ID，也不会被当作全量来源。
+     */
+    private static final int DOC_IDS_COL_CHARS = 2000;
+    private static final int ATTACHMENT_IDS_COL_CHARS = 1000;
+
     /** 结构化明细快照的版本号（V21）：日后 payload 结构变了，靠它判断怎么读。 */
     private static final int PAYLOAD_VERSION = 1;
 
@@ -95,6 +111,17 @@ public class AiChatService {
     private final OperationLogService operationLogService;
     private final ScopeTokenService scopeTokens;
     private final AiQueryUsageTracker queryUsage;
+
+    /**
+     * 挂起轮次（V24）。**setter 注入 + 可空**：本类在多个单测里直接 new，
+     * 加构造参数会把那些测试全改一遍；不注入时"反问"降级为不落库（其余行为不变）。
+     */
+    private com.pmgt.module.ai.mapper.AiAgentTurnMapper turnMapper;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setTurnMapper(com.pmgt.module.ai.mapper.AiAgentTurnMapper turnMapper) {
+        this.turnMapper = turnMapper;
+    }
 
     public AiChatService(AiProperties props,
                          AiServiceClient ai,
@@ -170,12 +197,191 @@ public class AiChatService {
 
         long elapsedMs = System.currentTimeMillis() - started;
         AiChatResponse response = adapter.adapt(data, attachmentsById, convId, elapsedMs);
+        // 引用兜底（2026-11-06）：adapter 只用"本次作用域内附件"建 docId→附件映射，
+        // 一旦某条引用来自范围外的历史文档（父项目共享、曾被移出范围、旧会话恢复），
+        // attachmentId 就是 null → 前端标签退化成"不可点击"，表现就是"有时能跳、有时不能"。
+        // 这里按 ai_doc_id 直接反查一次补上：文档既然被引用，说明检索时已通过作用域校验。
+        fillMissingCitationAttachments(response);
+        // 反问：模型要用户澄清时，把这一轮挂起（落库），resume 才能在任何实例上继续
+        if ("NEED_INPUT".equals(response.getStatus())) {
+            response.setTurnId(savePendingTurn(convId, request, response));
+        }
         response.setLogId(recordAskLog(request, scope, convId, response, elapsedMs, usage));
         operationLogService.log("PROJECT", scope.projectId(), "AI_ASK",
                 "AI 问答：" + truncate(question, 60)
                         + "（作用域 docIds=" + scope.docIds().size() + "，引用 " + response.getCitations().size() + " 条"
                         + "，系统查询 " + usage.count() + " 次）");
         return response;
+    }
+
+    /**
+     * 给"缺 attachmentId"的引用补上附件 id（按 {@code attachment.ai_doc_id} 反查）。
+     *
+     * <p>只补 null，不覆盖已有映射；查不到就保持 null（前端仍能显示文件名+页码，只是不可点）。
+     */
+    private void fillMissingCitationAttachments(AiChatResponse response) {
+        if (response == null || response.getCitations() == null || response.getCitations().isEmpty()) {
+            return;
+        }
+        List<String> missing = response.getCitations().stream()
+                .filter(Objects::nonNull)
+                .filter(c -> c.getAttachmentId() == null && StringUtils.hasText(c.getDocId()))
+                .map(AiCitationVO::getDocId)
+                .distinct()
+                .toList();
+        if (missing.isEmpty()) {
+            return;
+        }
+        try {
+            List<Attachment> found = attachmentMapper.selectList(new LambdaQueryWrapper<Attachment>()
+                    .in(Attachment::getAiDocId, missing));
+            if (found.isEmpty()) {
+                return;
+            }
+            Map<String, Long> byDoc = new LinkedHashMap<>();
+            for (Attachment a : found) {
+                byDoc.putIfAbsent(a.getAiDocId(), a.getId());
+            }
+            int filled = 0;
+            for (AiCitationVO c : response.getCitations()) {
+                if (c != null && c.getAttachmentId() == null && c.getDocId() != null) {
+                    Long id = byDoc.get(c.getDocId());
+                    if (id != null) {
+                        c.setAttachmentId(id);
+                        filled++;
+                    }
+                }
+            }
+            if (filled > 0) {
+                log.debug("[ai] 引用兜底补全 attachmentId {} 条", filled);
+            }
+        } catch (Exception e) {
+            // 兜底失败不影响问答本身：引用仍可用文件名+页码展示
+            log.warn("[ai] 引用附件兜底失败（不影响问答）：{}", e.getMessage());
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // 反问（V24）：挂起 → resume
+    // ══════════════════════════════════════════════════════════════════
+
+    /** 落一条挂起轮次，返回 turnId（前端 resume 时回传）。 */
+    private String savePendingTurn(String convId, AiChatRequest request, AiChatResponse response) {
+        String turnId = "t-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+        if (turnMapper == null) {
+            // 没接 turn 表（单测/降级）：仍然把 turnId 返回，前端体验一致，只是无法 resume
+            return turnId;
+        }
+        AiAgentTurn turn = new AiAgentTurn();
+        turn.setTurnId(turnId);
+        turn.setConversationId(convId);
+        turn.setAgentKey("qa");
+        turn.setStatus(AiAgentTurn.NEED_INPUT);
+        turn.setProjectId(request.getProjectId());
+        AuthContext.Current current = AuthContext.get();
+        turn.setUserId(current == null ? null : current.userId());
+        try {
+            turn.setMessagesJson(JSON.writeValueAsString(Map.of("question",
+                    request.getQuestion() == null ? "" : request.getQuestion())));
+            turn.setPendingJson(response.getClarify() == null ? null
+                    : JSON.writeValueAsString(response.getClarify()));
+        } catch (JsonProcessingException e) {
+            log.warn("[ai] 挂起轮次序列化失败（resume 可能不可用）：{}", e.getMessage());
+        }
+        LocalDateTime now = LocalDateTime.now();
+        turn.setCreateTime(now);
+        turn.setUpdateTime(now);
+        // 30 分钟足够用户看完再答；过期后 resume 明确拒绝，而不是"悄悄当新问题"
+        turn.setExpireAt(now.plusMinutes(30));
+        turnMapper.insert(turn);
+        return turnId;
+    }
+
+    /**
+     * 用户回答澄清后继续同一轮。
+     *
+     * <p>实现取"拼成一次新提问 + 带同一 conversationId"：
+     * 会话历史由 {@link #historyOf(String)} 从库里组装，所以恢复后的上下文与原会话连续，
+     * 不需要额外把 messages 快照喂给模型（少一套状态同步，少一处出错点）。
+     */
+    public AiChatResponse resume(AiChatResumeRequest req) {
+        if (turnMapper == null) {
+            throw new BizException(503, "澄清功能未启用（缺少轮次存储）");
+        }
+        if (req == null || !StringUtils.hasText(req.getTurnId())) {
+            throw new BizException(400, "turnId 不能为空");
+        }
+        AiAgentTurn turn = turnMapper.selectOne(new LambdaQueryWrapper<AiAgentTurn>()
+                .eq(AiAgentTurn::getTurnId, req.getTurnId().trim()));
+        if (turn == null) {
+            throw new BizException(404, "该轮次不存在或已过期");
+        }
+        if (!AiAgentTurn.NEED_INPUT.equals(turn.getStatus())) {
+            throw new BizException(409, "该轮次已处理（" + turn.getStatus() + "），请刷新会话");
+        }
+        if (StringUtils.hasText(req.getConversationId())
+                && !req.getConversationId().equals(turn.getConversationId())) {
+            throw new BizException(400, "会话与轮次不匹配");
+        }
+        if (turn.getExpireAt() != null && turn.getExpireAt().isBefore(LocalDateTime.now())) {
+            turn.setStatus(AiAgentTurn.EXPIRED);
+            turnMapper.updateById(turn);
+            throw new BizException(410, "该轮次已过期（超过 30 分钟），请重新提问");
+        }
+        String answer = StringUtils.hasText(req.getAnswerText())
+                ? req.getAnswerText().trim()
+                : optionLabel(turn.getPendingJson(), req.getOptionKey());
+        if (!StringUtils.hasText(answer)) {
+            throw new BizException(400, "请选择一个选项或填写回答");
+        }
+        String original = originalQuestion(turn.getMessagesJson());
+
+        // 先置终态：同一个澄清不能被两次 resume 用掉（重复提交返回 409 而不是答两遍）
+        turn.setStatus(AiAgentTurn.ANSWERED);
+        turn.setUpdateTime(LocalDateTime.now());
+        turnMapper.updateById(turn);
+
+        AiChatRequest next = new AiChatRequest();
+        next.setProjectId(turn.getProjectId());
+        next.setConversationId(turn.getConversationId());
+        next.setQuestion("关于上一个问题「" + original + "」，用户已补充：" + answer
+                + "。请据此直接作答，不要再反问。");
+        return ask(next);
+    }
+
+    /** 从挂起快照里取原问题（取不到就空串，不影响继续）。 */
+    private String originalQuestion(String messagesJson) {
+        if (!StringUtils.hasText(messagesJson)) {
+            return "";
+        }
+        try {
+            Map<?, ?> map = JSON.readValue(messagesJson, Map.class);
+            Object q = map.get("question");
+            return q == null ? "" : String.valueOf(q);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** 选项 key → label（找不到返回 null，交给调用方报 400）。 */
+    private String optionLabel(String pendingJson, String optionKey) {
+        if (!StringUtils.hasText(pendingJson) || !StringUtils.hasText(optionKey)) {
+            return null;
+        }
+        try {
+            Map<?, ?> pending = JSON.readValue(pendingJson, Map.class);
+            Object options = pending.get("options");
+            if (options instanceof List<?> list) {
+                for (Object o : list) {
+                    if (o instanceof Map<?, ?> m && optionKey.equals(String.valueOf(m.get("key")))) {
+                        return m.get("label") == null ? optionKey : String.valueOf(m.get("label"));
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[ai] 澄清选项解析失败：{}", e.getMessage());
+        }
+        return null;
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -203,8 +409,12 @@ public class AiChatService {
             return null;
         }
         try {
+            // ⚠️ 必须与**文档检索**用同一套项目集合（scopeProjectIds：自身 + 祖先 + 直接子项目）。
+            // 曾经这里写死 List.of(scope.projectId())，导致"文档能读到、系统数据查不到"的割裂：
+            // 在总项目页问"发票号"，付款记录只查了总项目自己那几条（未实付），
+            // 而真实发票在子项目的付款上 → 模型只能答"字段为空/未找到"（2026-11-06 现场）。
             List<Long> projects = scope.projectId() != null
-                    ? List.of(scope.projectId())
+                    ? scopeResolver.scopeProjectIds(scope.projectId())
                     : scopeResolver.accessibleProjectIds();
             return scopeTokens.issue(current.userId(), current.name(), projects);
         } catch (RuntimeException e) {
@@ -298,9 +508,14 @@ public class AiChatService {
         }
         log.setQuestion(AiJson.truncate(request.getQuestion() == null ? "" : request.getQuestion(), 2000));
         log.setProjectId(scope.projectId());
-        log.setAttachmentIds(joinIds(scope.requestedAttachmentIds()));
-        // 记下"实际允许的范围"：事后复核权限判定时，这是唯一可信的依据
-        log.setDocIds(joinStrings(scope.docIds()));
+        // V26：完整值写 CLOB 列（唯一审计事实源），旧 VARCHAR 列按逗号边界截断只作预览/兼容。
+        // 顺序很重要：先拼全量 → full 列存全量 → 旧列从全量截预览，避免两次 join 口径漂移。
+        String fullAttachmentIds = joinIds(scope.requestedAttachmentIds());
+        String fullDocIds = joinStrings(scope.docIds());
+        log.setAttachmentIdsFull(fullAttachmentIds);
+        log.setDocIdsFull(fullDocIds);
+        log.setAttachmentIds(truncateAtIdBoundary(fullAttachmentIds, ATTACHMENT_IDS_COL_CHARS));
+        log.setDocIds(truncateAtIdBoundary(fullDocIds, DOC_IDS_COL_CHARS));
         log.setCitedCount(response == null ? 0 : response.getCitations().size());
         log.setElapsedMs(elapsedMs);
         log.setDegraded(response != null && response.isDegraded() ? 1 : 0);
@@ -308,7 +523,8 @@ public class AiChatService {
         log.setAnswerDigest(response == null ? null : AiJson.truncate(response.getAnswer(), DIGEST_CHARS));
         // 完整答案（V17）：问答历史回看用。摘要给列表浏览，全文给点开回看——两者并存。
         log.setAnswer(response == null ? null : response.getAnswer());
-        // 结构化明细（V21）：引用/工具轨迹/系统数据整存一列，历史回看才能与当时所见一致
+        // 结构化明细（V21）：引用/工具轨迹/系统数据整存一列，历史回看才能与当时所见一致。
+        // 作用域 ID 不进 payload——V26 已有独立 CLOB 列，避免同一数据两处存的双事实源。
         log.setAnswerPayload(payloadOf(response));
         // P2 留痕（V14）：这次问答用了几次系统查询、查了哪些 entity
         AiQueryUsageTracker.Snapshot used = usage == null ? AiQueryUsageTracker.Snapshot.EMPTY : usage;
@@ -510,5 +726,21 @@ public class AiChatService {
             return "";
         }
         return value.length() <= max ? value : value.substring(0, max);
+    }
+
+    /**
+     * ID 列表的预览截断：按**逗号边界**切，绝不留下半截 ID。
+     *
+     * <p>只用于旧 VARCHAR 列的预览值（V26 前完整值在此列，V26 后完整值在 *_full CLOB）。
+     * 超长时在 {@code max} 范围内找最后一个逗号，截到它之前；若第一个 ID 就超长
+     * （理论上 docId 32 字符、不会），退化为硬截，至少保证不炸库。
+     * null 保持 null——「未指定作用域」与「空列表」在审计上要能区分。
+     */
+    private String truncateAtIdBoundary(String value, int max) {
+        if (value == null || value.length() <= max) {
+            return value;
+        }
+        int lastComma = value.lastIndexOf(',', max - 1);
+        return lastComma > 0 ? value.substring(0, lastComma) : value.substring(0, max);
     }
 }

@@ -25,6 +25,7 @@ import {
   AiAskLogItem,
   AiConversationItem,
   AiConversationDeleteResult,
+  AiDraftItem,
 } from '@/types/ai';
 import { PageResult } from '@/types';
 
@@ -181,6 +182,45 @@ export const aiApi = {
    */
   chat(body: AiChatRequest): Promise<AiChatAnswer> {
     return api.post<AiChatAnswer>('/ai/chat', body, { timeoutMs: AI_CHAT_TIMEOUT_MS });
+  },
+
+  /** 草稿列表（默认只看本项目待确认） */
+  draftList(projectId?: number | string | null, status = 'DRAFT'): Promise<AiDraftItem[]> {
+    return api.get<AiDraftItem[]>('/ai/drafts', {
+      ...(projectId ? { projectId } : {}),
+      ...(status ? { status } : {}),
+    });
+  },
+
+  draftGet(draftId: string): Promise<AiDraftItem> {
+    return api.get<AiDraftItem>(`/ai/drafts/${encodeURIComponent(draftId)}`);
+  },
+
+  /**
+   * 确认草稿并执行。
+   *
+   * <p>这是**唯一**会真正写业务数据的 AI 入口，所以放在前端由人点击，不注册给模型。
+   */
+  draftConfirm(draftId: string): Promise<AiDraftItem> {
+    return api.post<AiDraftItem>(`/ai/drafts/${encodeURIComponent(draftId)}/confirm`, {});
+  },
+
+  draftReject(draftId: string, reason?: string): Promise<AiDraftItem> {
+    return api.post<AiDraftItem>(`/ai/drafts/${encodeURIComponent(draftId)}/reject`, { reason });
+  },
+
+  /**
+   * 回答澄清（V24）：把用户选中的选项/自由输入交回，继续同一轮。
+   *
+   * <p>为什么不用 /chat 重发一遍：那样会变成"新问题"，挂起轮次的防重与过期校验都失效。
+   */
+  resumeChat(body: {
+    turnId: string;
+    conversationId?: string | null;
+    optionKey?: string;
+    answerText?: string;
+  }): Promise<AiChatAnswer> {
+    return api.post<AiChatAnswer>('/ai/chat/resume', body, { timeoutMs: AI_CHAT_TIMEOUT_MS });
   },
 
   /**

@@ -96,7 +96,12 @@ class ChatControllerRequestTest {
                 .andExpect(jsonPath("$.data.answer").value("合同金额为 319.292 万元[1]"));
 
         assertEquals(List.of("abc123", "def456"), stub.receivedDocIds);
-        assertEquals("中标金额是多少", stub.receivedQuestion);
+        // 反问规则会追加在问题末尾（2026-11-06）：原问题必须**原样在前**，
+        // 检索仍以它为主；断言前缀而不是全等，避免一改提示词就挂
+        org.junit.jupiter.api.Assertions.assertTrue(
+                stub.receivedQuestion.startsWith("中标金额是多少"), "原问题必须保留在最前面");
+        org.junit.jupiter.api.Assertions.assertTrue(
+                stub.receivedQuestion.contains("clarify"), "末尾应带反问规则（信息不足时先问）");
     }
 
     /** Java DTO 原本认的写法（已经这么发的调用方不能被改挂）。 */

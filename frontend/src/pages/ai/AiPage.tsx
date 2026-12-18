@@ -45,6 +45,7 @@ import {
   HistoryOutlined,
   NodeIndexOutlined,
   ReloadOutlined,
+  FileTextOutlined,
   RobotOutlined,
   SearchOutlined,
 } from '@ant-design/icons';
@@ -52,6 +53,7 @@ import { useNavigate } from 'react-router-dom';
 import { aiApi, clearDocAttachmentCache } from '@/api/ai';
 import AiChatPanel, { AiChatMessage, AiThreadRequest, MessageBubble } from '@/components/ai/AiChatPanel';
 import AiConversationSidebar from '@/components/ai/AiConversationSidebar';
+import AiDraftDrawer from '@/components/ai/AiDraftDrawer';
 import CitationTraceDrawer from '@/components/ai/CitationTraceDrawer';
 import { useAttachmentPreview, buildAttachmentPreviewPath } from '@/components/ai/useAttachmentPreview';
 import { AiScopeState, useAiScope } from '@/components/ai/AiScopePicker';
@@ -166,6 +168,44 @@ function ChatWorkbench({
   /** 一轮问答结束后刷新左栏（可能新建了会话，也可能只是轮数 +1） */
   const [refreshKey, setRefreshKey] = useState(0);
   const [newNonce, setNewNonce] = useState(0);
+  /** 左栏折叠：对话宽度不够时收起（主流 agent 面板都有） */
+  const [sideCollapsed, setSideCollapsed] = useState(false);
+  /** 对话规模（由内核上报）：轮数 + 总字符，用于「上下文占用」 */
+  const [stats, setStats] = useState({ turns: 0, chars: 0 });
+  const [health, setHealth] = useState<AiHealth | null>(null);
+  /** 待确认草稿（V24）：模型起草、人确认后才写库 */
+  const [draftsOpen, setDraftsOpen] = useState(false);
+  const [draftCount, setDraftCount] = useState(0);
+  const { projects } = useAiProjects();
+
+  // 模型名与输入预算来自 AI 服务自述（/api/ai/health 新增 model 块）；
+  // 拿不到就显示"未上报"，**不编一个模型名**。
+  useEffect(() => {
+    aiApi
+      .health()
+      .then(setHealth)
+      .catch(() => setHealth(null));
+  }, []);
+
+  // 稳定引用：内核的 effect 依赖它，内联箭头会让每次渲染都触发一次上报
+  const handleStats = useCallback((next: { turns: number; chars: number }) => setStats(next), []);
+
+  /** 待确认草稿数：进页面/切换范围/确认后都刷新（徽标要准） */
+  const reloadDraftCount = useCallback(() => {
+    aiApi
+      .draftList(scope.projectId, 'DRAFT')
+      .then((list) => setDraftCount(list.length))
+      .catch(() => setDraftCount(0));
+  }, [scope.projectId]);
+
+  useEffect(() => {
+    reloadDraftCount();
+  }, [reloadDraftCount, refreshKey]);
+  const budgetChars = health?.maxInputChars && health.maxInputChars > 0 ? health.maxInputChars : 20000;
+  const usedPct = Math.min(100, Math.round((stats.chars / budgetChars) * 100));
+  const scopeName = scope.projectId
+    ? projects.find((p) => p.id === scope.projectId)?.name ?? `项目 ${scope.projectId}`
+    : '全部可访问项目';
 
   // 来自「问答留痕」页的「回到对话」
   useEffect(() => {
@@ -184,17 +224,7 @@ function ChatWorkbench({
   }, []);
 
   return (
-    <div
-      style={{
-        display: 'flex',
-        height: 'calc(100vh - 190px)',
-        minHeight: 420,
-        border: '1px solid #f0f0f0',
-        borderRadius: 8,
-        overflow: 'hidden',
-        background: '#fff',
-      }}
-    >
+    <div className="flex overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm" style={{ height: 'calc(100vh - 190px)', minHeight: 420 }}>
       <AiConversationSidebar
         projectId={scope.projectId}
         activeId={activeConversation}
@@ -204,14 +234,83 @@ function ChatWorkbench({
           setNewNonce((n) => n + 1);
         }}
         refreshKey={refreshKey}
+        collapsed={sideCollapsed}
+        onToggleCollapse={() => setSideCollapsed((v) => !v)}
       />
       <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
-        <AiChatPanel
-          key={newNonce}
-          scope={scope}
-          layout="workbench"
-          threadRequest={threadRequest}
-          onConversationChange={handleConversationChange}
+        {/* 状态条：范围 / 轮数 / 模型 / 上下文占用（对标主流 agent 面板的顶部信息栏） */}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            padding: '8px 14px',
+            borderBottom: '1px solid #f1f5f9',
+            background: '#fff',
+            flex: '0 0 auto',
+          }}
+        >
+          <Tag color={scope.projectId ? 'blue' : 'default'} style={{ marginInlineEnd: 0 }}>
+            {scopeName}
+          </Tag>
+          <span style={{ fontSize: 12, color: '#8c8c8c' }}>
+            {stats.turns} 轮 · {stats.chars} 字
+          </span>
+          <div style={{ flex: 1 }} />
+          <Badge count={draftCount} size="small" offset={[-2, 2]}>
+            <Button size="small" icon={<FileTextOutlined />} onClick={() => setDraftsOpen(true)}>
+              待确认草稿
+            </Button>
+          </Badge>
+          <Tooltip title="当前对话模型（由 AI 服务配置，主系统不提供在线切换）">
+            <Select
+              size="small"
+              value={health?.chatModel ?? '__default__'}
+              style={{ minWidth: 200 }}
+              suffixIcon={<RobotOutlined />}
+              options={[
+                {
+                  value: health?.chatModel ?? '__default__',
+                  label: health?.chatModel ?? '服务端默认模型（未上报）',
+                },
+              ]}
+            />
+          </Tooltip>
+          <Tooltip
+            title={`上下文占用：已用 ${stats.chars} 字 / 输入预算 ${budgetChars} 字（按字符估算，非 token；超预算时后端会截断早期页面）`}
+          >
+            <Space size={6}>
+              <Progress
+                type="circle"
+                size={20}
+                percent={usedPct}
+                showInfo={false}
+                strokeColor={usedPct > 80 ? '#fa8c16' : '#1677ff'}
+              />
+              <span style={{ fontSize: 12, color: usedPct > 80 ? '#fa8c16' : '#8c8c8c' }}>
+                {usedPct}%
+              </span>
+            </Space>
+          </Tooltip>
+        </div>
+        <div style={{ flex: 1, minHeight: 0 }}>
+          <AiChatPanel
+            key={newNonce}
+            scope={scope}
+            layout="workbench"
+            threadRequest={threadRequest}
+            onConversationChange={handleConversationChange}
+            onStats={handleStats}
+          />
+        </div>
+        <AiDraftDrawer
+          open={draftsOpen}
+          projectId={scope.projectId}
+          onClose={() => setDraftsOpen(false)}
+          onChanged={() => {
+            reloadDraftCount();
+            setRefreshKey((k) => k + 1);
+          }}
         />
       </div>
     </div>

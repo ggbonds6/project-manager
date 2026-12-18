@@ -3,6 +3,7 @@ import type { CSSProperties } from 'react';
 import { Button, Modal, Space, Spin, Tag, Tooltip, Typography, message } from 'antd';
 import { DownloadOutlined, FullscreenExitOutlined, FullscreenOutlined } from '@ant-design/icons';
 import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { attachmentUrl } from '@/api/project';
 import { fmtFileSize } from '@/utils/format';
 import { fileExtTag } from '@/config/tagDict';
@@ -368,7 +369,7 @@ export default function AttachmentPreviewModal({ item, onClose, pageNo }: Props)
           className="pm-md-body"
           style={{ background: '#fafafa', padding: '12px 18px', maxHeight: maxH, overflow: 'auto' }}
         >
-          <ReactMarkdown>{text || ''}</ReactMarkdown>
+          <div className="md-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{text || ''}</ReactMarkdown></div>
         </div>
       );
     }

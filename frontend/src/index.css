@@ -1,3 +1,7 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
 html,
 body,
 #root {
@@ -10,4 +14,37 @@ body {
   font-family:
     -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue',
     Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+}
+
+
+/* ── Markdown 正文（GFM）────────────────────────────────────────────────
+ * 2026-11-06：AI 答案里的表格一直不渲染，根因是只装了 react-markdown、
+ * 没配 remark-gfm（表格/删除线/任务列表都是 GFM 扩展语法）。
+ * 这里补最小可读样式：表格有边框、数字右对齐、单元格不挤在一起。
+ */
+.md-body table {
+  border-collapse: collapse;
+  margin: 8px 0;
+  width: 100%;
+  font-size: 13px;
+}
+.md-body th,
+.md-body td {
+  border: 1px solid #e5e7eb;
+  padding: 6px 10px;
+  text-align: left;
+  vertical-align: top;
+}
+.md-body th {
+  background: #fafafa;
+  font-weight: 600;
+}
+.md-body td:has(> :only-child) {
+  word-break: break-word;
+}
+.md-body del {
+  color: #8c8c8c;
+}
+.md-body ul.contains-task-list {
+  padding-left: 18px;
 }

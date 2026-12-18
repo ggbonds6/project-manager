@@ -88,7 +88,7 @@ class AttachmentUploadAutoParseTest {
 
     /** 构造上传服务（注入给定的 AI 配置与「事件发布器」）。 */
     private AttachmentUploadService service(AiProperties aiProps) {
-        return new AttachmentUploadService(storage, attachmentMapper, taskMapper,
+        return new AttachmentUploadService(storage, attachmentMapper, mock(AttachmentDedupeService.class), taskMapper,
                 mock(OperationLogService.class), publisher, aiProps, tmpFile.getParent().toString());
     }
 

@@ -349,6 +349,10 @@ public class AiQueryService {
         List<Payment> payments = paymentMapper.selectList(qw);
         Map<Long, String> projectNames = projectNames(payments.stream().map(Payment::getProjectId).toList());
         Map<Long, String> contractNames = contractNames(payments.stream().map(Payment::getContractId).toList());
+        // 合同乙方/供应商：付款记录本身不存乙方，"这笔款付给谁"必须顺着 contract_id 取。
+        // 缺了它，模型只能答"系统数据里没有乙方"——2026-11-06 用户就是这么被卡住的。
+        Map<Long, String> contractVendors = contractVendors(
+                payments.stream().map(Payment::getContractId).toList());
 
         List<Map<String, Object>> rows = new ArrayList<>();
         for (Payment p : payments) {
@@ -368,6 +372,19 @@ public class AiQueryService {
             row.put("status", p.getStatus());
             row.put("contractId", p.getContractId());
             row.put("contractName", p.getContractId() == null ? null : contractNames.get(p.getContractId()));
+            row.put("vendorName", p.getContractId() == null ? null : contractVendors.get(p.getContractId()));
+            // ── 付款过程留痕（V11 列）──
+            // 这些字段原先**没有出现在投影里**，于是"发票号是多少 / 谁经办 / 打到哪个账户"
+            // 这类问题永远只能答"系统数据没有该字段"（2026-11-06 现场：库里明明有发票号）。
+            // 审计核对凭证全靠这几列，必须给模型看。
+            row.put("payMethod", p.getPayMethod());
+            row.put("handler", p.getHandler());
+            row.put("invoiceNo", p.getInvoiceNo());
+            row.put("voucherNo", p.getVoucherNo());
+            row.put("payeeName", p.getPayeeName());
+            row.put("payeeBank", p.getPayeeBank());
+            row.put("payeeAccount", p.getPayeeAccount());
+            row.put("remark", p.getRemark());
             rows.add(row);
         }
         return AiQueryData.of(cap(rows, limit), "个", caliber, now(), scopeText);
@@ -880,6 +897,20 @@ public class AiQueryService {
         Map<Long, String> names = new LinkedHashMap<>();
         for (Project p : projectMapper.selectBatchIds(ids)) {
             names.put(p.getId(), p.getName());
+        }
+        return names;
+    }
+
+    /** 合同乙方（供应商）：付款行的 {@code vendorName} 由它填充。 */
+    private Map<Long, String> contractVendors(Collection<Long> contractIds) {
+        List<Long> ids = contractIds == null ? List.of()
+                : contractIds.stream().filter(java.util.Objects::nonNull).distinct().toList();
+        if (ids.isEmpty()) {
+            return Map.of();
+        }
+        Map<Long, String> names = new LinkedHashMap<>();
+        for (Contract c : contractMapper.selectBatchIds(ids)) {
+            names.put(c.getId(), c.getVendorName());
         }
         return names;
     }

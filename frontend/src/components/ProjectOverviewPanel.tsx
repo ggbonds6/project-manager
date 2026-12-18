@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Button, Card, Empty, Form, Input, Modal, Space, Typography, message } from 'antd';
 import { DeleteOutlined, EditOutlined, PlusOutlined } from '@ant-design/icons';
 import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { projectApi } from '@/api/project';
 import { OverviewData, OverviewModule } from '@/types';
 
@@ -153,7 +154,7 @@ export default function ProjectOverviewPanel({ projectId, overview, canEdit, onS
       >
         {introMd ? (
           <div style={mdStyle} className="overview-md">
-            <ReactMarkdown>{introMd}</ReactMarkdown>
+            <div className="md-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{introMd}</ReactMarkdown></div>
           </div>
         ) : (
           <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无项目介绍" />
